@@ -31,49 +31,251 @@ static void trim_ws(char *s) {
     }
 }
 
+static int validate_abs_path(const char *path) {
+    if (!path || path[0] != '/') return -EINVAL;
+    size_t len = strlen(path);
+    if (len < 2U || len >= 512U) return -EINVAL;
+    if (path[len - 1U] == '/') return -EINVAL;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)path[i];
+        if (c < 0x20U || c == 0x7fU) return -EINVAL;
+    }
+    const char *p = path + 1;
+    while (*p != '\0') {
+        const char *slash = strchr(p, '/');
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        if (clen == 0U || clen > 255U) return -EINVAL;
+        if ((clen == 1U && p[0] == '.') ||
+            (clen == 2U && p[0] == '.' && p[1] == '.')) {
+            return -EINVAL;
+        }
+        if (!slash) break;
+        p = slash + 1;
+    }
+    return 0;
+}
+
+/* Walk ancestor directories with O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC so
+ * execute-only (0771/0711) parents such as /data/vendor never fail with EACCES. */
+static int open_parent_dir_opath(const char *abs_path, char *out_leaf, size_t leaf_cap) {
+    if (!out_leaf || leaf_cap < 2U) return -EINVAL;
+    if (validate_abs_path(abs_path) != 0) return -EINVAL;
+
+    int dirfd = open("/", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirfd < 0) return -errno;
+
+    const char *p = abs_path + 1;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        if (!slash) {
+            size_t llen = strlen(p);
+            if (llen == 0U || llen >= leaf_cap || llen > 255U) {
+                close(dirfd);
+                return -ENAMETOOLONG;
+            }
+            memcpy(out_leaf, p, llen + 1U);
+            return dirfd;
+        }
+        size_t clen = (size_t)(slash - p);
+        char comp[256];
+        if (clen == 0U || clen >= sizeof(comp)) {
+            close(dirfd);
+            return -EINVAL;
+        }
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+
+        int next = openat(dirfd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int saved_err = errno;
+        close(dirfd);
+        if (next < 0) return -saved_err;
+        dirfd = next;
+        p = slash + 1;
+    }
+}
+
+int dijun_router_open_reg_nofollow_ro(const char *abs_path) {
+    char leaf[256];
+    int dirfd = open_parent_dir_opath(abs_path, leaf, sizeof(leaf));
+    if (dirfd < 0) return dirfd;
+
+    /* Pre-check without following symlinks so we never invoke .open() on devices or FIFOs */
+    struct stat pre_st;
+    if (fstatat(dirfd, leaf, &pre_st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int saved_err = errno;
+        close(dirfd);
+        return -saved_err;
+    }
+    if (S_ISLNK(pre_st.st_mode)) {
+        close(dirfd);
+        return -ELOOP;
+    }
+    if (!S_ISREG(pre_st.st_mode)) {
+        close(dirfd);
+        return S_ISDIR(pre_st.st_mode) ? -EISDIR : -EINVAL;
+    }
+
+    int fd = openat(dirfd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int saved_err = errno;
+    close(dirfd);
+    if (fd < 0) return -saved_err;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        saved_err = errno;
+        close(fd);
+        return -saved_err;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return S_ISDIR(st.st_mode) ? -EISDIR : -EINVAL;
+    }
+    return fd;
+}
+
+/* Read a regular file fd into caller buffer (capacity >= max_bytes + 2).
+ * Rejects oversized files (> max_bytes) and any embedded NUL byte. */
+static int read_reg_fd_bounded(int fd, char *buf, size_t max_bytes, size_t *out_len) {
+    if (fd < 0 || !buf || !out_len) return -EINVAL;
+    *out_len = 0U;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -errno;
+    if (!S_ISREG(st.st_mode)) return -EINVAL;
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) return -EFBIG;
+
+    size_t total = 0U;
+    size_t limit = max_bytes + 1U;
+    while (total < limit) {
+        ssize_t r = read(fd, buf + total, limit - total);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (r == 0) break;
+        total += (size_t)r;
+        if (total > max_bytes) return -EFBIG;
+    }
+    if (total > 0U && memchr(buf, '\0', total) != NULL) {
+        return -EINVAL;
+    }
+    buf[total] = '\0';
+    *out_len = total;
+    return 0;
+}
+
+static int write_all_fd(int fd, const char *buf, size_t len) {
+    size_t pos = 0U;
+    while (pos < len) {
+        ssize_t w = write(fd, buf + pos, len - pos);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (w == 0) return -EIO;
+        pos += (size_t)w;
+    }
+    return 0;
+}
+
+static ssize_t read_once_eintr(int fd, char *buf, size_t cap) {
+    ssize_t n;
+    do {
+        n = read(fd, buf, cap);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+
 static void read_cur_proc_name(char *out, size_t cap) {
     if (!out || cap == 0) return;
     snprintf(out, cap, "unknown");
-    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0) {
+        struct stat st;
         char buf[256];
-        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        ssize_t n = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+                        ? read_once_eintr(fd, buf, sizeof(buf) - 1U)
+                        : -1;
         close(fd);
         if (n > 0) {
             buf[n] = '\0';
-            const char *base = strrchr(buf, '/');
-            snprintf(out, cap, "%s", base ? base + 1 : buf);
-            return;
+            if (buf[0] != '\0') {
+                const char *base = strrchr(buf, '/');
+                snprintf(out, cap, "%s", base ? base + 1 : buf);
+                return;
+            }
         }
     }
-    fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+    fd = open("/proc/self/comm", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0) {
+        struct stat st;
         char buf[128];
-        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        ssize_t n = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+                        ? read_once_eintr(fd, buf, sizeof(buf) - 1U)
+                        : -1;
         close(fd);
         if (n > 0) {
             buf[n] = '\0';
             trim_ws(buf);
-            snprintf(out, cap, "%s", buf);
+            if (buf[0] != '\0') {
+                snprintf(out, cap, "%s", buf);
+            }
         }
     }
 }
 
+static int parse_strict_bool(const char *val, int *out_bool) {
+    if (!val || !out_bool) return 0;
+    if (strcmp(val, "1") == 0 || strcmp(val, "true") == 0) {
+        *out_bool = 1;
+        return 1;
+    }
+    if (strcmp(val, "0") == 0 || strcmp(val, "false") == 0) {
+        *out_bool = 0;
+        return 1;
+    }
+    return 0;
+}
+
 static dijun_gpu_engine_t parse_engine_str(const char *s, int *out_auto) {
-    if (out_auto) *out_auto = 1;
+    /* Module #10S: default to Mali-G925 primary with ZERO silent fallback to PanVK.
+     * Only explicit "auto" enables auto_fallback by default unless overridden. */
+    if (out_auto) *out_auto = 0;
     if (!s) return DIJUN_ENGINE_MALI_HYBRIS;
     if (strcmp(s, "panvk") == 0 || strcmp(s, "panvk_kbase") == 0 || strcmp(s, "fallback") == 0) {
-        if (out_auto) *out_auto = 0;
         return DIJUN_ENGINE_PANVK_FALLBACK;
     }
     if (strcmp(s, "mali") == 0 || strcmp(s, "mali_only") == 0 || strcmp(s, "mali_hybris") == 0) {
-        if (strcmp(s, "mali_only") == 0 && out_auto) *out_auto = 0;
         return DIJUN_ENGINE_MALI_HYBRIS;
     }
     if (strcmp(s, "auto") == 0) {
+        if (out_auto) *out_auto = 1;
         return DIJUN_ENGINE_MALI_HYBRIS;
     }
     return DIJUN_ENGINE_MALI_HYBRIS;
+}
+
+int dijun_router_check_fallback_flag(const char *opt_flag_path) {
+    const char *fp = (opt_flag_path && opt_flag_path[0]) ? opt_flag_path : NULL;
+    if (!fp) {
+        const char *ep = getenv("DIJUN_GPU_FALLBACK_FLAG");
+        fp = (ep && ep[0]) ? ep : DIJUN_GPU_FALLBACK_FLAG_DEFAULT;
+    }
+    int fd = dijun_router_open_reg_nofollow_ro(fp);
+    if (fd < 0) return 0;
+
+    char buf[DIJUN_GPU_FALLBACK_FLAG_MAX_BYTES + 2U];
+    size_t n = 0U;
+    int rc = read_reg_fd_bounded(fd, buf, DIJUN_GPU_FALLBACK_FLAG_MAX_BYTES, &n);
+    close(fd);
+    if (rc != 0 || n == 0U) return 0;
+
+    trim_ws(buf);
+    if (strcmp(buf, "1") == 0 || strcmp(buf, "true") == 0 ||
+        strcmp(buf, "panvk") == 0 || strcmp(buf, "fallback") == 0) {
+        return 1;
+    }
+    return 0;
 }
 
 static int proc_matches_rule(const char *proc, const char *pattern) {
@@ -110,25 +312,50 @@ static void sanitize_proc_token(const char *proc, char *out, size_t cap) {
 
 static int is_listed_unlocked(const char *list_path, const char *proc_name) {
     if (!list_path || !proc_name || !proc_name[0]) return 0;
-    FILE *fp = fopen(list_path, "r");
-    if (!fp) return 0;
-    char line[256];
-    int hit = 0;
-    while (fgets(line, sizeof(line), fp)) {
-        char *hash = strchr(line, '#');
-        if (hash) *hash = '\0';
-        /* Format allows optional "<proc_name> <reason>" or plain "<proc_name>" */
-        trim_ws(line);
-        if (line[0] == '\0') continue;
-        char *sp = line;
-        while (*sp && !isspace((unsigned char)*sp)) sp++;
-        *sp = '\0';
-        if (strcmp(line, proc_name) == 0) {
-            hit = 1;
-            break;
-        }
+    int fd = dijun_router_open_reg_nofollow_ro(list_path);
+    if (fd < 0) return 0;
+
+    char *raw = (char *)malloc(DIJUN_GPU_CONF_MAX_BYTES + 2U);
+    if (!raw) {
+        close(fd);
+        return 0;
     }
-    fclose(fp);
+    size_t rlen = 0U;
+    int rc = read_reg_fd_bounded(fd, raw, DIJUN_GPU_CONF_MAX_BYTES, &rlen);
+    close(fd);
+    if (rc != 0) {
+        free(raw);
+        return 0;
+    }
+
+    int hit = 0;
+    const char *cur = raw;
+    const char *end = raw + rlen;
+    while (cur < end) {
+        const char *nl = (const char *)memchr(cur, '\n', (size_t)(end - cur));
+        size_t llen = nl ? (size_t)(nl - cur) : (size_t)(end - cur);
+        if (llen > 0U && llen < 256U) {
+            char line[256];
+            memcpy(line, cur, llen);
+            line[llen] = '\0';
+            char *hash = strchr(line, '#');
+            if (hash) *hash = '\0';
+            /* Format allows optional "<proc_name> <reason>" or plain "<proc_name>" */
+            trim_ws(line);
+            if (line[0] != '\0') {
+                char *sp = line;
+                while (*sp && !isspace((unsigned char)*sp)) sp++;
+                *sp = '\0';
+                if (strcmp(line, proc_name) == 0) {
+                    hit = 1;
+                    break;
+                }
+            }
+        }
+        if (!nl) break;
+        cur = nl + 1;
+    }
+    free(raw);
     return hit;
 }
 
@@ -144,29 +371,93 @@ int dijun_router_record_auto_fallback(const char *opt_list_path,
                                       const char *proc_name,
                                       const char *why) {
     if (!proc_name || !proc_name[0]) return -EINVAL;
+    size_t proc_len = strlen(proc_name);
+    /* Enforce proc_name[128] ABI bound so formatted record ALWAYS fits under 256B line reader limit */
+    if (proc_len == 0U || proc_len >= 128U) return -EINVAL;
+    for (size_t i = 0U; i < proc_len; ++i) {
+        unsigned char c = (unsigned char)proc_name[i];
+        if (c <= 0x20U || c == 0x7fU || c == '#' || isspace(c)) {
+            return -EINVAL;
+        }
+    }
+    /* Reserve room for " # " (3B) + '\n' (1B) + '\0' (1B) with llen <= 254 < 256 */
+    size_t max_why = 250U - proc_len;
+    char clean_why[128];
+    if (max_why >= sizeof(clean_why)) {
+        max_why = sizeof(clean_why) - 1U;
+    }
+    const char *raw_why = (why && why[0]) ? why : "auto_fallback";
+    size_t wi = 0U;
+    for (size_t i = 0U; raw_why[i] != '\0' && wi < max_why; ++i) {
+        unsigned char c = (unsigned char)raw_why[i];
+        clean_why[wi++] = (c < 0x20U || c == 0x7fU) ? ' ' : (char)c;
+    }
+    clean_why[wi] = '\0';
+
     const char *lp = resolve_autofb_list_path(opt_list_path);
     pthread_mutex_lock(&g_autofb_lock);
     if (is_listed_unlocked(lp, proc_name)) {
         pthread_mutex_unlock(&g_autofb_lock);
         return 0;
     }
-    int fd = open(lp, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    if (fd < 0) {
-        int err = -errno;
+    char leaf[256];
+    int dirfd = open_parent_dir_opath(lp, leaf, sizeof(leaf));
+    if (dirfd < 0) {
         pthread_mutex_unlock(&g_autofb_lock);
-        return err;
+        return dirfd;
     }
-    char rec[384];
-    int n = snprintf(rec, sizeof(rec), "%s # %s\n", proc_name, (why && why[0]) ? why : "auto_fallback");
-    if (n > 0) {
-        size_t wn = (size_t)n < sizeof(rec) ? (size_t)n : sizeof(rec) - 1U;
-        ssize_t wr = write(fd, rec, wn);
-        (void)wr;
+    struct stat pre_st;
+    if (fstatat(dirfd, leaf, &pre_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(pre_st.st_mode)) {
+            close(dirfd);
+            pthread_mutex_unlock(&g_autofb_lock);
+            return -ELOOP;
+        }
+        if (!S_ISREG(pre_st.st_mode)) {
+            close(dirfd);
+            pthread_mutex_unlock(&g_autofb_lock);
+            return S_ISDIR(pre_st.st_mode) ? -EISDIR : -EINVAL;
+        }
+    } else if (errno != ENOENT) {
+        int saved_err = errno;
+        close(dirfd);
+        pthread_mutex_unlock(&g_autofb_lock);
+        return -saved_err;
     }
+    int fd = openat(dirfd, leaf,
+                    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                    0644);
+    int saved_err = errno;
+    close(dirfd);
+    if (fd < 0) {
+        pthread_mutex_unlock(&g_autofb_lock);
+        return -saved_err;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        pthread_mutex_unlock(&g_autofb_lock);
+        return -EINVAL;
+    }
+    char rec[256];
+    int n = snprintf(rec, sizeof(rec), "%s # %s\n", proc_name, clean_why);
+    if (n <= 0 || (size_t)n >= sizeof(rec)) {
+        close(fd);
+        pthread_mutex_unlock(&g_autofb_lock);
+        return -EINVAL;
+    }
+    size_t wn = (size_t)n;
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)DIJUN_GPU_CONF_MAX_BYTES - wn) {
+        close(fd);
+        pthread_mutex_unlock(&g_autofb_lock);
+        return -EFBIG;
+    }
+    int wrc = write_all_fd(fd, rec, wn);
     close(fd);
     pthread_mutex_unlock(&g_autofb_lock);
+    if (wrc != 0) return wrc;
     dijun_trace_logf("ROUTER_AUTOFB", 0, "persisted proc=%s list=%s reason=%s",
-                     proc_name, lp, (why && why[0]) ? why : "auto_fallback");
+                     proc_name, lp, clean_why);
     return 0;
 }
 
@@ -175,9 +466,9 @@ void dijun_router_eval(const char *opt_conf_path,
                        dijun_router_decision_t *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->configured_mode = DIJUN_ENGINE_AUTO;
+    out->configured_mode = DIJUN_ENGINE_MALI_HYBRIS;
     out->selected_engine = DIJUN_ENGINE_MALI_HYBRIS;
-    out->auto_fallback_allowed = 1;
+    out->auto_fallback_allowed = 0;
 
     if (opt_proc_override && opt_proc_override[0]) {
         snprintf(out->proc_name, sizeof(out->proc_name), "%s", opt_proc_override);
@@ -202,13 +493,14 @@ void dijun_router_eval(const char *opt_conf_path,
     /* Explicit DIJUN_MALI_TRACE env var takes precedence over gpu_engine.conf */
     const char *env_trace = getenv("DIJUN_MALI_TRACE");
     if (env_trace != NULL) {
-        dijun_trace_set_enabled(strcmp(env_trace, "1") == 0 || strcmp(env_trace, "true") == 0);
+        int tb = 0;
+        dijun_trace_set_enabled(parse_strict_bool(env_trace, &tb) ? tb : 0);
     }
 
-    /* Environment variable has highest priority */
+    /* Priority 1: DIJUN_GPU_ENGINE environment variable */
     const char *env_eng = getenv("DIJUN_GPU_ENGINE");
     if (env_eng && env_eng[0]) {
-        int allow_fb = 1;
+        int allow_fb = 0;
         dijun_gpu_engine_t eng = parse_engine_str(env_eng, &allow_fb);
         out->configured_mode = (strcmp(env_eng, "auto") == 0) ? DIJUN_ENGINE_AUTO : eng;
         out->selected_engine = eng;
@@ -217,76 +509,118 @@ void dijun_router_eval(const char *opt_conf_path,
         return;
     }
 
-    /* Config file parsing: default=mali|mali_only|panvk|auto, auto_fallback=0|1,
-     * fallback_proc=..., primary_proc=..., trace=0|1 */
-    FILE *fp = fopen(conf_path, "r");
-    if (!fp && !explicit_conf) {
-        fp = fopen(DIJUN_GPU_CONF_VENDOR, "r");
-        if (fp) {
+    /* Priority 2: Explicit reversible fallback flag file (/data/vendor/dijun/mali_hybris/fallback
+     * or env DIJUN_GPU_FALLBACK_FLAG). Ignored safely if directory, symlink, FIFO, or invalid. */
+    if (dijun_router_check_fallback_flag(NULL)) {
+        out->configured_mode = DIJUN_ENGINE_PANVK_FALLBACK;
+        out->selected_engine = DIJUN_ENGINE_PANVK_FALLBACK;
+        out->auto_fallback_allowed = 0;
+        out->fallback_triggered = 1;
+        snprintf(out->reason, sizeof(out->reason), "explicit_fallback_flag");
+        return;
+    }
+
+    /* Priority 3: Config file parsing via hardened O_PATH/O_NOFOLLOW/O_NONBLOCK open.
+     * Supports: default=mali|mali_only|mali_hybris|panvk|auto, auto_fallback=0|1|false|true,
+     * fallback_proc=..., primary_proc=..., trace=0|1|false|true */
+    int cfd = dijun_router_open_reg_nofollow_ro(conf_path);
+    if (cfd < 0 && !explicit_conf) {
+        cfd = dijun_router_open_reg_nofollow_ro(DIJUN_GPU_CONF_VENDOR);
+        if (cfd >= 0) {
             snprintf(out->config_path, sizeof(out->config_path), "%s", DIJUN_GPU_CONF_VENDOR);
         }
     }
-    if (fp) {
-        char line[256];
-        int proc_matched = 0;
-        int fallback_matched = 0;
-        int conf_auto_fallback = 1;
-        int default_mali_only = 0;
-        while (fgets(line, sizeof(line), fp)) {
-            char *hash = strchr(line, '#');
-            if (hash) *hash = '\0';
-            trim_ws(line);
-            if (line[0] == '\0') continue;
-            char *eq = strchr(line, '=');
-            if (!eq) continue;
-            *eq = '\0';
-            char *key = line;
-            char *val = eq + 1;
-            trim_ws(key);
-            trim_ws(val);
+    if (cfd >= 0) {
+        char *raw = (char *)malloc(DIJUN_GPU_CONF_MAX_BYTES + 2U);
+        size_t rlen = 0U;
+        int rrc = raw ? read_reg_fd_bounded(cfd, raw, DIJUN_GPU_CONF_MAX_BYTES, &rlen) : -ENOMEM;
+        close(cfd);
+        if (rrc == 0) {
+            int primary_matched = 0;
+            int fallback_matched = 0;
+            int conf_auto_explicit = 0;
+            int conf_auto_val = 0;
+            int default_mali_only = 0;
+            int default_is_auto = 0;
+            dijun_gpu_engine_t default_eng = DIJUN_ENGINE_MALI_HYBRIS;
 
-            if (strcmp(key, "trace") == 0) {
-                if (getenv("DIJUN_MALI_TRACE") == NULL) {
-                    dijun_trace_set_enabled(strcmp(val, "1") == 0 || strcmp(val, "true") == 0);
+            const char *cur = raw;
+            const char *end = raw + rlen;
+            while (cur < end) {
+                const char *nl = (const char *)memchr(cur, '\n', (size_t)(end - cur));
+                size_t llen = nl ? (size_t)(nl - cur) : (size_t)(end - cur);
+                if (llen > 0U && llen < 256U) {
+                    char line[256];
+                    memcpy(line, cur, llen);
+                    line[llen] = '\0';
+                    char *hash = strchr(line, '#');
+                    if (hash) *hash = '\0';
+                    trim_ws(line);
+                    char *eq = (line[0] != '\0') ? strchr(line, '=') : NULL;
+                    if (eq) {
+                        *eq = '\0';
+                        char *key = line;
+                        char *val = eq + 1;
+                        trim_ws(key);
+                        trim_ws(val);
+
+                        if (strcmp(key, "trace") == 0) {
+                            if (getenv("DIJUN_MALI_TRACE") == NULL) {
+                                int tb = 0;
+                                if (parse_strict_bool(val, &tb)) {
+                                    dijun_trace_set_enabled(tb);
+                                }
+                            }
+                        } else if (strcmp(key, "auto_fallback") == 0) {
+                            int ab = 0;
+                            conf_auto_explicit = 1;
+                            /* Fail-closed: malformed value disables silent fallback */
+                            conf_auto_val = parse_strict_bool(val, &ab) ? ab : 0;
+                        } else if (strcmp(key, "default") == 0) {
+                            int def_auto = 0;
+                            default_eng = parse_engine_str(val, &def_auto);
+                            default_mali_only = (strcmp(val, "mali_only") == 0);
+                            default_is_auto = (strcmp(val, "auto") == 0);
+                            if (!primary_matched && !fallback_matched) {
+                                out->configured_mode = default_is_auto ? DIJUN_ENGINE_AUTO : default_eng;
+                                out->selected_engine = default_eng;
+                                snprintf(out->reason, sizeof(out->reason), "conf_default=%s", val);
+                            }
+                        } else if (strcmp(key, "fallback_proc") == 0 && proc_matches_rule(out->proc_name, val)) {
+                            out->configured_mode = DIJUN_ENGINE_PANVK_FALLBACK;
+                            out->selected_engine = DIJUN_ENGINE_PANVK_FALLBACK;
+                            fallback_matched = 1;
+                            snprintf(out->reason, sizeof(out->reason), "conf_fallback_proc=%s", val);
+                        } else if (strcmp(key, "primary_proc") == 0 && !fallback_matched &&
+                                   proc_matches_rule(out->proc_name, val)) {
+                            out->configured_mode = DIJUN_ENGINE_MALI_HYBRIS;
+                            out->selected_engine = DIJUN_ENGINE_MALI_HYBRIS;
+                            primary_matched = 1;
+                            snprintf(out->reason, sizeof(out->reason), "conf_primary_proc=%s", val);
+                        }
+                    }
                 }
-            } else if (strcmp(key, "auto_fallback") == 0) {
-                conf_auto_fallback = (strcmp(val, "0") != 0 && strcmp(val, "false") != 0);
-                if (out->selected_engine == DIJUN_ENGINE_MALI_HYBRIS &&
-                    (proc_matched || !default_mali_only)) {
-                    out->auto_fallback_allowed = conf_auto_fallback;
-                }
-            } else if (strcmp(key, "default") == 0 && !proc_matched) {
-                int allow_fb = conf_auto_fallback;
-                dijun_gpu_engine_t eng = parse_engine_str(val, &allow_fb);
-                default_mali_only = (strcmp(val, "mali_only") == 0);
-                out->configured_mode = (strcmp(val, "auto") == 0) ? DIJUN_ENGINE_AUTO : eng;
-                out->selected_engine = eng;
-                if (eng == DIJUN_ENGINE_PANVK_FALLBACK || default_mali_only) {
-                    out->auto_fallback_allowed = 0;
-                } else {
-                    out->auto_fallback_allowed = conf_auto_fallback;
-                }
-                snprintf(out->reason, sizeof(out->reason), "conf_default=%s", val);
-            } else if (strcmp(key, "fallback_proc") == 0 && proc_matches_rule(out->proc_name, val)) {
-                out->configured_mode = DIJUN_ENGINE_PANVK_FALLBACK;
-                out->selected_engine = DIJUN_ENGINE_PANVK_FALLBACK;
+                if (!nl) break;
+                cur = nl + 1;
+            }
+
+            /* Order-independent final auto_fallback settlement (zero silent fallback by default) */
+            if (fallback_matched) {
                 out->auto_fallback_allowed = 0;
-                proc_matched = 1;
-                fallback_matched = 1;
-                snprintf(out->reason, sizeof(out->reason), "conf_fallback_proc=%s", val);
-            } else if (strcmp(key, "primary_proc") == 0 && !fallback_matched &&
-                       proc_matches_rule(out->proc_name, val)) {
-                out->configured_mode = DIJUN_ENGINE_MALI_HYBRIS;
-                out->selected_engine = DIJUN_ENGINE_MALI_HYBRIS;
-                out->auto_fallback_allowed = conf_auto_fallback;
-                proc_matched = 1;
-                snprintf(out->reason, sizeof(out->reason), "conf_primary_proc=%s", val);
+            } else if (primary_matched) {
+                out->auto_fallback_allowed = conf_auto_explicit ? conf_auto_val : (default_is_auto ? 1 : 0);
+            } else if (default_eng == DIJUN_ENGINE_PANVK_FALLBACK || default_mali_only) {
+                out->auto_fallback_allowed = 0;
+            } else if (default_is_auto) {
+                out->auto_fallback_allowed = conf_auto_explicit ? conf_auto_val : 1;
+            } else {
+                out->auto_fallback_allowed = conf_auto_explicit ? conf_auto_val : 0;
             }
         }
-        fclose(fp);
+        free(raw);
     }
 
-    /* Check persistent auto-fallback list when auto_fallback is permitted */
+    /* Check persistent auto-fallback list ONLY when auto_fallback is explicitly permitted */
     if (out->selected_engine == DIJUN_ENGINE_MALI_HYBRIS &&
         out->auto_fallback_allowed &&
         dijun_router_is_auto_fallback_listed(NULL, out->proc_name)) {
@@ -313,42 +647,77 @@ int dijun_router_begin_mali_init(dijun_router_decision_t *decision) {
         return 0;
     }
     const char *sdir = resolve_sentinel_dir();
-    (void)mkdir(sdir, 0755);
+    if (validate_abs_path(sdir) != 0) {
+        return 0;
+    }
+
+    char sp_leaf[256];
+    int pfd = open_parent_dir_opath(sdir, sp_leaf, sizeof(sp_leaf));
+    if (pfd >= 0) {
+        (void)mkdirat(pfd, sp_leaf, 0755);
+        close(pfd);
+    }
 
     char tok[128];
     char spath[512];
     sanitize_proc_token(decision->proc_name, tok, sizeof(tok));
-    snprintf(spath, sizeof(spath), "%s/%s.pending", sdir, tok);
+    int sn = snprintf(spath, sizeof(spath), "%s/%s.pending", sdir, tok);
+    if (sn <= 0 || (size_t)sn >= sizeof(spath)) {
+        return 0;
+    }
 
     pthread_mutex_lock(&g_autofb_lock);
+    char leaf[256];
+    int dirfd = open_parent_dir_opath(spath, leaf, sizeof(leaf));
+    if (dirfd < 0) {
+        pthread_mutex_unlock(&g_autofb_lock);
+        return 0;
+    }
     int prev_crashes = 0;
-    int rfd = open(spath, O_RDONLY | O_CLOEXEC);
+    struct stat pre_st;
+    int pre_exists = (fstatat(dirfd, leaf, &pre_st, AT_SYMLINK_NOFOLLOW) == 0);
+    if (pre_exists && !S_ISREG(pre_st.st_mode)) {
+        close(dirfd);
+        pthread_mutex_unlock(&g_autofb_lock);
+        return 0;
+    }
+    int rfd = pre_exists ? openat(dirfd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) : -1;
     if (rfd >= 0) {
-        char cbuf[32];
-        ssize_t n = read(rfd, cbuf, sizeof(cbuf) - 1);
-        close(rfd);
-        if (n > 0) {
-            cbuf[n] = '\0';
-            prev_crashes = atoi(cbuf);
-            if (prev_crashes < 0) prev_crashes = 0;
+        char cbuf[34];
+        size_t n = 0U;
+        if (read_reg_fd_bounded(rfd, cbuf, 31U, &n) == 0 && n > 0U) {
+            trim_ws(cbuf);
+            char *ep = NULL;
+            errno = 0;
+            long v = strtol(cbuf, &ep, 10);
+            if (errno == 0 && ep != cbuf && *ep == '\0' && v > 0 && v < 1000) {
+                prev_crashes = (int)v;
+            }
         }
+        close(rfd);
     }
     if (prev_crashes >= 2) {
-        (void)unlink(spath);
+        (void)unlinkat(dirfd, leaf, 0);
+        close(dirfd);
         pthread_mutex_unlock(&g_autofb_lock);
         dijun_router_mark_fallback(decision, "crash_sentinel_2x");
         return 1;
     }
-    int wfd = open(spath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int wfd = openat(dirfd, leaf,
+                     O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                     0644);
     if (wfd >= 0) {
-        char wbuf[32];
-        int len = snprintf(wbuf, sizeof(wbuf), "%d\n", prev_crashes + 1);
-        if (len > 0) {
-            ssize_t wr = write(wfd, wbuf, (size_t)len);
-            (void)wr;
+        struct stat wst;
+        if (fstat(wfd, &wst) == 0 && S_ISREG(wst.st_mode)) {
+            char wbuf[32];
+            int len = snprintf(wbuf, sizeof(wbuf), "%d\n", prev_crashes + 1);
+            if (len > 0) {
+                (void)write_all_fd(wfd, wbuf, (size_t)len);
+            }
         }
         close(wfd);
     }
+    close(dirfd);
     pthread_mutex_unlock(&g_autofb_lock);
     return 0;
 }
@@ -357,13 +726,22 @@ void dijun_router_end_mali_init(dijun_router_decision_t *decision, int success, 
     if (!decision) return;
     if (decision->proc_name[0]) {
         const char *sdir = resolve_sentinel_dir();
-        char tok[128];
-        char spath[512];
-        sanitize_proc_token(decision->proc_name, tok, sizeof(tok));
-        snprintf(spath, sizeof(spath), "%s/%s.pending", sdir, tok);
-        pthread_mutex_lock(&g_autofb_lock);
-        (void)unlink(spath);
-        pthread_mutex_unlock(&g_autofb_lock);
+        if (validate_abs_path(sdir) == 0) {
+            char tok[128];
+            char spath[512];
+            sanitize_proc_token(decision->proc_name, tok, sizeof(tok));
+            int sn = snprintf(spath, sizeof(spath), "%s/%s.pending", sdir, tok);
+            if (sn > 0 && (size_t)sn < sizeof(spath)) {
+                pthread_mutex_lock(&g_autofb_lock);
+                char leaf[256];
+                int dirfd = open_parent_dir_opath(spath, leaf, sizeof(leaf));
+                if (dirfd >= 0) {
+                    (void)unlinkat(dirfd, leaf, 0);
+                    close(dirfd);
+                }
+                pthread_mutex_unlock(&g_autofb_lock);
+            }
+        }
     }
     if (!success) {
         dijun_router_mark_fallback(decision, why ? why : "mali_init_failed");
@@ -552,6 +930,9 @@ int dijun_sem_ledger_export_or_synth_fd(uint64_t sem_handle,
     dijun_sem_state_t st = dijun_sem_ledger_query(sem_handle, &exp);
     if (st == DIJUN_SEM_RESET) {
         int sfd = eventfd(1U, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (sfd < 0) {
+            return -errno;
+        }
         *out_fd = sfd;
         if (out_was_synthesized) *out_was_synthesized = 1;
         dijun_trace_logf("SEM_LEDGER", 0, "RESET sem=%llu -> synth ready fd=%d",

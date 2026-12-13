@@ -1,6 +1,7 @@
 {
   "src": [
     "pages/Index",
+    "pages/FeedbackLogPage",
     "pages/QuickTile",
     "pages/InstallSheet"
   ]

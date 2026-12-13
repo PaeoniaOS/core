@@ -2,7 +2,7 @@
 
 # UniOHOS/core
 
-**Core OpenHarmony Runtime Framework, `TPIDR_EL0` Hybris GPU Bridge, Bionic Sidecar, `AnCo` Container Engine & System Components**
+**Core OpenHarmony Runtime Framework, `TPIDR_EL0` Hybris GPU Bridge, Bionic Sidecar, Android Container Engine & System Components (R3.5.2)**
 
 > **Early Development & Compliance**: UniOHOS is under active development and interfaces may change. Public repositories contain source code, recipes, and documentation only (no proprietary firmware or prebuilt commercial images); see [`LEGAL.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.md) for full compliance and non-affiliation terms.
 
@@ -17,7 +17,7 @@ Maintaining these five runtime subsystems in one `Apache-2.0` repository keeps s
 | [`early-bringup/`](early-bringup/) | Modular Stage-0/Stage-1 PID1 router (`stage1-init`), `misc+0x1000` persistent early log, and ConfigFS `USB ACM` / `hdc` controller guard (`usb-udc-guard`). |
 | [`sidecar-runtime/`](sidecar-runtime/) | Isolated Android Bionic mount/linker namespace launcher, critical partition `ro,norecovery` mount guard, shared property arena, and typed IPC protocol headers (SoC-specific audio/DSP bridges reside in `UniOHOS-Devices/*-bsp`). |
 | [`hybris-bridge/`](hybris-bridge/) | ARM64 static `bti c` `TPIDR_EL0` dual-TLS zero-copy GPU trampoline pools (`.data.rel.ro`, zero `TEXTREL`), Musl<->Bionic ABI shim, WSI bridge, and automatic Mesa `PanVK`/`Turnip` fallback router. |
-| [`anco-engine/`](anco-engine/) | `AnCo` container runtime (`anco-runtime`): `XComponent` viewport composition, `FUSE_PASSTHROUGH` storage, `cgroup.freeze` standby suspension, and audio/camera/IME/APK bridge daemons. |
+| [`android-container/`](android-container/) | Android Container runtime (`android-container/runtime`): `XComponent` viewport composition, `FUSE_PASSTHROUGH` storage, `cgroup.freeze` standby suspension, and audio/camera/IME/APK bridge daemons. |
 | [`device-parts/`](device-parts/) | Settings hardware control extension (`control-center` driven by per-device `capabilities.json` + standalone `hap-signer`) and native 120Hz GLES3 real-time SDF shader [`bootanimation/`](device-parts/bootanimation/). Graphical recovery and `fastbootd` live in [`UniOHOS/recovery`](https://github.com/UniOHOS/recovery). |
 
 ---
@@ -26,8 +26,8 @@ Maintaining these five runtime subsystems in one `Apache-2.0` repository keeps s
 
 `UniOHOS/core` is organized around cross-platform runtime boundaries, and current hardware testing has been conducted on **Xiaomi 15S Pro (`dijun` / Xiaomi `XRING O1`)**:
 
-- **Cross-device modules (untested on other hardware)**: `device-parts/bootanimation/`, `hap-signer/`, the ARM64 `TPIDR_EL0` trampoline/Bionic loader core in `hybris-bridge/`, the namespace/IPC skeleton in `sidecar-runtime/`, and the `AnCo` viewport/host bridge framework. Real-device test reports and PRs on other SoCs are welcome.
-- **Remaining `XRING O1` / `dijun` reference defaults**: Several files still carry `dijun_*` symbol/file prefixes or reference hardware paths (such as default UDC names in `usb-udc-guard`, Arm Mali/G925 paths in `hybris-bridge`, and `smart_chg` sysfs paths in `control-center`). Board-specific `AnCo` `.prop` files and OEM TEE DRM backends are already separated into `UniOHOS-Devices/xiaomi-xring-o1-bsp`. Remaining defaults are kept to preserve parity with tested builds and will be parameterized as additional devices are added.
+- **Cross-device modules (untested on other hardware)**: `device-parts/bootanimation/`, `hap-signer/`, the ARM64 `TPIDR_EL0` trampoline/Bionic loader core in `hybris-bridge/`, the namespace/IPC skeleton in `sidecar-runtime/`, and the Android Container viewport/host bridge framework. Real-device test reports and PRs on other SoCs are welcome.
+- **Remaining `XRING O1` / `dijun` reference defaults**: Several files still carry `dijun_*` symbol/file prefixes or reference hardware paths (such as default UDC names in `usb-udc-guard`, Arm Mali/G925 paths in `hybris-bridge`, and `smart_chg` sysfs paths in `control-center`). Board-specific Android Container `.prop` files and OEM TEE DRM backends are already separated into `UniOHOS-Devices/xiaomi-xring-o1-bsp`. Remaining defaults are kept to preserve parity with tested builds and will be parameterized as additional devices are added.
 
 ---
 

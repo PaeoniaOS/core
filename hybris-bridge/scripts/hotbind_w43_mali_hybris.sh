@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 # Reversible hotbind deployment script for Mali-Hybris Dual-Engine GPU
-# Strictly compatible with toybox/mksh/POSIX sh (no BRE pipe escape in grep, no bashisms, no recursive-force-remove).
+# Strictly compatible with toybox/mksh/POSIX sh (no BRE pipe escape in grep, no bashisms, no recursive-remove).
 # Safety: keeps Screen off (BRI=0) before/after operations; never writes to ro EROFS /vendor or super.
 set -eu
 
@@ -125,7 +125,7 @@ fix_stage_dac_perms() {
     done
     for f in "$DEV_OS4_LIB"/*.so; do
         if [ -f "$f" ]; then
-            chmod 0644 "$f" 2>/dev/null || true
+            chmod 0755 "$f" 2>/dev/null || true
             chcon u:object_r:vendor_lib_file:s0 "$f" 2>/dev/null || true
         fi
     done

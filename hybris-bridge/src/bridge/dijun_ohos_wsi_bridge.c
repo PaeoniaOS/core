@@ -606,11 +606,103 @@ static uint64_t query_fd_byte_size(int fd) {
     return 0ULL;
 }
 
-/* W48-P4 + W49B DMTA v4: Resolve exact YUV slice_height UV offset and enforce tail-page ('DMTA') &
- * physical DMA-BUF EOF boundaries so Mali GPU never samples across unmapped pages.
- * Note: dijun_buffer_vdi buffers tagged with 'DJMD' ALWAYS keep compact UV offset (stride * height)
- * even when USE_VIDEO_DECODER reserves align(height, 64) backing capacity ahead of the DMTA page,
- * unless reserve[base+4] explicitly carries a non-zero coded slice_height. */
+#define DIJUN_DMTA_V4_MAGIC           0x444D5441U /* 'DMTA' */
+#define DIJUN_DMTA_V4_VERSION         4U
+#define DIJUN_DMTA_V4_MAX_KEYS        32U
+#define DIJUN_DMTA_V4_ENTRY_ACTIVE    1U
+#define DIJUN_DMTA_V4_ARENA_OFFSET    (32U + DIJUN_DMTA_V4_MAX_KEYS * 12U) /* 416 B */
+#define DIJUN_DMTA_V4_ARENA_SIZE      (4096U - DIJUN_DMTA_V4_ARENA_OFFSET) /* 3680 B */
+#define DIJUN_DMTA_KEY_DIJUN_SLICE_H  0x444A5348U /* 'DJSH' */
+
+/* Zero-side-effect, SIGBUS-safe reader for dijun_buffer_vdi's trailing 4KB 'DMTA' v4 page.
+ * Returns 1 if the trailing page carries valid ('DMTA', v4) magic/version (proving buffer
+ * originated from dijun_buffer_vdi even when OHOS Surface/BufferQueue IPC strips reserveInts),
+ * and optionally extracts DMTA_KEY_DIJUN_SLICE_H (0x444A5348) via seqlock-verified read. */
+static int probe_dmta_v4_tail_page(int fd,
+                                   uint64_t fd_bytes,
+                                   uint64_t raw_cap,
+                                   uint32_t height,
+                                   uint32_t *out_dmta_sh) {
+    if (out_dmta_sh) {
+        *out_dmta_sh = 0U;
+    }
+    if (fd < 0 || raw_cap < 8192ULL || (raw_cap & 4095ULL) != 0ULL || fd_bytes < raw_cap) {
+        return 0;
+    }
+    uint64_t tail_off = raw_cap - 4096ULL;
+    if (tail_off > (uint64_t)INT64_MAX) {
+        return 0;
+    }
+    void *mp = mmap(NULL, 4096U, PROT_READ, MAP_SHARED, fd, (off_t)tail_off);
+    if (mp == MAP_FAILED) {
+        return 0;
+    }
+    const uint32_t *u32 = (const uint32_t *)mp;
+    const uint8_t *bytes = (const uint8_t *)mp;
+    uint32_t magic = __atomic_load_n(&u32[0], __ATOMIC_ACQUIRE);
+    uint32_t ver = __atomic_load_n(&u32[1], __ATOMIC_ACQUIRE);
+    if (magic != DIJUN_DMTA_V4_MAGIC || ver != DIJUN_DMTA_V4_VERSION) {
+        (void)munmap(mp, 4096U);
+        return 0;
+    }
+
+    uint32_t parsed_sh = 0U;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        uint32_t seq1 = __atomic_load_n(&u32[3], __ATOMIC_ACQUIRE);
+        if ((seq1 & 1U) != 0U) {
+            continue;
+        }
+        uint32_t count = __atomic_load_n(&u32[4], __ATOMIC_ACQUIRE);
+        uint32_t cand_sh = 0U;
+        if (count <= DIJUN_DMTA_V4_MAX_KEYS) {
+            for (uint32_t k = 0U; k < count; ++k) {
+                const uint32_t *ent = u32 + 8U + k * 3U;
+                uint32_t e_key = __atomic_load_n(&ent[0], __ATOMIC_RELAXED);
+                uint32_t e_ol = __atomic_load_n(&ent[1], __ATOMIC_RELAXED);
+                uint32_t e_flg = __atomic_load_n(&ent[2], __ATOMIC_RELAXED);
+                uint32_t e_off = e_ol & 0xFFFFU;
+                uint32_t e_len = (e_ol >> 16U) & 0xFFFFU;
+                if (e_flg != DIJUN_DMTA_V4_ENTRY_ACTIVE || e_len < 4U) {
+                    continue;
+                }
+                if (e_off + e_len > DIJUN_DMTA_V4_ARENA_SIZE) {
+                    continue;
+                }
+                if (e_key == DIJUN_DMTA_KEY_DIJUN_SLICE_H) {
+                    const uint8_t *vp = bytes + DIJUN_DMTA_V4_ARENA_OFFSET + e_off;
+                    uint32_t sh = ((uint32_t)vp[0]) |
+                                  ((uint32_t)vp[1] << 8U) |
+                                  ((uint32_t)vp[2] << 16U) |
+                                  ((uint32_t)vp[3] << 24U);
+                    if (sh >= height && sh <= height + 128U) {
+                        cand_sh = sh;
+                    }
+                }
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t seq2 = __atomic_load_n(&u32[3], __ATOMIC_ACQUIRE);
+        if (seq2 == seq1) {
+            parsed_sh = cand_sh;
+            break;
+        }
+    }
+
+    (void)munmap(mp, 4096U);
+    if (out_dmta_sh && parsed_sh > 0U) {
+        *out_dmta_sh = parsed_sh;
+    }
+    return 1;
+}
+
+/* W48-P4 + W49B + #03-R3.5 DMTA v4: Resolve exact YUV slice_height UV offset and enforce
+ * tail-page ('DMTA') & physical DMA-BUF EOF boundaries so Mali GPU never samples across
+ * unmapped pages.
+ * Note: dijun_buffer_vdi buffers (identified via 'DJMD' reserve tag OR trailing 4KB 'DMTA' v4
+ * page when OHOS Surface/BufferQueue Binder IPC strips reserveInts) ALWAYS keep compact UV
+ * offset (stride * height) even when USE_VIDEO_DECODER reserves align(height, 64) backing
+ * capacity ahead of the DMTA page, unless reserve[base+4] or DMTA_KEY_DIJUN_SLICE_H explicitly
+ * carries a coded slice_height > height that fits inside usable_pixel_cap. */
 static int resolve_yuv_slice_and_alloc_bounds(const dijun_ohos_buffer_handle_t *bh,
                                               uint32_t stride_bytes,
                                               uint32_t height,
@@ -656,8 +748,15 @@ static int resolve_yuv_slice_and_alloc_bounds(const dijun_ohos_buffer_handle_t *
             }
         }
 
+        uint32_t dmta_sh = 0U;
+        int has_dmta = probe_dmta_v4_tail_page(bh->fd, fd_bytes, raw_cap, height, &dmta_sh);
+        if (has_dmta && raw_cap >= 8192ULL && usable_pixel_cap > raw_cap - 4096ULL) {
+            usable_pixel_cap = raw_cap - 4096ULL;
+        }
+
         uint32_t exp_sh = extract_explicit_bh_slice_height(bh, height);
         if (exp_sh > height) {
+            /* Priority 1: Explicit BufferHandle::reserve[base+4] */
             uint64_t req = compute_yuv_total_for_slice_h(norm_fmt, stride_bytes, height, exp_sh);
             if (req <= usable_pixel_cap || (exp_sh > height && req <= raw_cap && fd_bytes == 0ULL)) {
                 slice_h = exp_sh;
@@ -666,9 +765,24 @@ static int resolve_yuv_slice_and_alloc_bounds(const dijun_ohos_buffer_handle_t *
                                  "clamped explicit slice_height=%u -> %u to stay inside usable_cap=%llu",
                                  exp_sh, height, (unsigned long long)usable_pixel_cap);
             }
-        } else if (!bh_has_djmd_tag(bh)) {
-            /* Detect unflagged external VPU coded-height buffers (16-row AVC or 64-row HEVC/VP9/AV1)
-             * strictly when NOT allocated by dijun_buffer_vdi ('DJMD') and bh->size matches coded layout. */
+        } else if (dmta_sh > height) {
+            /* Priority 2: Explicit DMTA_KEY_DIJUN_SLICE_H (0x444A5348) in 4KB 'DMTA' v4 tail page */
+            uint64_t req = compute_yuv_total_for_slice_h(norm_fmt, stride_bytes, height, dmta_sh);
+            if (req <= usable_pixel_cap) {
+                slice_h = dmta_sh;
+            } else {
+                dijun_trace_logf("WSI_SLICE_CLAMP", (int32_t)dmta_sh,
+                                 "clamped dmta slice_height=%u -> %u to stay inside usable_cap=%llu",
+                                 dmta_sh, height, (unsigned long long)usable_pixel_cap);
+            }
+        } else if (bh_has_djmd_tag(bh) || has_dmta) {
+            /* Priority 3: Confirmed dijun_buffer_vdi buffer ('DJMD' or 'DMTA' v4 tail page)
+             * MUST keep compact slice_h = height even after Binder IPC strips reserveInts. */
+            slice_h = height;
+        } else {
+            /* Priority 4: Detect unflagged external VPU coded-height buffers (16-row AVC or
+             * 64-row HEVC/VP9/AV1) strictly when NOT allocated by dijun_buffer_vdi ('DJMD'/'DMTA')
+             * and bh->size matches coded layout. */
             uint32_t cands[2] = { (height + 15U) & ~15U, (height + 63U) & ~63U };
             for (size_t i = 0; i < 2U; ++i) {
                 uint32_t csh = cands[i];

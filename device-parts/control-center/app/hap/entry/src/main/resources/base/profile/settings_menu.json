@@ -2,11 +2,25 @@
   "menus": [
     {
       "key": "dijun_xring_advanced_settings",
+      "parentKey": "system_and_updates",
       "menuType": "EntryMenu",
       "showCondition": "true",
       "titleResource": "EntryAbility_label",
       "iconResource": "app_icon",
       "summaryResource": "EntryAbility_summary",
+      "stateDbKey": "",
+      "stateDefault": "",
+      "switchDbKey": "",
+      "switchDefault": ""
+    },
+    {
+      "key": "dijun_feedback_and_logs",
+      "parentKey": "dijun_xring_advanced_settings",
+      "menuType": "EntryMenu",
+      "showCondition": "true",
+      "titleResource": "FeedbackLog_label",
+      "iconResource": "app_icon",
+      "summaryResource": "FeedbackLog_summary",
       "stateDbKey": "",
       "stateDefault": "",
       "switchDbKey": "",

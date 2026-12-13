@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include "uniohos_scene.h"
+#include "uniohos_uobp.h"
 #include "uniohos_wordmark.h"
 
 #ifdef __cplusplus
@@ -27,6 +28,13 @@ void uniohos_gles_render(uniohos_gles_renderer_t *r,
                          int height,
                          const uniohos_scene_state_t *st,
                          const uniohos_wordmark_atlas_t *atlas);
+
+void uniohos_gles_render_uobp(uniohos_gles_renderer_t *r,
+                              int width,
+                              int height,
+                              uniohos_uobp_pack_t *pack,
+                              uint32_t frame_idx,
+                              float fade_alpha);
 
 void uniohos_gles_clear_black(uniohos_gles_renderer_t *r, int width, int height);
 

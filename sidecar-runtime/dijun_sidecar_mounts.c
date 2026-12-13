@@ -32,9 +32,9 @@ int dijun_parse_init_args(int argc, char **argv, struct dijun_init_opts *opts)
 {
     if (!opts) return -EINVAL;
     opts->stage = DIJUN_STAGE_S0;
-    opts->core_erofs = "/data/dijun-sidecar/sidecar_core.erofs";
-    opts->cam_erofs = "/data/hmos_cam/camera_os4050_assets.erofs";
-    opts->modem_erofs = "/data/hmos_modem/hmos_modem_m6.erofs";
+    opts->core_erofs = "/vendor/etc/sidecar/sidecar_m4_unified.erofs";
+    opts->cam_erofs = DIJUN_BUILTIN_CAM_EROFS_PATH;
+    opts->modem_erofs = NULL;
     opts->npu_erofs = DIJUN_DEFAULT_NPU_EROFS_PATH;
     opts->uwb_erofs = DIJUN_DEFAULT_UWB_EROFS_PATH;
     opts->allow_fastcharge_auth = false;
@@ -99,7 +99,10 @@ bool dijun_is_cam_modem_bind_candidate(const char *host_path)
     const char *base = host_path + 5;
 
     if (has_prefix(base, "video") && is_digits_only(base + 5)) return true;
+    if (has_prefix(base, "v4l-subdev") && is_digits_only(base + 10)) return true;
     if (has_prefix(base, "media") && is_digits_only(base + 5)) return true;
+    if (strcmp(base, "camlog") == 0 || strcmp(base, "cameralog") == 0) return true;
+    if (strcmp(base, "ois") == 0 || (has_prefix(base, "ois") && is_digits_only(base + 3))) return true;
     if (strcmp(base, "vi530x") == 0) return true;
     if (strcmp(base, "stmvl53l8") == 0) return true;
     if (strcmp(base, "xr_dmabuf_helper") == 0) return true;
@@ -107,9 +110,11 @@ bool dijun_is_cam_modem_bind_candidate(const char *host_path)
     if (strcmp(base, "xring_venc") == 0) return true;
     if (strcmp(base, "xring_vpu_memmap") == 0) return true;
     if (strcmp(base, "memalloc") == 0) return true;
+    if (strcmp(base, "xrisp-manager") == 0) return true;
     if (strcmp(base, "xrisp-reg") == 0) return true;
     if (strcmp(base, "xrisp-rproc") == 0) return true;
     if (strcmp(base, "xrisp_ramlog") == 0) return true;
+    if (has_prefix(base, "xrisp") && base[5] != '\0' && strchr(base + 5, '/') == NULL) return true;
     if (strcmp(base, "xvp_queue") == 0) return true;
     if (strcmp(base, "xvp") == 0) return true;
     if (strcmp(base, "mali0") == 0) return true;
@@ -690,4 +695,220 @@ int dijun_mount_readonly_overlay_or_bind(const char *const *candidate_dirs, size
         return 0;
     }
     return -errno;
+}
+
+static int mkdir_tree_local(const char *path, mode_t mode)
+{
+    if (!path || path[0] == '\0') return -EINVAL;
+    char tmp[512];
+    int n = snprintf(tmp, sizeof(tmp), "%s", path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return -ENAMETOOLONG;
+    for (char *p = tmp + 1; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -errno;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -errno;
+    return 0;
+}
+
+int dijun_mount_persist_ro_labeled(const char *src_dev, const char *target_dir,
+                                   const char *fstype, dijun_mount_fn_t mount_fn)
+{
+    if (!src_dev || !target_dir || !fstype) return -EINVAL;
+    int rc = dijun_mount_ufs_ro_checked(src_dev, target_dir, "persist", fstype,
+                                        DIJUN_PERSIST_SELINUX_CONTEXT_OPT, mount_fn);
+    if (rc == -EINVAL) {
+        /* Fallback only if host/kernel filesystem lacks SELinux context= mount support */
+        rc = dijun_mount_ufs_ro_checked(src_dev, target_dir, "persist", fstype,
+                                        NULL, mount_fn);
+    }
+    return rc;
+}
+
+static int bind_dir_readonly(const char *src_dir, const char *dst_dir, dijun_mount_fn_t fn)
+{
+    if (fn(src_dir, dst_dir, NULL, MS_BIND, NULL) != 0) {
+        return -errno;
+    }
+    unsigned long ro_flags = MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV;
+    if (fn(NULL, dst_dir, NULL, ro_flags, NULL) != 0) {
+        /* Preserve at least MS_REMOUNT|MS_BIND|MS_RDONLY if kernel rejects stricter flags */
+        if (fn(NULL, dst_dir, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) != 0) {
+            return -errno;
+        }
+    }
+    return 0;
+}
+
+int dijun_bind_host_mali_hybris_ro(const char *host_mali_dir, const char *sidecar_root,
+                                   bool bind_mali_drv_compat, dijun_mount_fn_t mount_fn)
+{
+    if (!host_mali_dir || !host_mali_dir[0] || !sidecar_root || !sidecar_root[0]) {
+        return -EINVAL;
+    }
+    struct stat st;
+    if (stat(host_mali_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return -ENOENT;
+    }
+
+    dijun_mount_fn_t fn = mount_fn ? mount_fn : mount;
+    char dst_vendor[512];
+    int n1 = snprintf(dst_vendor, sizeof(dst_vendor), "%s/vendor/lib64/mali_hybris", sidecar_root);
+    if (n1 < 0 || (size_t)n1 >= sizeof(dst_vendor)) return -ENAMETOOLONG;
+
+    /* Note: when sidecar_root/vendor is already a read-only overlayfs, dst_vendor was pre-created
+     * in /tmp/.sidecar_shim/vendor/lib64/mali_hybris; mkdir_tree_local is skipped if dir exists. */
+    if (stat(dst_vendor, &st) != 0) {
+        int mrc = mkdir_tree_local(dst_vendor, 0755);
+        if (mrc != 0) return mrc;
+    }
+    int rc = bind_dir_readonly(host_mali_dir, dst_vendor, fn);
+    if (rc != 0) return rc;
+
+    if (bind_mali_drv_compat) {
+        char dst_compat[512];
+        int n2 = snprintf(dst_compat, sizeof(dst_compat), "%s/mnt/mali_drv/lib64/egl", sidecar_root);
+        if (n2 < 0 || (size_t)n2 >= sizeof(dst_compat)) return -ENAMETOOLONG;
+        if (stat(dst_compat, &st) != 0) {
+            int mrc2 = mkdir_tree_local(dst_compat, 0755);
+            if (mrc2 != 0) return mrc2;
+        }
+        int rc2 = bind_dir_readonly(host_mali_dir, dst_compat, fn);
+        if (rc2 != 0) return rc2;
+    }
+    return 0;
+}
+
+static bool default_cam_erofs_readable(const char *path)
+{
+    struct stat st;
+    if (!path || path[0] == '\0') return false;
+    if (stat(path, &st) != 0) return false;
+    if (!S_ISREG(st.st_mode) && !S_ISBLK(st.st_mode)) return false;
+    return access(path, R_OK) == 0;
+}
+
+const char *dijun_resolve_cam_erofs_path(const char *requested_cam_erofs,
+                                         bool (*readable_fn)(const char *))
+{
+    if (!requested_cam_erofs || requested_cam_erofs[0] == '\0' ||
+        strcmp(requested_cam_erofs, "none") == 0) {
+        return NULL;
+    }
+    bool (*chk)(const char *) = readable_fn ? readable_fn : default_cam_erofs_readable;
+    static const char *const k_builtin_cam = DIJUN_BUILTIN_CAM_EROFS_PATH;
+    static const char *const k_builtin_cam_core = "/vendor/etc/sidecar/camera_os4050_assets.core.erofs";
+
+    bool is_legacy_ext = (strcmp(requested_cam_erofs, "/data/hmos_cam/camera_os4050_assets.erofs") == 0 ||
+                          strcmp(requested_cam_erofs, "/data/hmos_cam/camera_os4050_assets.core.erofs") == 0 ||
+                          strcmp(requested_cam_erofs, "/data/dijun-ext/camera_os4050_assets.erofs") == 0 ||
+                          strcmp(requested_cam_erofs, "/data/dijun-ext/camera_os4050_assets.core.erofs") == 0);
+    if (is_legacy_ext || strcmp(requested_cam_erofs, k_builtin_cam) == 0) {
+        if (chk(k_builtin_cam)) return k_builtin_cam;
+        if (chk(k_builtin_cam_core)) return k_builtin_cam_core;
+        return NULL;
+    }
+    if (chk(requested_cam_erofs)) {
+        return requested_cam_erofs;
+    }
+    if (chk(k_builtin_cam)) {
+        return k_builtin_cam;
+    }
+    if (chk(k_builtin_cam_core)) {
+        return k_builtin_cam_core;
+    }
+    return NULL;
+}
+
+const char *dijun_resolve_npu_erofs_path(const char *requested_npu_erofs,
+                                         bool (*readable_fn)(const char *))
+{
+    if (!requested_npu_erofs || requested_npu_erofs[0] == '\0' ||
+        strcmp(requested_npu_erofs, "none") == 0) {
+        return NULL;
+    }
+    bool (*chk)(const char *) = readable_fn ? readable_fn : default_cam_erofs_readable;
+    if (strcmp(requested_npu_erofs, DIJUN_BUILTIN_NPU_EROFS_PATH) == 0 ||
+        strcmp(requested_npu_erofs, DIJUN_LEGACY_NPU_EROFS_PATH) == 0) {
+        if (chk(DIJUN_BUILTIN_NPU_EROFS_PATH)) return DIJUN_BUILTIN_NPU_EROFS_PATH;
+        if (chk(DIJUN_LEGACY_NPU_EROFS_PATH)) return DIJUN_LEGACY_NPU_EROFS_PATH;
+        return NULL;
+    }
+    if (chk(requested_npu_erofs)) {
+        return requested_npu_erofs;
+    }
+    if (chk(DIJUN_BUILTIN_NPU_EROFS_PATH)) {
+        return DIJUN_BUILTIN_NPU_EROFS_PATH;
+    }
+    return NULL;
+}
+
+const char *dijun_resolve_uwb_erofs_path(const char *requested_uwb_erofs,
+                                         bool (*readable_fn)(const char *))
+{
+    if (!requested_uwb_erofs || requested_uwb_erofs[0] == '\0' ||
+        strcmp(requested_uwb_erofs, "none") == 0) {
+        return NULL;
+    }
+    bool (*chk)(const char *) = readable_fn ? readable_fn : default_cam_erofs_readable;
+    if (strcmp(requested_uwb_erofs, DIJUN_BUILTIN_UWB_EROFS_PATH) == 0 ||
+        strcmp(requested_uwb_erofs, DIJUN_LEGACY_UWB_EROFS_PATH) == 0) {
+        if (chk(DIJUN_BUILTIN_UWB_EROFS_PATH)) return DIJUN_BUILTIN_UWB_EROFS_PATH;
+        if (chk(DIJUN_LEGACY_UWB_EROFS_PATH)) return DIJUN_LEGACY_UWB_EROFS_PATH;
+        return NULL;
+    }
+    if (chk(requested_uwb_erofs)) {
+        return requested_uwb_erofs;
+    }
+    if (chk(DIJUN_BUILTIN_UWB_EROFS_PATH)) {
+        return DIJUN_BUILTIN_UWB_EROFS_PATH;
+    }
+    return NULL;
+}
+
+const char *dijun_resolve_sidecar_micro_erofs(const char *name_or_path,
+                                              bool (*readable_fn)(const char *))
+{
+    if (!name_or_path || name_or_path[0] == '\0' || strcmp(name_or_path, "none") == 0) {
+        return NULL;
+    }
+    bool (*chk)(const char *) = readable_fn ? readable_fn : default_cam_erofs_readable;
+    const char *slash = strrchr(name_or_path, '/');
+    const char *bn = slash ? (slash + 1) : name_or_path;
+
+    static const struct {
+        const char *bn;
+        const char *builtin_path;
+        const char *legacy_ext;
+    } k_micro_map[] = {
+        { "npu_runtime.erofs",    DIJUN_BUILTIN_NPU_EROFS_PATH,          DIJUN_LEGACY_NPU_EROFS_PATH },
+        { "uwb_fw.erofs",         DIJUN_BUILTIN_UWB_EROFS_PATH,          DIJUN_LEGACY_UWB_EROFS_PATH },
+        { "hyper_fusion.erofs",   DIJUN_BUILTIN_HYPER_FUSION_EROFS_PATH, "/data/dijun-ext/hyper_fusion.erofs" },
+        { "anco_engine_r5.erofs", DIJUN_BUILTIN_ANCO_ENGINE_EROFS_PATH,  "/data/dijun-ext/anco_engine_r5.erofs" },
+    };
+    for (size_t i = 0; i < sizeof(k_micro_map) / sizeof(k_micro_map[0]); i++) {
+        if (strcmp(bn, k_micro_map[i].bn) == 0) {
+            if (chk(k_micro_map[i].builtin_path)) {
+                return k_micro_map[i].builtin_path;
+            }
+            if (strcmp(name_or_path, k_micro_map[i].builtin_path) != 0 &&
+                strcmp(name_or_path, k_micro_map[i].legacy_ext) != 0 &&
+                chk(name_or_path)) {
+                return name_or_path;
+            }
+            if (chk(k_micro_map[i].legacy_ext)) {
+                return k_micro_map[i].legacy_ext;
+            }
+            return NULL;
+        }
+    }
+    if (strcmp(bn, "anco_os4_gms_rootfs.erofs") == 0) {
+        if (chk(name_or_path)) return name_or_path;
+        if (chk(DIJUN_OPTIONAL_ANCO_ROOTFS_EROFS_PATH)) return DIJUN_OPTIONAL_ANCO_ROOTFS_EROFS_PATH;
+        return NULL;
+    }
+    return chk(name_or_path) ? name_or_path : NULL;
 }

@@ -41,28 +41,49 @@ static inline double smooth_bell(double t, double t0, double t1)
     return s * s;
 }
 
-static inline double ease_out_cubic(double v)
-{
-    double inv = 1.0 - clamp01(v);
-    return 1.0 - inv * inv * inv;
-}
-
-static inline double ease_out_quart(double v)
-{
-    double inv = 1.0 - clamp01(v);
-    double inv2 = inv * inv;
-    return 1.0 - inv2 * inv2;
-}
-
-static inline double ease_in_out_sine(double v)
-{
-    return -(cos(M_PI * clamp01(v)) - 1.0) * 0.5;
-}
-
-static inline double snappy_harmony(double v)
+static inline double smoothstep_01(double v)
 {
     v = clamp01(v);
-    return smoother(v) * 0.38 + (1.0 - pow(1.0 - v, 3.5)) * 0.62;
+    return v * v * (3.0 - 2.0 * v);
+}
+
+static inline double c2_harmony_lift(double v)
+{
+    double s = smoother(v);
+    return s > 0.0 ? pow(s, 0.72) : 0.0;
+}
+
+static inline double heptic_c3(double v)
+{
+    v = clamp01(v);
+    double v2 = v * v;
+    return v2 * v2 * (35.0 + v * (-84.0 + v * (70.0 - 20.0 * v)));
+}
+
+/* Monotone bias warp keeping strict C3 (v=a=j=0) at v=0 and v=1 */
+static inline double c3_silk_lift(double v, double k)
+{
+    v = clamp01(v);
+    double inv = 1.0 - v;
+    return heptic_c3(v + k * v * inv * inv);
+}
+
+/* Strict C2 single-lobe bell (peak 1.0 at u=0.5, zero slope/accel at ends) */
+static inline double bell_c2(double t, double t0, double t1)
+{
+    double u = seg(t, t0, t1);
+    double m = u * (1.0 - u);
+    return 64.0 * m * m * m;
+}
+
+/* Damped spring-like lift (Plan C): C3 arrival by v=0.78 + C2 single crest */
+static inline double c2_spring_lift(double v, double k, double overshoot)
+{
+    v = clamp01(v);
+    double base = c3_silk_lift(clamp01(v / 0.78), k);
+    double b = clamp01((v - 0.54) / 0.46);
+    double m = b * (1.0 - b);
+    return base + 64.0 * m * m * m * overshoot;
 }
 
 void uniohos_config_default(uniohos_config_t *cfg)
@@ -70,10 +91,11 @@ void uniohos_config_default(uniohos_config_t *cfg)
     if (!cfg) return;
     cfg->demo_id     = 2; /* star_wake locked default */
     cfg->palette_id  = UNIOHOS_PALETTE_HARMONY;
-    cfg->speed       = 0.50f;
+    cfg->speed       = 0.65f;
     cfg->glow_gain   = 0.00f;
     cfg->range_scale = 0.50f;
     cfg->flash_gain  = 1.00f;
+    cfg->zoom_scale  = 0.74f; /* Approved 74% flagship proportion on dijun 1440x3200 */
     cfg->opt_bounce  = 1;
     cfg->opt_caustic = 1;
 }
@@ -133,66 +155,63 @@ void uniohos_solve_scene(const uniohos_config_t *cfg,
     double exit_lift   = 0.0;
     double exit_expand = 0.0;
     if (exit_progress > 0.0) {
-        double p_out = smoother(clamp01(exit_progress));
-        exit_alpha  = 1.0 - p_out;
-        exit_blur   = p_out * 30.0;
-        exit_lift   = p_out * 20.0;
-        exit_expand = p_out;
+        double p_out_alpha = smoothstep_01(exit_progress);
+        double p_out_move  = smoother(clamp01(exit_progress));
+        exit_alpha  = 1.0 - p_out_alpha;
+        exit_blur   = p_out_alpha * 30.0;
+        exit_lift   = p_out_move * 20.0;
+        exit_expand = p_out_move;
     }
 
     const double r_ring   = 166.0 * (1.0 + 0.048 * exit_expand);
     const double r_cradle = 274.0 * (1.0 + 0.048 * exit_expand);
     const double target_arc_half_len = r_cradle * max_half_angle;
 
-    /* 1. Spatial Pull-Focus Entrance (Constant 1:1 Scale) */
-    const double p_ring_focus = ease_out_quart(seg(eff_t, 0.04, 0.50));
-    const double ring_alpha   = smoother(seg(eff_t, 0.04, 0.36)) * exit_alpha;
+    /* 1. Spatial Pull-Focus Entrance (Constant 1:1 Scale, C2-Continuous) */
+    const double p_ring_focus = c2_harmony_lift(seg(eff_t, 0.04, 0.56));
+    const double ring_alpha   = smoother(seg(eff_t, 0.04, 0.38)) * exit_alpha;
     const double ring_blur    = (1.0 - p_ring_focus) * 34.0 + exit_blur;
-    const double ring_float   = (1.0 - ease_out_cubic(seg(eff_t, 0.04, 0.50))) * (-12.0);
+    const double ring_float   = (1.0 - c2_harmony_lift(seg(eff_t, 0.04, 0.56))) * (-12.0);
 
-    const double p_blue_focus = ease_out_quart(seg(eff_t, 0.00, 0.42));
+    const double p_blue_focus = c2_harmony_lift(seg(eff_t, 0.00, 0.46));
     const double blue_blur    = (1.0 - p_blue_focus) * 26.0 + exit_blur;
-    const double blue_float   = (1.0 - ease_out_cubic(seg(eff_t, 0.00, 0.42))) * (-10.0);
+    const double blue_float   = (1.0 - c2_harmony_lift(seg(eff_t, 0.00, 0.46))) * (-10.0);
 
     /* 2. Dynamic-Island 3-Stage Capillary Liquid Coalescence */
-    const double p_mid_in    = snappy_harmony(seg(eff_t, 0.00, 0.30));
-    const double p_approach  = ease_out_cubic(seg(eff_t, 0.02, 0.28));
-    const double p_snap_fuse = smoother(pow(seg(eff_t, 0.22, 0.56), 1.32));
+    const double p_mid_in    = c2_harmony_lift(seg(eff_t, 0.00, 0.34));
+    const double p_approach  = c2_harmony_lift(seg(eff_t, 0.02, 0.30));
+    const double p_snap_fuse = smoother(pow(seg(eff_t, 0.22, 0.56), 1.28));
 
-    /* 3. Synchronized Upward Bend & Constant-1:1 Lift */
-    const double p_lift_bend = snappy_harmony(seg(eff_t, 0.56, 1.28));
+    /* 3. Staggered Damped-Spring Upward Bend & Constant-1:1 Lift (Plan C, Zero Stall) */
+    const double ov_scale    = cfg->opt_bounce ? 1.0 : 0.0;
+    const double p_bend      = c2_spring_lift(seg(eff_t, 0.36, 1.36), 0.32, 0.032 * ov_scale);
+    const double p_lift      = c2_spring_lift(seg(eff_t, 0.40, 1.42), 0.32, 0.028 * ov_scale);
+    const double p_ring_lift = c2_spring_lift(seg(eff_t, 0.43, 1.48), 0.28, 0.042 * ov_scale);
     const double loop_fade   = smoother(seg(eff_t, 1.72, 2.75));
     const double breath_t    = eff_t > 1.72 ? (eff_t - 1.72) : 0.0;
     const double breath      = (0.5 - 0.5 * cos(breath_t * 1.55)) * loop_fade;
 
-    double micro_bounce = 0.0;
-    if (cfg->opt_bounce) {
-        double b_tau = seg(eff_t, 1.06, 1.72);
-        if (b_tau > 0.0 && b_tau < 1.0) {
-            micro_bounce = sin(b_tau * M_PI) * exp(-2.4 * b_tau) *
-                           sin(b_tau * M_PI * 1.65) * 9.5;
-        }
-    }
-
-    const double cy_concentric = lerp_d(cy_start, cy_final, p_lift_bend) + exit_lift;
-    const double y_bot         = cy_concentric - r_cradle + blue_float;
-    const double cradle_push   = smooth_bell(eff_t, 0.56, 1.30) * 6.0;
-    const double ring_center_y = cy_concentric + ring_float + cradle_push + micro_bounce + breath * 1.4;
+    const double cy_arc        = lerp_d(cy_start, cy_final, p_lift) + exit_lift;
+    const double cy_ring       = lerp_d(cy_start, cy_final, p_ring_lift) + exit_lift;
+    const double y_bot         = cy_arc - r_cradle + blue_float;
+    const double cradle_dip    = bell_c2(eff_t, 0.38, 0.86) * (-3.0);
+    const double ring_center_y = cy_ring + ring_float + cradle_dip + breath * 1.4;
 
     const double mid_alpha    = smoother(seg(eff_t, 0.00, 0.26)) * exit_alpha;
     const double mid_half_len = lerp_d(102.0 * p_mid_in, target_arc_half_len, p_snap_fuse);
 
     double ripple_amp = 0.0;
     {
-        double r_tau = seg(eff_t, 0.34, 0.78);
+        double r_tau = seg(eff_t, 0.32, 0.64);
         if (r_tau > 0.0 && r_tau < 1.0) {
-            ripple_amp = sin(r_tau * M_PI) * exp(-3.2 * r_tau) *
-                         sin(r_tau * M_PI * 2.2) * 3.8;
+            ripple_amp = bell_c2(eff_t, 0.32, 0.64) * exp(-2.2 * r_tau) *
+                         sin(r_tau * M_PI * 2.0) * 3.0;
         }
     }
 
-    const double mid_hw     = lerp_d(25.0, 30.0, p_lift_bend) + smooth_bell(eff_t, 0.30, 0.60) * 2.2;
-    const double bend_alpha = max_half_angle * p_lift_bend;
+    const double mid_hw     = lerp_d(25.0, 30.0, c3_silk_lift(seg(eff_t, 0.38, 1.18), 0.32))
+                            + bell_c2(eff_t, 0.30, 0.58) * 2.0;
+    const double bend_alpha = max_half_angle * p_bend;
 
     const double dist_approach = lerp_d(288.0, 168.0, p_approach);
     const double side_dist     = lerp_d(dist_approach, 92.0, p_snap_fuse);
@@ -206,13 +225,13 @@ void uniohos_solve_scene(const uniohos_config_t *cfg,
     const double color_unify   = smoother(seg(eff_t, 0.24, 0.56));
 
     /* 4. Settle Highlight */
-    const double u_flash    = seg(eff_t, 1.18, 1.90);
-    const double flash_prog = smoother(u_flash) * 0.35 + ease_in_out_sine(u_flash) * 0.65;
-    const double flash_amp  = smooth_bell(eff_t, 1.18, 1.90) * (double)cfg->flash_gain * exit_alpha;
+    const double u_flash    = seg(eff_t, 1.16, 1.88);
+    const double flash_prog = smoother(u_flash) * 0.35 + (-(cos(M_PI * u_flash) - 1.0) * 0.5) * 0.65;
+    const double flash_amp  = smooth_bell(eff_t, 1.16, 1.88) * (double)cfg->flash_gain * exit_alpha;
 
     /* 5. Continuous Domain-Warped Liquid Flowing Light (infinite seamless!) */
-    const double fluid_time = eff_t > 1.55 ? (eff_t - 1.55) : 0.0;
-    const double fluid_amp  = smoother(seg(eff_t, 1.62, 2.65)) * 0.94;
+    const double fluid_time = eff_t > 1.38 ? (eff_t - 1.38) : 0.0;
+    const double fluid_amp  = smoother(seg(eff_t, 1.46, 2.16)) * 0.94;
 
     /* Note: word_y matches Studio line 1126: (cyFinal - rCradle) - 96.0 */
     const double word_y = (cy_final - r_cradle) - 96.0;
@@ -244,6 +263,7 @@ void uniohos_solve_scene(const uniohos_config_t *cfg,
 
     out->glow_gain   = cfg->glow_gain;
     out->range_scale = cfg->range_scale;
+    out->zoom_scale  = (cfg->zoom_scale > 0.10f) ? cfg->zoom_scale : 0.74f;
     out->breath      = (float)breath;
 
     out->demo_id     = cfg->demo_id;
@@ -260,7 +280,7 @@ void uniohos_solve_scene(const uniohos_config_t *cfg,
     out->exit_lift   = (float)exit_lift;
 
     /* 6. Per-letter Zero-Jitter Wordmark Pose (matches Studio lines 912-988) */
-    const double t_start = 1.14;
+    const double t_start = 1.08;
     const double global_p = smoother(seg(eff_t, t_start, t_start + 0.66));
     const double extra_spread_upm = (1.0 - global_p) * 44.0;
     const double exit_blur_upm = (exit_blur / 58.0) * 1000.0;

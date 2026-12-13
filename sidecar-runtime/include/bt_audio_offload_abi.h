@@ -316,8 +316,9 @@ struct dijun_bt_offload_asha_cfg {
 #define DIJUN_BT_LHDCV5_BITRATE_INX_ABR  13u
 #define DIJUN_BT_LHDCV5_MAX_PCM_BYTES    16384u
 #define DIJUN_BT_LHDCV5_MAX_OUT_BYTES    8192u
-#define DIJUN_BT_LHDCV5_LIB_DEFAULT_EXT  "/data/dijun-ext/bt-codecs/liblhdcv5.so"
-#define DIJUN_BT_LHDCV5_LIB_DEFAULT_SYS  "/system/lib64/liblhdcv5.so"
+#define DIJUN_BT_LHDCV5_LIB_DEFAULT_VENDOR "/vendor/etc/sidecar/bt-codecs/liblhdcv5.so"
+#define DIJUN_BT_LHDCV5_LIB_DEFAULT_SYS    "/system/lib64/liblhdcv5.so"
+#define DIJUN_BT_LHDCV5_LIB_DEFAULT_EXT    "/data/dijun-ext/bt-codecs/liblhdcv5.so"
 
 #define DIJUN_BT_LHDCV5_FLAG_LOSSLESS    (1u << 0)
 #define DIJUN_BT_LHDCV5_FLAG_LOW_LATENCY (1u << 1)

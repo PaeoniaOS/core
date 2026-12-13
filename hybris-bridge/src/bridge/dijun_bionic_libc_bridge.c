@@ -1948,25 +1948,40 @@ static void read_dpu_afbc_scramble_conf(char *out, size_t cap) {
     out[0] = '1';
     out[1] = '\0';
     const char *env_conf = getenv("DIJUN_DPU_AFBC_CONF_PATH");
-    const char *paths[3] = {
+    const char *env_vendor_ro = getenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH");
+    const char *vendor_ro = (env_vendor_ro && env_vendor_ro[0])
+        ? env_vendor_ro
+        : "/vendor/etc/dijun/dpu_afbc.conf.default";
+    const char *paths[4] = {
         (env_conf && env_conf[0]) ? env_conf : NULL,
         "/data/vendor/dijun/dpu_afbc.conf",
-        "/data/local/tmp/dpu_afbc.conf"
+        "/data/local/tmp/dpu_afbc.conf",
+        vendor_ro
     };
     int fd = -1;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (!paths[i]) continue;
         fd = open(paths[i], O_RDONLY | O_CLOEXEC);
         if (fd >= 0) break;
     }
     if (fd < 0) return;
-    char buf[256];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1U);
+    char buf[1024]; /* Matches buffer_vdi ReadDpuAfbcConfig() kConfBufCap */
+    size_t total = 0U;
+    while (total < sizeof(buf) - 1U) {
+        ssize_t r = read(fd, buf + total, (sizeof(buf) - 1U) - total);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            total = 0U;
+            break;
+        }
+        if (r == 0) break;
+        total += (size_t)r;
+    }
     close(fd);
-    if (n <= 0) return;
-    buf[n] = '\0';
+    if (total == 0U) return;
+    buf[total] = '\0';
     const char *p = buf;
-    const char *end = buf + n;
+    const char *end = buf + total;
     while (p < end) {
         const char *le = p;
         while (le < end && *le != '\n' && *le != '\r') ++le;
