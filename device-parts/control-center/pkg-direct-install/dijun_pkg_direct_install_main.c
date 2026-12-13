@@ -56,9 +56,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "INSTALL_ERR: %s\n", err);
         return 1;
     }
-    printf("INSTALL_OK kind=%d id=%s realigned=%u signed=%u bm=%u pm=%u sa66816=%u\n",
+    printf("INSTALL_OK kind=%d id=%s realigned=%u signed=%u bm=%u pm=%u sa66816=%u lease=%u/%u sig=v%u\n",
            (int)res.kind, res.bundle_or_pkg, res.realigned_entries,
            res.signed_modules, res.bm_invocations, res.pm_invocations,
-           (unsigned)res.sa66816_synced);
+           (unsigned)res.sa66816_synced, (unsigned)res.lease_acquired,
+           (unsigned)res.lease_released, res.apk_sig_scheme);
     return 0;
 }

@@ -44,77 +44,87 @@ static int is_bionic_elf_file(const char *path) {
     return 0;
 }
 
-/* Priority (W48-P1: hotbind /data/vendor first, solidified /vendor/lib64 second for isolated_gpu):
- *  1. DIJUN_MALI_SO_PATH environment override
- *  2. /data/vendor/dijun/mali_hybris/os4_lib64/libGLES_mali.so (or DIJUN_MALI_SO_STAGED_PATH)
- *  3. /data/vendor/dijun/mali_hybris/lib64/libGLES_mali.so
- *  4. /vendor/lib64/mali_hybris/os4_lib64/libGLES_mali.so (or DIJUN_MALI_VENDOR_DIR)
- *  5. /vendor/lib64/mali_hybris/libGLES_mali.so
- *  6. /vendor/lib64/egl/libGLES_mali.so
- *  7. /vendor/lib64/libGLES_mali.so
- *  8. /mnt/mali_drv/lib64/egl/libGLES_mali.so */
+/* W49F BUG-GFX-00: /vendor/lib64/mali_hybris/ is default absolute primary path!
+ * Hotbind paths (/data/vendor/...) are ONLY probed when DIJUN_MALI_ALLOW_HOTBIND=1
+ * AND faccessat(AT_FDCWD, cand, X_OK, 0) == 0; if Bionic loader mmap(PROT_EXEC)
+ * fails on any non-vendor candidate, dijun_mali_runtime_acquire() 100% automatically
+ * retries /vendor/lib64/mali_hybris/os4_lib64/ without dropping to PanVK+Zink! */
+static int is_hotbind_runtime_enabled(void) {
+    const char *v = getenv("DIJUN_MALI_ALLOW_HOTBIND");
+    return (v && (strcmp(v, "1") == 0 || strcmp(v, "true") == 0)) ? 1 : 0;
+}
+
+static int is_hotbind_exec_ok(const char *path) {
+    if (!path || !path[0]) return 0;
+    return (faccessat(AT_FDCWD, path, R_OK | X_OK, 0) == 0) ? 1 : 0;
+}
+
+static int resolve_vendor_so_path_only(const char *vdir, char *out_buf, size_t cap) {
+    if (!vdir || !vdir[0] || strcmp(vdir, "none") == 0) return -1;
+    char cand[512];
+    const char *rel_cands[4] = {
+        "mali_hybris/os4_lib64/libGLES_mali.so",
+        "mali_hybris/libGLES_mali.so",
+        "egl/libGLES_mali.so",
+        "libGLES_mali.so"
+    };
+    for (size_t i = 0; i < 4U; ++i) {
+        snprintf(cand, sizeof(cand), "%s/%s", vdir, rel_cands[i]);
+        if (access(cand, R_OK) == 0 && (i < 3U || is_bionic_elf_file(cand))) {
+            snprintf(out_buf, cap, "%s", cand);
+            return 0;
+        }
+    }
+    return -1;
+}
+
 const char *dijun_mali_resolve_so_path(char *out_buf, size_t cap) {
-    if (!out_buf || cap == 0) return DIJUN_MALI_SO_DEFAULT;
+    if (!out_buf || cap == 0) return DIJUN_MALI_SO_VENDOR_OS4;
     const char *env_so = getenv("DIJUN_MALI_SO_PATH");
     if (env_so && env_so[0]) {
         snprintf(out_buf, cap, "%s", env_so);
         return out_buf;
     }
-    const char *staged_so = getenv("DIJUN_MALI_SO_STAGED_PATH");
-    if (!staged_so || !staged_so[0]) {
-        staged_so = DIJUN_MALI_SO_STAGED;
-    }
-    if (access(staged_so, R_OK) == 0) {
-        snprintf(out_buf, cap, "%s", staged_so);
-        return out_buf;
-    }
-    const char *hyb_dir = getenv("DIJUN_MALI_HYBRIS_DIR");
-    if (!hyb_dir || !hyb_dir[0]) hyb_dir = DIJUN_MALI_HYBRIS_DIR;
-    char cand[512];
-    snprintf(cand, sizeof(cand), "%s/libGLES_mali.so", hyb_dir);
-    if (access(cand, R_OK) == 0) {
-        snprintf(out_buf, cap, "%s", cand);
-        return out_buf;
+    if (is_hotbind_runtime_enabled()) {
+        const char *staged_so = getenv("DIJUN_MALI_SO_STAGED_PATH");
+        if (!staged_so || !staged_so[0]) {
+            staged_so = DIJUN_MALI_SO_STAGED;
+        }
+        if (is_hotbind_exec_ok(staged_so)) {
+            snprintf(out_buf, cap, "%s", staged_so);
+            return out_buf;
+        }
+        const char *hyb_dir = getenv("DIJUN_MALI_HYBRIS_DIR");
+        if (!hyb_dir || !hyb_dir[0]) hyb_dir = DIJUN_MALI_HYBRIS_DIR;
+        char cand[512];
+        snprintf(cand, sizeof(cand), "%s/libGLES_mali.so", hyb_dir);
+        if (is_hotbind_exec_ok(cand)) {
+            snprintf(out_buf, cap, "%s", cand);
+            return out_buf;
+        }
     }
 
     const char *vdir = getenv("DIJUN_MALI_VENDOR_DIR");
     if (!vdir || !vdir[0]) vdir = DIJUN_MALI_VENDOR_ROOT_DIR;
-    if (strcmp(vdir, "none") != 0) {
-        const char *rel_cands[4] = {
-            "mali_hybris/os4_lib64/libGLES_mali.so",
-            "mali_hybris/libGLES_mali.so",
-            "egl/libGLES_mali.so",
-            "libGLES_mali.so"
-        };
-        for (size_t i = 0; i < 4U; ++i) {
-            snprintf(cand, sizeof(cand), "%s/%s", vdir, rel_cands[i]);
-            if (access(cand, R_OK) == 0) {
-                snprintf(out_buf, cap, "%s", cand);
-                return out_buf;
-            }
-        }
+    if (resolve_vendor_so_path_only(vdir, out_buf, cap) == 0) {
+        return out_buf;
     }
-    snprintf(out_buf, cap, "%s", DIJUN_MALI_SO_DEFAULT);
+    if (access(DIJUN_MALI_SO_DEFAULT, R_OK) == 0) {
+        snprintf(out_buf, cap, "%s", DIJUN_MALI_SO_DEFAULT);
+        return out_buf;
+    }
+    if (vdir && vdir[0] && strcmp(vdir, "none") != 0) {
+        snprintf(out_buf, cap, "%s/mali_hybris/os4_lib64/libGLES_mali.so", vdir);
+        return out_buf;
+    }
+    snprintf(out_buf, cap, "%s", DIJUN_MALI_SO_VENDOR_OS4);
     return out_buf;
 }
 
-static void pick_dep_file(const char *primary_dir, const char *os4_dir, const char *vendor_dir,
-                          const char *fname, const char *bionic_alias, char *out_buf, size_t cap) {
+static void pick_vendor_dep_only(const char *vendor_dir, const char *fname,
+                                 const char *bionic_alias, char *out_buf, size_t cap) {
     if (!out_buf || cap == 0) return;
     char cand[512];
-    /* 1. /data/vendor/dijun/mali_hybris/lib64/<fname> */
-    snprintf(cand, sizeof(cand), "%s/%s", primary_dir, fname);
-    if (access(cand, R_OK) == 0) {
-        snprintf(out_buf, cap, "%s", cand);
-        return;
-    }
-    /* 2. /data/vendor/dijun/mali_hybris/os4_lib64/<fname> */
-    snprintf(cand, sizeof(cand), "%s/%s", os4_dir, fname);
-    if (access(cand, R_OK) == 0) {
-        snprintf(out_buf, cap, "%s", cand);
-        return;
-    }
-    /* 3. /vendor/lib64/mali_hybris/{os4_lib64/,}<fname> and /vendor/lib64/<bionic_alias|fname> */
     if (vendor_dir && vendor_dir[0] && strcmp(vendor_dir, "none") != 0) {
         snprintf(cand, sizeof(cand), "%s/mali_hybris/os4_lib64/%s", vendor_dir, fname);
         if (access(cand, R_OK) == 0) {
@@ -139,24 +149,20 @@ static void pick_dep_file(const char *primary_dir, const char *os4_dir, const ch
             return;
         }
     }
-    /* 4. /mnt/mali_drv/lib64/<fname> */
     snprintf(cand, sizeof(cand), "/mnt/mali_drv/lib64/%s", fname);
     if (access(cand, R_OK) == 0) {
         snprintf(out_buf, cap, "%s", cand);
         return;
     }
-    snprintf(out_buf, cap, "%s/%s", primary_dir, fname);
+    const char *fb_vdir = (vendor_dir && vendor_dir[0] && strcmp(vendor_dir, "none") != 0)
+        ? vendor_dir
+        : DIJUN_MALI_VENDOR_ROOT_DIR;
+    snprintf(out_buf, cap, "%s/mali_hybris/os4_lib64/%s", fb_vdir, fname);
 }
 
-static void pick_shim_file(const char *primary_dir, const char *vendor_dir,
-                           char *out_buf, size_t cap) {
+static void pick_vendor_shim_only(const char *vendor_dir, char *out_buf, size_t cap) {
     if (!out_buf || cap == 0) return;
     char cand[512];
-    snprintf(cand, sizeof(cand), "%s/libdijun_mali_bionic_shim.so", primary_dir);
-    if (access(cand, R_OK) == 0) {
-        snprintf(out_buf, cap, "%s", cand);
-        return;
-    }
     if (vendor_dir && vendor_dir[0] && strcmp(vendor_dir, "none") != 0) {
         snprintf(cand, sizeof(cand), "%s/mali_hybris/libdijun_mali_bionic_shim.so", vendor_dir);
         if (access(cand, R_OK) == 0) {
@@ -169,13 +175,70 @@ static void pick_shim_file(const char *primary_dir, const char *vendor_dir,
             return;
         }
     }
-    snprintf(out_buf, cap, "%s/libdijun_mali_bionic_shim.so", primary_dir);
+    const char *fb_vdir = (vendor_dir && vendor_dir[0] && strcmp(vendor_dir, "none") != 0)
+        ? vendor_dir
+        : DIJUN_MALI_VENDOR_ROOT_DIR;
+    snprintf(out_buf, cap, "%s/mali_hybris/libdijun_mali_bionic_shim.so", fb_vdir);
+}
+
+static void pick_dep_file(const char *primary_dir, const char *os4_dir, const char *vendor_dir,
+                          const char *fname, const char *bionic_alias, char *out_buf, size_t cap,
+                          int allow_hotbind) {
+    if (!out_buf || cap == 0) return;
+    if (allow_hotbind) {
+        char cand[512];
+        snprintf(cand, sizeof(cand), "%s/%s", primary_dir, fname);
+        if (is_hotbind_exec_ok(cand)) {
+            snprintf(out_buf, cap, "%s", cand);
+            return;
+        }
+        snprintf(cand, sizeof(cand), "%s/%s", os4_dir, fname);
+        if (is_hotbind_exec_ok(cand)) {
+            snprintf(out_buf, cap, "%s", cand);
+            return;
+        }
+    }
+    pick_vendor_dep_only(vendor_dir, fname, bionic_alias, out_buf, cap);
+}
+
+static void pick_shim_file(const char *primary_dir, const char *vendor_dir,
+                           char *out_buf, size_t cap, int allow_hotbind) {
+    if (!out_buf || cap == 0) return;
+    if (allow_hotbind) {
+        char cand[512];
+        snprintf(cand, sizeof(cand), "%s/libdijun_mali_bionic_shim.so", primary_dir);
+        if (is_hotbind_exec_ok(cand)) {
+            snprintf(out_buf, cap, "%s", cand);
+            return;
+        }
+    }
+    pick_vendor_shim_only(vendor_dir, out_buf, cap);
+}
+
+void dijun_mali_resolve_vendor_dep_paths(char *p_libz, size_t zcap,
+                                         char *p_libcpp, size_t ccap,
+                                         char *p_shim, size_t scap,
+                                         char *p_mali, size_t mcap) {
+    const char *vdir = getenv("DIJUN_MALI_VENDOR_DIR");
+    if (!vdir || !vdir[0]) vdir = DIJUN_MALI_VENDOR_ROOT_DIR;
+    pick_vendor_dep_only(vdir, "libz.so", "libz_mali_bionic.so", p_libz, zcap);
+    pick_vendor_dep_only(vdir, "libc++.so", "libc++_mali_bionic.so", p_libcpp, ccap);
+    pick_vendor_shim_only(vdir, p_shim, scap);
+    if (p_mali && mcap > 0) {
+        if (resolve_vendor_so_path_only(vdir, p_mali, mcap) != 0) {
+            const char *fb_vdir = (vdir && vdir[0] && strcmp(vdir, "none") != 0)
+                ? vdir
+                : DIJUN_MALI_VENDOR_ROOT_DIR;
+            snprintf(p_mali, mcap, "%s/mali_hybris/os4_lib64/libGLES_mali.so", fb_vdir);
+        }
+    }
 }
 
 void dijun_mali_resolve_dep_paths(char *p_libz, size_t zcap,
                                   char *p_libcpp, size_t ccap,
                                   char *p_shim, size_t scap,
                                   char *p_mali, size_t mcap) {
+    const int allow_hb = is_hotbind_runtime_enabled();
     const char *dir = getenv("DIJUN_MALI_HYBRIS_DIR");
     if (!dir || !dir[0]) dir = DIJUN_MALI_HYBRIS_DIR;
     const char *os4_dir = getenv("DIJUN_MALI_OS4_DIR");
@@ -183,9 +246,9 @@ void dijun_mali_resolve_dep_paths(char *p_libz, size_t zcap,
     const char *vdir = getenv("DIJUN_MALI_VENDOR_DIR");
     if (!vdir || !vdir[0]) vdir = DIJUN_MALI_VENDOR_ROOT_DIR;
 
-    pick_dep_file(dir, os4_dir, vdir, "libz.so", "libz_mali_bionic.so", p_libz, zcap);
-    pick_dep_file(dir, os4_dir, vdir, "libc++.so", "libc++_mali_bionic.so", p_libcpp, ccap);
-    pick_shim_file(dir, vdir, p_shim, scap);
+    pick_dep_file(dir, os4_dir, vdir, "libz.so", "libz_mali_bionic.so", p_libz, zcap, allow_hb);
+    pick_dep_file(dir, os4_dir, vdir, "libc++.so", "libc++_mali_bionic.so", p_libcpp, ccap, allow_hb);
+    pick_shim_file(dir, vdir, p_shim, scap, allow_hb);
     if (p_mali && mcap > 0) {
         dijun_mali_resolve_so_path(p_mali, mcap);
     }
@@ -219,6 +282,38 @@ static void bind_shim_callbacks_once(dijun_bionic_namespace_t *ns) {
     bind_fn(&wrapped);
 }
 
+static int try_load_mali_ns_once(const char *p_libz, const char *p_libcpp,
+                                 const char *p_shim, const char *mali_path,
+                                 dijun_bionic_namespace_t **out_ns,
+                                 dijun_bionic_dso_t **out_mali,
+                                 char *err, size_t err_cap) {
+    dijun_bionic_namespace_t *ns =
+        dijun_bionic_ns_create(dijun_bionic_bridge_resolve_unified, NULL, 1);
+    if (!ns) {
+        snprintf(err, err_cap, "ns_create failed");
+        return -1;
+    }
+    const char *deps[3] = { p_libz, p_libcpp, p_shim };
+    char sub_err[256];
+    sub_err[0] = '\0';
+    if (dijun_bionic_ns_load_live_batch(ns, deps, 3, NULL, sub_err, sizeof(sub_err)) != 0) {
+        snprintf(err, err_cap, "load %s", sub_err);
+        dijun_bionic_ns_destroy(ns);
+        return -1;
+    }
+    bind_shim_callbacks_once(ns);
+    sub_err[0] = '\0';
+    dijun_bionic_dso_t *mali = dijun_bionic_ns_load_live(ns, mali_path, sub_err, sizeof(sub_err));
+    if (!mali) {
+        snprintf(err, err_cap, "load %s", sub_err);
+        dijun_bionic_ns_destroy(ns);
+        return -1;
+    }
+    *out_ns = ns;
+    *out_mali = mali;
+    return 0;
+}
+
 dijun_mali_runtime_t *dijun_mali_runtime_acquire(char *err_buf, size_t err_cap) {
     pthread_mutex_lock(&g_rt_lock);
     if (g_mali_rt.initialized && g_mali_rt.ns && g_mali_rt.mali_dso) {
@@ -233,36 +328,45 @@ dijun_mali_runtime_t *dijun_mali_runtime_acquire(char *err_buf, size_t err_cap) 
                                  p_shim, sizeof(p_shim),
                                  mali_path, sizeof(mali_path));
 
-    dijun_bionic_namespace_t *ns =
-        dijun_bionic_ns_create(dijun_bionic_bridge_resolve_unified, NULL, 1);
-    if (!ns) {
-        snprintf(g_mali_rt.last_err, sizeof(g_mali_rt.last_err), "ns_create failed");
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", g_mali_rt.last_err);
-        pthread_mutex_unlock(&g_rt_lock);
-        return NULL;
-    }
-
-    const char *deps[3] = { p_libz, p_libcpp, p_shim };
+    dijun_bionic_namespace_t *ns = NULL;
+    dijun_bionic_dso_t *mali = NULL;
     char err[256];
     err[0] = '\0';
-    if (dijun_bionic_ns_load_live_batch(ns, deps, 3, NULL, err, sizeof(err)) != 0) {
-        snprintf(g_mali_rt.last_err, sizeof(g_mali_rt.last_err), "load %s", err);
-        dijun_bionic_ns_destroy(ns);
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", g_mali_rt.last_err);
-        pthread_mutex_unlock(&g_rt_lock);
-        return NULL;
-    }
 
-    bind_shim_callbacks_once(ns);
-
-    err[0] = '\0';
-    dijun_bionic_dso_t *mali = dijun_bionic_ns_load_live(ns, mali_path, err, sizeof(err));
-    if (!mali) {
-        snprintf(g_mali_rt.last_err, sizeof(g_mali_rt.last_err), "load %s", err);
-        dijun_bionic_ns_destroy(ns);
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", g_mali_rt.last_err);
-        pthread_mutex_unlock(&g_rt_lock);
-        return NULL;
+    if (try_load_mali_ns_once(p_libz, p_libcpp, p_shim, mali_path,
+                              &ns, &mali, err, sizeof(err)) != 0) {
+        /* W49F BUG-GFX-00: 100% automatic retry against /vendor/lib64/mali_hybris/os4_lib64/
+         * whenever any non-vendor / hotbind candidate fails mmap(PROT_READ|PROT_EXEC)!
+         * Preserve explicit nonexistent DIJUN_MALI_SO_PATH fault injection for P3_3A tests. */
+        const char *env_so = getenv("DIJUN_MALI_SO_PATH");
+        const char *vdir = getenv("DIJUN_MALI_VENDOR_DIR");
+        int explicit_nonexistent_fault = (env_so && env_so[0] && access(env_so, F_OK) != 0);
+        int vendor_disabled = (vdir && strcmp(vdir, "none") == 0);
+        if (!explicit_nonexistent_fault && !vendor_disabled) {
+            char vz[512], vcpp[512], vshim[512], vmali[512];
+            dijun_mali_resolve_vendor_dep_paths(vz, sizeof(vz),
+                                                vcpp, sizeof(vcpp),
+                                                vshim, sizeof(vshim),
+                                                vmali, sizeof(vmali));
+            if (strcmp(p_libz, vz) != 0 || strcmp(p_libcpp, vcpp) != 0 ||
+                strcmp(p_shim, vshim) != 0 || strcmp(mali_path, vmali) != 0) {
+                dijun_trace_logf("RUNTIME", -1,
+                                 "hotbind load failed (%s), retrying vendor %s", err, vmali);
+                char verr[256];
+                verr[0] = '\0';
+                if (try_load_mali_ns_once(vz, vcpp, vshim, vmali,
+                                          &ns, &mali, verr, sizeof(verr)) == 0) {
+                    snprintf(mali_path, sizeof(mali_path), "%s", vmali);
+                    err[0] = '\0';
+                }
+            }
+        }
+        if (!ns || !mali) {
+            snprintf(g_mali_rt.last_err, sizeof(g_mali_rt.last_err), "%s", err);
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", g_mali_rt.last_err);
+            pthread_mutex_unlock(&g_rt_lock);
+            return NULL;
+        }
     }
 
     g_mali_rt.ns = ns;

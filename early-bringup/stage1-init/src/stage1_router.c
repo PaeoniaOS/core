@@ -82,29 +82,54 @@ int stage1_prepare_early_devfs(const char *root_prefix) {
     return 0;
 }
 
-static stage1_slot_t parse_slot_in_text(const char *txt) {
+static stage1_slot_t parse_slot_in_text_ex(const char *txt, int *out_invalid) {
+    if (out_invalid) *out_invalid = 0;
     if (!txt || !txt[0]) return STAGE1_SLOT_UNKNOWN;
-    const char *p = strstr(txt, "androidboot.slot_suffix");
-    while (p != NULL) {
-        p += strlen("androidboot.slot_suffix");
-        while (*p == ' ' || *p == '\t' || *p == '=' || *p == '"') p++;
-        if (strncmp(p, "_b", 2) == 0 &&
-            (p[2] == '\0' || p[2] == '"' || isspace((unsigned char)p[2]) || p[2] == ';')) {
-            return STAGE1_SLOT_B;
+    const char *key = "androidboot.slot_suffix";
+    const size_t klen = strlen(key);
+    stage1_slot_t chosen = STAGE1_SLOT_UNKNOWN;
+    const char *p = txt;
+    while ((p = strstr(p, key)) != NULL) {
+        if (p != txt && !isspace((unsigned char)p[-1]) && p[-1] != ';') {
+            p += klen;
+            continue;
         }
-        if (strncmp(p, "_a", 2) == 0 &&
-            (p[2] == '\0' || p[2] == '"' || isspace((unsigned char)p[2]) || p[2] == ';')) {
-            return STAGE1_SLOT_A;
+        const char *q = p + klen;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != '=') { p += klen; continue; }
+        q++;
+        while (*q == ' ' || *q == '\t') q++;
+        char quote_ch = 0;
+        if (*q == '"' || *q == '\'') { quote_ch = *q; q++; }
+        stage1_slot_t cur = STAGE1_SLOT_UNKNOWN;
+        if ((q[0] == '_' && (q[1] == 'a' || q[1] == 'b')) &&
+            ((quote_ch != 0 && q[2] == quote_ch &&
+              (q[3] == '\0' || isspace((unsigned char)q[3]) || q[3] == ';')) ||
+             (quote_ch == 0 &&
+              (q[2] == '\0' || isspace((unsigned char)q[2]) || q[2] == ';')))) {
+            cur = (q[1] == 'a') ? STAGE1_SLOT_A : STAGE1_SLOT_B;
+        } else {
+            if (out_invalid) *out_invalid = 1;
+            return STAGE1_SLOT_UNKNOWN;
         }
-        p = strstr(p, "androidboot.slot_suffix");
+        if (chosen != STAGE1_SLOT_UNKNOWN && chosen != cur) {
+            if (out_invalid) *out_invalid = 1;
+            return STAGE1_SLOT_UNKNOWN;
+        }
+        chosen = cur;
+        p = q + 2;
     }
-    return STAGE1_SLOT_UNKNOWN;
+    return chosen;
 }
 
 stage1_slot_t stage1_detect_active_slot(const char *cmdline, const char *bootconfig) {
-    stage1_slot_t s_cmd = parse_slot_in_text(cmdline);
-    stage1_slot_t s_bc = parse_slot_in_text(bootconfig);
+    int cmd_inv = 0, bc_inv = 0;
+    stage1_slot_t s_cmd = parse_slot_in_text_ex(cmdline, &cmd_inv);
+    stage1_slot_t s_bc = parse_slot_in_text_ex(bootconfig, &bc_inv);
 
+    if (cmd_inv || bc_inv) {
+        return STAGE1_SLOT_UNKNOWN;
+    }
     /* Fail-closed if cmdline and bootconfig explicitly disagree */
     if (s_cmd != STAGE1_SLOT_UNKNOWN && s_bc != STAGE1_SLOT_UNKNOWN && s_cmd != s_bc) {
         return STAGE1_SLOT_UNKNOWN;
@@ -112,6 +137,57 @@ stage1_slot_t stage1_detect_active_slot(const char *cmdline, const char *bootcon
     if (s_cmd != STAGE1_SLOT_UNKNOWN) return s_cmd;
     if (s_bc != STAGE1_SLOT_UNKNOWN) return s_bc;
     return STAGE1_SLOT_UNKNOWN;
+}
+
+stage1_slot_t stage1_resolve_slot_suffix(const char *cmdline, const char *bootconfig,
+                                         char out_suffix[4], int *out_fallback_warn) {
+    if (out_fallback_warn) *out_fallback_warn = 0;
+    if (out_suffix) {
+        out_suffix[0] = '_';
+        out_suffix[1] = 'b';
+        out_suffix[2] = '\0';
+        out_suffix[3] = '\0';
+    }
+    int cmd_inv = 0, bc_inv = 0;
+    stage1_slot_t s_cmd = parse_slot_in_text_ex(cmdline, &cmd_inv);
+    stage1_slot_t s_bc = parse_slot_in_text_ex(bootconfig, &bc_inv);
+    if (!cmd_inv && !bc_inv &&
+        s_cmd != STAGE1_SLOT_UNKNOWN && s_bc != STAGE1_SLOT_UNKNOWN && s_cmd != s_bc) {
+        if (out_fallback_warn) *out_fallback_warn = 1;
+        return STAGE1_SLOT_UNKNOWN;
+    }
+    if (!cmd_inv && !bc_inv) {
+        stage1_slot_t valid = (s_cmd != STAGE1_SLOT_UNKNOWN) ? s_cmd : s_bc;
+        if (valid == STAGE1_SLOT_A || valid == STAGE1_SLOT_B) {
+            if (out_suffix) {
+                out_suffix[0] = '_';
+                out_suffix[1] = (valid == STAGE1_SLOT_A) ? 'a' : 'b';
+                out_suffix[2] = '\0';
+                out_suffix[3] = '\0';
+            }
+            return valid;
+        }
+    }
+    if (out_fallback_warn) *out_fallback_warn = 1;
+    return STAGE1_SLOT_B;
+}
+
+int stage1_format_slot_partition(const char *base_name, const char *slot_suffix,
+                                 char *out_buf, size_t out_cap) {
+    if (!base_name || !base_name[0] || !slot_suffix || !out_buf || out_cap == 0U) return -1;
+    if (strcmp(slot_suffix, "_a") != 0 && strcmp(slot_suffix, "_b") != 0) return -2;
+    size_t blen = strlen(base_name);
+    if (blen > 48U) return -3;
+    for (size_t i = 0; i < blen; ++i) {
+        unsigned char c = (unsigned char)base_name[i];
+        if (!(isalnum(c) || c == '_' || c == '-')) return -4;
+    }
+    int n = snprintf(out_buf, out_cap, "%s%s", base_name, slot_suffix);
+    if (n <= 0 || (size_t)n >= out_cap) {
+        out_buf[0] = '\0';
+        return -5;
+    }
+    return 0;
 }
 
 int stage1_is_typec_partner_attached(const char *sysfs_root) {
@@ -234,18 +310,68 @@ int stage1_load_early_modules(const char *mod_root, const char *board_id,
     return 0;
 }
 
-static int boot_text_requests_recovery(const char *txt) {
+static int match_boot_kv_token(const char *txt, const char *key, const char *val) {
+    if (!txt || !txt[0] || !key || !val) return 0;
+    const size_t klen = strlen(key);
+    const size_t vlen = strlen(val);
+    const char *p = txt;
+    while ((p = strstr(p, key)) != NULL) {
+        if (p != txt && !isspace((unsigned char)p[-1]) && p[-1] != ';') {
+            p += klen;
+            continue;
+        }
+        const char *q = p + klen;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != '=') {
+            p += klen;
+            continue;
+        }
+        q++;
+        while (*q == ' ' || *q == '\t') q++;
+        char quote_ch = 0;
+        if (*q == '"' || *q == '\'') {
+            quote_ch = *q++;
+        }
+        if (strncmp(q, val, vlen) == 0) {
+            const char *after = q + vlen;
+            if (quote_ch != 0) {
+                if (*after == quote_ch) {
+                    after++;
+                    if (*after == '\0' || isspace((unsigned char)*after) || *after == ';') {
+                        return 1;
+                    }
+                }
+            } else if (*after == '\0' || isspace((unsigned char)*after) || *after == ';') {
+                return 1;
+            }
+        }
+        p += klen;
+    }
+    return 0;
+}
+
+static int boot_text_requests_explicit_recovery(const char *txt) {
     if (!txt || !txt[0]) return 0;
-    if (strstr(txt, "bootmode=recovery") != NULL ||
-        strstr(txt, "androidboot.mode=recovery") != NULL) {
+    if (match_boot_kv_token(txt, "bootmode", "recovery") ||
+        match_boot_kv_token(txt, "androidboot.mode", "recovery") ||
+        match_boot_kv_token(txt, "bootreason", "recovery")) {
         return 1;
     }
-    /* In Android/VAB v4, force_normal_boot=0 means bootloader requested recovery */
-    const char *fnb = strstr(txt, "androidboot.force_normal_boot");
-    if (fnb != NULL) {
-        fnb += strlen("androidboot.force_normal_boot");
-        while (*fnb == ' ' || *fnb == '=' || *fnb == '"') fnb++;
-        if (*fnb == '0') return 1;
+    return 0;
+}
+
+static int boot_text_force_normal_boot_zero(const char *txt) {
+    if (!txt || !txt[0]) return 0;
+    return match_boot_kv_token(txt, "androidboot.force_normal_boot", "0");
+}
+
+int stage1_boot_text_requests_charger(const char *txt) {
+    if (!txt || !txt[0]) return 0;
+    if (match_boot_kv_token(txt, "androidboot.mode", "charger") ||
+        match_boot_kv_token(txt, "bootmode", "charger") ||
+        match_boot_kv_token(txt, "androidboot.mode", "offmode_charging") ||
+        match_boot_kv_token(txt, "bootmode", "offmode_charging")) {
+        return 1;
     }
     return 0;
 }
@@ -257,18 +383,17 @@ int stage1_decide_route(const char *misc_path, int volup_pressed,
     if (!out_plan) return -1;
     memset(out_plan, 0, sizeof(*out_plan));
     out_plan->usb_partner_attached = usb_attached ? 1 : 0;
-    out_plan->active_slot = stage1_detect_active_slot(cmdline, bootconfig);
+    out_plan->active_slot = stage1_resolve_slot_suffix(cmdline, bootconfig,
+                                                       out_plan->slot_suffix,
+                                                       &out_plan->slot_fallback_warn);
 
     if (out_plan->active_slot == STAGE1_SLOT_UNKNOWN) {
         out_plan->route = STAGE1_ROUTE_FAIL_CLOSED_HOLD;
-        snprintf(out_plan->reason, sizeof(out_plan->reason), "slot_unknown_fail_closed");
+        snprintf(out_plan->reason, sizeof(out_plan->reason), "slot_conflict_fail_closed");
         return 0;
     }
-    if (out_plan->active_slot == STAGE1_SLOT_A) {
-        out_plan->route = STAGE1_ROUTE_STOCK_A_PASSTHROUGH;
-        snprintf(out_plan->reason, sizeof(out_plan->reason), "slot_a_non_destructive");
-        return 0;
-    }
+    (void)stage1_format_slot_partition("recovery", out_plan->slot_suffix,
+                                       out_plan->recovery_part, sizeof(out_plan->recovery_part));
 
     /* Priority 1: misc + 0x1000 'DJBC' one-shot command block */
     if (misc_path && misc_path[0]) {
@@ -303,8 +428,26 @@ int stage1_decide_route(const char *misc_path, int volup_pressed,
         return 0;
     }
 
-    /* Priority 3: Bootloader recovery bootconfig / cmdline flag */
-    if (boot_text_requests_recovery(cmdline) || boot_text_requests_recovery(bootconfig)) {
+    /* Priority 3: Explicit bootloader recovery flag (bootmode/androidboot.mode/bootreason=recovery) */
+    if (boot_text_requests_explicit_recovery(cmdline) ||
+        boot_text_requests_explicit_recovery(bootconfig)) {
+        out_plan->route = STAGE1_ROUTE_RECOVERY_UI;
+        snprintf(out_plan->reason, sizeof(out_plan->reason), "bootconfig_recovery_mode");
+        return 0;
+    }
+
+    /* Priority 4 (10B.6): Bootloader offline charger mode -> UniOHOS Recovery --mode=charger.
+     * MUST evaluate BEFORE implicit androidboot.force_normal_boot=0 because Android GKI VAB v4
+     * bootloaders emit BOTH force_normal_boot="0" AND androidboot.mode="charger" during off-mode charging. */
+    if (stage1_boot_text_requests_charger(cmdline) || stage1_boot_text_requests_charger(bootconfig)) {
+        out_plan->route = STAGE1_ROUTE_CHARGER_UI;
+        snprintf(out_plan->reason, sizeof(out_plan->reason), "bootconfig_charger_mode");
+        return 0;
+    }
+
+    /* Priority 5: Implicit VAB v4 non-normal boot (androidboot.force_normal_boot=0 without charger) */
+    if (boot_text_force_normal_boot_zero(cmdline) ||
+        boot_text_force_normal_boot_zero(bootconfig)) {
         out_plan->route = STAGE1_ROUTE_RECOVERY_UI;
         snprintf(out_plan->reason, sizeof(out_plan->reason), "bootconfig_recovery_mode");
         return 0;
@@ -458,7 +601,7 @@ int stage1_unpack_recovery_bootimg(const char *recovery_img_path,
     if (!recovery_img_path || !dest_root_dir) return -1;
     int fd = open(recovery_img_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        s1_set_err(err_buf, err_cap, "cannot open recovery_b image");
+        s1_set_err(err_buf, err_cap, "cannot open recovery image");
         return -2;
     }
 
@@ -506,7 +649,7 @@ int stage1_unpack_recovery_bootimg(const char *recovery_img_path,
     close(fd);
     if (got != ramdisk_sz) {
         free(comp);
-        s1_set_err(err_buf, err_cap, "short read on recovery_b ramdisk");
+        s1_set_err(err_buf, err_cap, "short read on recovery ramdisk");
         return -6;
     }
 
@@ -553,7 +696,8 @@ int stage1_prepare_recovery_or_fallback(const char *recovery_img_path,
     if (!io_plan) return -1;
     if (io_plan->route != STAGE1_ROUTE_RECOVERY_UI &&
         io_plan->route != STAGE1_ROUTE_RECOVERY_AUTO_OTA &&
-        io_plan->route != STAGE1_ROUTE_FASTBOOTD) {
+        io_plan->route != STAGE1_ROUTE_FASTBOOTD &&
+        io_plan->route != STAGE1_ROUTE_CHARGER_UI) {
         return 0;
     }
 
@@ -581,6 +725,8 @@ int stage1_prepare_recovery_or_fallback(const char *recovery_img_path,
             snprintf(mline, sizeof(mline), "fastbootd\n");
         } else if (io_plan->route == STAGE1_ROUTE_RECOVERY_AUTO_OTA) {
             snprintf(mline, sizeof(mline), "auto_ota:%s\n", io_plan->ota_pkg_path);
+        } else if (io_plan->route == STAGE1_ROUTE_CHARGER_UI) {
+            snprintf(mline, sizeof(mline), "charger\n");
         } else {
             snprintf(mline, sizeof(mline), "ui\n");
         }

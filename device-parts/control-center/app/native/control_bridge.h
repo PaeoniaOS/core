@@ -1,14 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0
- * control_bridge.h - Consolidated 12-Topic 5-Group Thread-Safe Inode-Preserving
- * Hardware & Advanced Settings Persistence Bridge for Desktop-Invisible
- * DijunControl.hap v2.0.0 (com.dijun.control).
+ * control_bridge.h - Sandboxed IPC Client Bridge for Desktop-Invisible
+ * DijunControl.hap (com.dijun.control).
  *
- * Hard Invariants:
+ * Security & Hard Invariants:
  *   - Zero home launcher icon, zero resident background daemon
- *   - Strictly zero Suspended Pools 1-5 (no perks daemon, no FP wheel, no back-tap UI,
- *     no LAN clipboard, no AI MCP, no Debian/Linux container, no PC extended desktop!)
- *   - In-place pwrite + ftruncate + fsync (preserves st_ino for all inotify watchers)
- *   - Hardware safety clamps:
+ *   - ZERO direct fork()+execv() inside HAP sandbox
+ *   - ZERO direct writes to /data/vendor/dijun config files or /dev/block/by-name/misc
+ *   - All privileged & log-collection operations traverse framed AF_UNIX
+ *     SOCK_STREAM IPC with SO_PEERCRED verification on the on-demand agent
+ *   - Strict Fail-Closed negative error codes (zero fake-success returns!)
+ *   - Hardware safety clamps preserved:
  *       * CS40L26A VBST <= 64%, CLAB braking >= 4.5ms (45 deci-ms), F0 trim [-8, +8] Hz
  *       * Torch <= 500 mA (5 gears)
  *       * Charge limit [50, 100]%, Power cap {30, 45, 67, 90} W
@@ -42,15 +43,20 @@ typedef struct {
     uint32_t edge_reject_level;     /* 0..3 */
 
     /* Group 2: Charging, PPS Full Unlock, Auto-Bypass & Battery Health */
-    uint32_t charge_limit_pct;      /* 50..100 (default 80) */
-    uint32_t bypass_80_enabled;     /* 0 or 1 */
+    uint32_t charge_limit_pct;      /* 50..100 (default 100) */
+    uint32_t bypass_80_enabled;     /* 0 or 1 (default 0) */
     uint32_t pps_full_unlock;       /* 0 or 1 (DIV_4 + smart_fv=0) */
     uint32_t power_cap_w;           /* 30, 45, 67, 90 */
     uint32_t night_temp_guard;      /* 0 or 1 */
     uint32_t reverse_10w_enabled;   /* 0 or 1 */
-    uint32_t batt_capacity_pct;     /* read-only telemetry */
-    int32_t  batt_temp_deci_c;      /* read-only telemetry */
+    uint32_t batt_capacity_pct;     /* live real SOC from pd_jeita_guard / sysfs */
+    int32_t  batt_temp_deci_c;      /* live battery temp in 0.1 C */
     uint32_t batt_health_pct;       /* read-only telemetry (real cycle health) */
+    uint32_t guard_online;          /* 1 iff live telemetry read from guard state or sysfs */
+    uint32_t bypass_armed_live;     /* 1 iff kernel smart_chg endurance_pro is armed (bit 0==1) */
+    uint32_t bypass_active_live;    /* 1 iff zero-current bypass stop-charge is actively engaged */
+    uint32_t charge_enable_live;    /* live charge_enable vote (0=stopped, 1=charging) */
+    uint32_t smart_chg_hex_live;    /* live smart_chg hex (e.g. 0x00500011 ON / 0x00500010 OFF) */
 
     /* Group 3: CS40L26A Haptics Studio (6 Presets + 4 Knobs), Audio & 5-Gear Torch */
     uint32_t haptics_preset;        /* 0..5 */
@@ -89,6 +95,31 @@ typedef struct {
 void ctrl_bridge_set_paths(const char *vendor_dir, const char *misc_path,
                            const char *sysfs_root);
 
+/* Override Unix Domain Socket paths.
+ * - ctrl_bridge_set_socket_path(p): legacy combined override (sets both when non-empty;
+ *   resets log -> dijun_log_agent and ctrl -> dijun_ctrl_agent when NULL/empty).
+ * - ctrl_bridge_set_log_socket_path(p): overrides read-only log agent socket only.
+ * - ctrl_bridge_set_ctrl_socket_path(p): overrides on-demand control agent socket only. */
+void ctrl_bridge_set_socket_path(const char *sock_path);
+void ctrl_bridge_set_log_socket_path(const char *sock_path);
+void ctrl_bridge_set_ctrl_socket_path(const char *sock_path);
+
+/* Sanitize & percent-decode a file:// or local package URI into a canonical local path.
+ * Deduplicates HarmonyOS FileManager prefixes, rejects double-encoding, NUL, and '..'. */
+int ctrl_bridge_sanitize_uri(const char *uri, char *out_path, size_t out_cap);
+
+/* Ping on-demand privileged control agent (DIJUN_OP_PING on dijun_ctrl_agent) */
+int ctrl_bridge_ctrl_ping(char *json_out, size_t json_cap);
+
+/* Fetch live state JSON directly from on-demand privileged control agent (DIJUN_OP_GET_STATE) */
+int ctrl_bridge_fetch_state_via_ipc(char *json_out, size_t json_cap);
+
+/* Copy most recent Fail-Closed error message (UTF-8) */
+void ctrl_bridge_get_last_error(char *out, size_t cap);
+
+/* Read ROM version (via agent PING or read-only para fallback) */
+int ctrl_bridge_get_rom_version(char *out, size_t cap);
+
 int ctrl_bridge_load_state(dijun_control_state_t *out_state);
 
 int ctrl_bridge_set_group1_perf_display(uint32_t perf_mode, uint32_t refresh_mode,
@@ -116,16 +147,25 @@ int ctrl_bridge_set_group5_system_maint(uint32_t anco_freeze, uint32_t emerg_swa
                                         uint32_t usb_hdc, uint32_t wireless_dbg,
                                         uint32_t usb_ncm);
 
-/* Write one-shot 'DJBC' command to misc+0x1000 (1=Recovery, 2=Fastbootd, 3=AutoOTA) */
+/* Request one-shot 'DJBC' command via privileged IPC (Fail-Closed negative rc; zero direct misc write) */
 int ctrl_bridge_arm_reboot_target(uint32_t target_mode, const char *ota_pkg_path,
                                   char *err_buf, size_t err_cap);
 
-/* Dispatch native one-tap package installation (.hap/.hsp/.app/.apk) via on-demand helper */
+/* Request native package install (.hap/.hsp/.app/.apk) via IPC (Fail-Closed negative rc; zero fork/execv) */
 int ctrl_bridge_dispatch_package_install(const char *pkg_uri_or_path,
                                          char *summary_out, size_t summary_cap);
 
 /* Format full state as compact JSON (<= 1536B) for N-API -> ArkTS consumption */
 int ctrl_bridge_state_to_json(char *json_out, size_t json_cap);
+
+/* On-demand read-only log collector & mandatory sanitizer IPC calls */
+int ctrl_bridge_log_ping(char *json_out, size_t json_cap);
+int ctrl_bridge_log_estimate(const char *tier, char *json_out, size_t json_cap);
+int ctrl_bridge_log_export(const char *tier, char *json_out, size_t json_cap);
+int ctrl_bridge_log_start_record(char *json_out, size_t json_cap);
+int ctrl_bridge_log_record_status(char *json_out, size_t json_cap);
+int ctrl_bridge_log_stop_and_pack(char *json_out, size_t json_cap);
+int ctrl_bridge_log_cancel_record(char *json_out, size_t json_cap);
 
 #ifdef __cplusplus
 }

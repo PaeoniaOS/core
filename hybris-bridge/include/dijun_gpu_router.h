@@ -31,6 +31,9 @@ typedef struct dijun_router_decision {
 #define DIJUN_GPU_CONF_VENDOR                "/vendor/etc/dijun/gpu_engine.conf"
 #define DIJUN_GPU_AUTO_FALLBACK_LIST_DEFAULT "/data/vendor/dijun/gpu_auto_fallback.list"
 #define DIJUN_GPU_SENTINEL_DIR_DEFAULT       "/data/vendor/dijun/mali_hybris/sentinels"
+#define DIJUN_GPU_FALLBACK_FLAG_DEFAULT      "/data/vendor/dijun/mali_hybris/fallback"
+#define DIJUN_GPU_FALLBACK_FLAG_MAX_BYTES    64U
+#define DIJUN_GPU_CONF_MAX_BYTES             65536U
 #define DIJUN_EGL_FALLBACK_DEFAULT           "/data/vendor/dijun/mali_hybris/fallback/libEGL_panvk_fallback.so"
 #define DIJUN_GLESV2_FALLBACK_DEFAULT        "/data/vendor/dijun/mali_hybris/fallback/libGLESv2_panvk_fallback.so"
 #define DIJUN_GLESV3_FALLBACK_DEFAULT        "/data/vendor/dijun/mali_hybris/fallback/libGLESv3_panvk_fallback.so"
@@ -56,18 +59,36 @@ void dijun_router_mark_fallback(dijun_router_decision_t *decision, const char *w
 
 const char *dijun_router_engine_name(dijun_gpu_engine_t eng);
 
+/* Hardened read-only regular file open via O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC
+ * ancestor walk (compatible with 0771/0711 execute-only dirs like /data/vendor).
+ * Rejects relative paths, "//", "/./", "/../", trailing '/', control chars, symlinks,
+ * and non-regular nodes (FIFO/dir/dev/sock). Returns fd >= 0 or negative -errno. */
+int dijun_router_open_reg_nofollow_ro(const char *abs_path);
+
+/* Explicit reversible PanVK fallback flag gate (/data/vendor/dijun/mali_hybris/fallback
+ * or env DIJUN_GPU_FALLBACK_FLAG). Returns 1 ONLY if target is a regular file <= 64B
+ * with no embedded NUL whose trimmed text equals "1"|"true"|"panvk"|"fallback".
+ * Directories (e.g. W43 backup .so dir), symlinks, FIFOs, and malformed files return 0. */
+int dijun_router_check_fallback_flag(const char *opt_flag_path);
+
 /* Persistent runtime auto-fallback list & 2-strike crash sentinel state machine */
 int dijun_router_is_auto_fallback_listed(const char *opt_list_path, const char *proc_name);
 int dijun_router_record_auto_fallback(const char *opt_list_path, const char *proc_name, const char *why);
 int dijun_router_begin_mali_init(dijun_router_decision_t *decision);
 void dijun_router_end_mali_init(dijun_router_decision_t *decision, int success, const char *why);
 
-/* 3-tier Mali DSO & OS4 dependency path resolvers */
+/* Primary /vendor/lib64/mali_hybris/ DSO & OS4 dependency path resolvers
+ * (W49F BUG-GFX-00 fix: /vendor/lib64/mali_hybris/ is default primary; hotbind is
+ * gated behind explicit debug env + faccessat(X_OK) + automatic vendor retry) */
 const char *dijun_mali_resolve_so_path(char *out_buf, size_t cap);
 void dijun_mali_resolve_dep_paths(char *p_libz, size_t zcap,
                                   char *p_libcpp, size_t ccap,
                                   char *p_shim, size_t scap,
                                   char *p_mali, size_t mcap);
+void dijun_mali_resolve_vendor_dep_paths(char *p_libz, size_t zcap,
+                                         char *p_libcpp, size_t ccap,
+                                         char *p_shim, size_t scap,
+                                         char *p_mali, size_t mcap);
 
 /* Shared GLESv2/v3 dual-engine 358-symbol dispatch table */
 #define DIJUN_GLES_DUAL_SYM_COUNT 358U

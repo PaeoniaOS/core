@@ -166,6 +166,7 @@ static int fake_read_desktop_ready(void *ctx, const char *root)
 static struct guard_ops make_fake_ops(struct fake_env_ctx *fctx)
 {
     struct guard_ops ops;
+    memset(&ops, 0, sizeof(ops));
     ops.ctx = fctx;
     ops.now_ms = fake_now_ms;
     ops.uptime_ms = fake_uptime_ms;
@@ -604,6 +605,90 @@ static int test_w48_ohos_param_ws_and_zero_proc_scan_steady_state(void)
     return 0;
 }
 
+/* #00-C T09: Standard OpenHarmony /config/usb_gadget/g1 + ffs.hdc + public_persist_parameters
+ * ensures zero snap-back when Developer Options toggles USB Debugging ON/OFF! */
+static int test_00c_g1_ffs_hdc_and_public_persist_toggle(void)
+{
+    char tmpl[] = "/tmp/udc_00c_g1_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    CHECK_T(root != NULL, "mkdtemp g1 root");
+
+    (void)write_mock(root, "/sys/class/udc/e1ac0000.dwc3/state", "configured\n");
+    (void)write_mock(root, "/sys/class/power_supply/usb/online", "1\n");
+    (void)write_mock(root, "/config/usb_gadget/g1/UDC", "");
+    (void)write_mock(root, "/config/usb_gadget/g1/functions/ffs.hdc/ready", "0\n");
+    (void)write_mock(root, "/config/usb_gadget/dijun/UDC", "");
+    (void)write_mock(root, "/proc/uptime", "42.00 30.00\n");
+    (void)write_mock(root, "/data/service/el1/startup/parameters/public_persist_parameters",
+                     "persist.hdc.mode.usb=disable\n");
+    (void)write_mock(root, "/data/vendor/dijun/desktop_ready", "1\n");
+
+    char g1_dir[512], cfg_dir[512], diag_path[512], udc_file[512], ln_ffs[512], fn_ffs[512];
+    join_path(g1_dir, sizeof(g1_dir), root, "/config/usb_gadget/g1");
+    join_path(cfg_dir, sizeof(cfg_dir), root, "/config/usb_gadget/g1/configs/b.1");
+    join_path(diag_path, sizeof(diag_path), root, "/data/vendor/dijun/usb_udc_guard.log");
+    join_path(udc_file, sizeof(udc_file), root, "/config/usb_gadget/g1/UDC");
+    join_path(fn_ffs, sizeof(fn_ffs), root, "/config/usb_gadget/g1/functions/ffs.hdc");
+    join_path(ln_ffs, sizeof(ln_ffs), root, "/config/usb_gadget/g1/configs/b.1/ffs.hdc");
+    (void)mkdir_p(cfg_dir);
+
+    /* 1. detect_gadget_dir MUST prefer /config/usb_gadget/g1 over /config/usb_gadget/dijun */
+    char det_gad[512] = {0};
+    CHECK_T(detect_gadget_dir(root, "", det_gad, sizeof(det_gad)) && strcmp(det_gad, g1_dir) == 0,
+            "detect_gadget_dir prefers /config/usb_gadget/g1");
+    CHECK_T(default_read_hdc_usb_mode(NULL, root) == 0, "public_persist_parameters reads disable (0)");
+
+    struct guard_state gs;
+    memset(&gs, 0, sizeof(gs));
+    bool rebound = false;
+    CHECK_T(guard_poll_once(root, "e1ac0000.dwc3", g1_dir, 10000u, 1u, false, diag_path, &gs, &rebound) == 0,
+            "initial OFF poll ok");
+
+    /* 2. User enables USB Debugging in Developer Options:
+     *    public_persist_parameters -> enable, hdcd creates ep1, init.usb.configfs.cfg links ffs.hdc & binds g1/UDC.
+     *    dijun_usb_udc_guard MUST treat g1 + ffs.hdc as healthy_active (ZERO unbind / ZERO snap-back)! */
+    (void)write_mock(root, "/data/service/el1/startup/parameters/public_persist_parameters",
+                     "persist.hdc.mode.usb=enable\n");
+    (void)write_mock(root, "/dev/usb-ffs/hdc/ep1", "");
+    (void)symlink(fn_ffs, ln_ffs);
+    (void)write_mock(root, "/config/usb_gadget/g1/UDC", "e1ac0000.dwc3\n");
+    CHECK_T(default_read_hdc_usb_mode(NULL, root) == 1, "public_persist_parameters reads enable (1)");
+
+    for (int i = 0; i < 10; ++i) {
+        CHECK_T(guard_poll_once(root, "e1ac0000.dwc3", g1_dir, 10000u, 1u, false, diag_path, &gs, &rebound) == 0,
+                "ON poll ok");
+        CHECK_T(!rebound, "guard MUST NOT touch UDC when init.usb.configfs.cfg bound g1/UDC");
+    }
+    char cur_udc[128] = "";
+    CHECK_T(read_trimmed_line(udc_file, cur_udc, sizeof(cur_udc)) == 0 &&
+            strcmp(cur_udc, "e1ac0000.dwc3") == 0, "g1/UDC stays bound");
+    CHECK_T(path_exists(ln_ffs), "configs/b.1/ffs.hdc stays intact");
+
+    /* 3. User disables USB Debugging in Developer Options -> guard cleanly unlinks ffs.hdc & unbinds g1/UDC,
+     *    AND cleanly retires Stage-1 /config/usb_gadget/dijun/UDC if it was still bound! */
+    (void)write_mock(root, "/config/usb_gadget/dijun/UDC", "e1ac0000.dwc3\n");
+    (void)write_mock(root, "/data/service/el1/startup/parameters/public_persist_parameters",
+                     "persist.hdc.mode.usb=disable\n");
+    CHECK_T(guard_poll_once(root, "e1ac0000.dwc3", g1_dir, 10000u, 1u, false, diag_path, &gs, &rebound) == 0 && rebound,
+            "ON->OFF unlinks ffs.hdc & unbinds g1/UDC + dijun/UDC");
+    CHECK_T(!path_exists(ln_ffs), "ffs.hdc unlinked on OFF");
+    CHECK_T(read_trimmed_line(udc_file, cur_udc, sizeof(cur_udc)) == 0 && cur_udc[0] == '\0',
+            "g1/UDC unbound on OFF");
+    char dijun_udc_file[512];
+    join_path(dijun_udc_file, sizeof(dijun_udc_file), root, "/config/usb_gadget/dijun/UDC");
+    CHECK_T(read_trimmed_line(dijun_udc_file, cur_udc, sizeof(cur_udc)) == 0 && cur_udc[0] == '\0',
+            "dijun/UDC retired cleanly on desktop-ready OFF");
+
+    /* Verify diag log mode has no world-writable 0666 bit */
+    struct stat dst;
+    if (stat(diag_path, &dst) == 0) {
+        CHECK_T((dst.st_mode & 0002) == 0, "diag log is never world-writable");
+    }
+
+    (void)remove_tree(root);
+    return 0;
+}
+
 static void *tsan_worker_fn(void *arg)
 {
     int id = *(int *)arg;
@@ -639,6 +724,8 @@ int main(void)
     printf("  [PASS] UDC_V3_T07_OFF_UNLINK_RESCUE_15S_AND_DESKTOP_SERIAL_RETRACT\n");
     CHECK_T(test_w48_ohos_param_ws_and_zero_proc_scan_steady_state() == 0, "param ws + zero /proc scan");
     printf("  [PASS] UDC_V3_T08_OHOS_PARAM_WS_AND_ZERO_PROC_SCAN_STEADY_STATE\n");
+    CHECK_T(test_00c_g1_ffs_hdc_and_public_persist_toggle() == 0, "g1 + ffs.hdc + public_persist toggle");
+    printf("  [PASS] UDC_V4_T09_00C_G1_FFS_HDC_PUBLIC_PERSIST_NO_SNAPBACK\n");
 
     pthread_t th[2];
     int ids[2] = { 0, 1 };

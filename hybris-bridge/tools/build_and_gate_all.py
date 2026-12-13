@@ -36,8 +36,8 @@ FSCK_EROFS = Path(os.environ.get("UNIOHOS_FSCK_EROFS", shutil.which("fsck.erofs"
 EXPECTED_GLESV2_SHA256 = "a8b4d2a31a80344e85334721cab258e3201b4b5a9e41e9d1e3e661e6766e00f2"
 EXPECTED_GLESV3_SHA256 = "7070f2aef19c85848919d0ee54ac7cb1318846ea49bd28c341339b034507904e"
 
-# W48-P1 zero-LD_LIBRARY_PATH RUNPATH contract: hotbind /data/vendor first, solidified /vendor/lib64 second
-P3_OHOS_RPATH = "$ORIGIN:/data/vendor/dijun/mali_hybris/lib64:/vendor/lib64/mali_hybris:/vendor/lib64"
+# W49F BUG-GFX-00 zero-/data self-contained RUNPATH contract: /vendor/lib64/mali_hybris primary, ZERO /data/vendor
+P3_OHOS_RPATH = "$ORIGIN:/vendor/lib64/mali_hybris:/vendor/lib64"
 
 NDK_BIN = HOME_DIR / ".local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 NDK_CXX = str(NDK_BIN / "aarch64-linux-android35-clang++")
@@ -414,8 +414,8 @@ def check_ohos_elf_gates(artifacts: dict[str, Path], donor_v2: Path, donor_v3: P
 
         if nm_k in rpath_required_targets:
             rp_entries = runpath.split(":") if runpath else []
-            assert "/data/vendor/dijun/mali_hybris/lib64" in rp_entries, (
-                f"{nm_k}: RUNPATH missing /data/vendor/dijun/mali_hybris/lib64: {runpath!r}"
+            assert "/data/vendor" not in runpath, (
+                f"{nm_k}: RUNPATH MUST NOT contain /data/vendor (BUG-GFX-00 gate): {runpath!r}"
             )
             assert "/vendor/lib64" in rp_entries and "/vendor/lib64/mali_hybris" in rp_entries, (
                 f"{nm_k}: RUNPATH missing /vendor/lib64 entries: {runpath!r}"

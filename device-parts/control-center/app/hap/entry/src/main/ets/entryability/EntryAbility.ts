@@ -1,6 +1,8 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 import { updateSafeArea } from "../model/SafeAreaBus";
 import UIAbility from "@ohos:app.ability.UIAbility";
 import hilog from "@ohos:hilog";
+import router from "@ohos:router";
 
 declare const AppStorage: any;
 declare const px2vp: any;
@@ -19,6 +21,7 @@ function computeSafeVp(pxVal: number, minVp: number, extraVp: number): number {
 
 export default class EntryAbility extends UIAbility {
   private mainWinRef: any = undefined;
+  private initialPage: string = "pages/Index";
 
   private updateAvoidArea(mainWin: any): void {
     try {
@@ -51,10 +54,33 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
-  onCreate(_want: any, _launchParam: any): void {
+  private resolveTargetPage(want: any): string {
+    try {
+      const mkey = want && want.parameters ? String(want.parameters.menuKey || want.parameters.page || "") : "";
+      if (mkey === "dijun_feedback_and_logs" || mkey === "pages/FeedbackLogPage") {
+        return "pages/FeedbackLogPage";
+      }
+    } catch (_e) {
+    }
+    return "pages/Index";
+  }
+
+  onCreate(want: any, _launchParam: any): void {
     AppStorage.setOrCreate("safeTopVp", 48);
     AppStorage.setOrCreate("safeBottomVp", 16);
-    hilog.info(0xD148, "DijunControl", "Settings embedded EntryAbility v2.0.0 onCreate");
+    this.initialPage = this.resolveTargetPage(want);
+    hilog.info(0xD148, "DijunControl", "Settings embedded EntryAbility v2.1.0 onCreate");
+  }
+
+  onNewWant(want: any, _launchParam: any): void {
+    const target = this.resolveTargetPage(want);
+    this.initialPage = target;
+    try {
+      if (target === "pages/FeedbackLogPage") {
+        router.pushUrl({ url: "pages/FeedbackLogPage" });
+      }
+    } catch (_e) {
+    }
   }
 
   onWindowStageCreate(windowStage: any): void {
@@ -73,7 +99,7 @@ export default class EntryAbility extends UIAbility {
       });
     } catch (_e1) {
     }
-    windowStage.loadContent("pages/Index", (err: any) => {
+    windowStage.loadContent(this.initialPage, (err: any) => {
       if (err && err.code) {
         hilog.error(0xD148, "DijunControl", "loadContent err=%{public}d", Number(err.code));
       }

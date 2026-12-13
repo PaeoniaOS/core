@@ -30,6 +30,8 @@ typedef char           GLchar;
 #define GL_TEXTURE_2D             0x0DE1
 #define GL_UNSIGNED_BYTE          0x1401
 #define GL_RED                    0x1903
+#define GL_RGB                    0x1907
+#define GL_RGB8                   0x8051
 #define GL_R8                     0x8229
 #define GL_LINEAR                 0x2601
 #define GL_TEXTURE_MAG_FILTER     0x2800
@@ -89,7 +91,12 @@ struct uniohos_gles_renderer {
     GLuint   vao;
     GLuint   prog_emblem;
     GLuint   prog_wordmark;
+    GLuint   prog_quad;
     GLuint   tex_wordmark;
+    GLuint   tex_uobp_static;
+    GLuint   tex_uobp_dyn;
+    const void *uobp_static_owner;
+    const void *uobp_dyn_owner;
 
     /* Emblem uniform locations */
     GLint u_res, u_scale, u_px;
@@ -104,6 +111,9 @@ struct uniohos_gles_renderer {
 
     /* Wordmark uniform locations */
     GLint w_ndcRect, w_uvRect, w_atlas, w_spreadUpm, w_pxUpm, w_blurUpm, w_alpha;
+
+    /* UOB1 RGB ROI Quad uniform locations */
+    GLint q_ndcRect, q_tex, q_gain;
 };
 
 static int load_gl_api(uniohos_gl_loader_fn loader, void *user, gl_api_t *api,
@@ -243,9 +253,16 @@ uniohos_gles_renderer_t *uniohos_gles_create(uniohos_gl_loader_fn loader,
         uniohos_gles_destroy(r);
         return NULL;
     }
+    r->prog_quad = link_program(&r->gl, UNIOHOS_QUAD_VS, UNIOHOS_QUAD_FS, err_buf, err_cap);
+    if (!r->prog_quad) {
+        uniohos_gles_destroy(r);
+        return NULL;
+    }
 
     r->gl.GenVertexArrays(1, &r->vao);
     r->gl.GenTextures(1, &r->tex_wordmark);
+    r->gl.GenTextures(1, &r->tex_uobp_static);
+    r->gl.GenTextures(1, &r->tex_uobp_dyn);
     r->gl.ActiveTexture(GL_TEXTURE0);
     r->gl.BindTexture(GL_TEXTURE_2D, r->tex_wordmark);
     r->gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -256,6 +273,15 @@ uniohos_gles_renderer_t *uniohos_gles_create(uniohos_gl_loader_fn loader,
     r->gl.TexImage2D(GL_TEXTURE_2D, 0, GL_R8,
                      (GLsizei)atlas->atlas_w, (GLsizei)atlas->atlas_h,
                      0, GL_RED, GL_UNSIGNED_BYTE, atlas->pixels);
+
+    GLuint uobp_texs[2] = { r->tex_uobp_static, r->tex_uobp_dyn };
+    for (int ti = 0; ti < 2; ++ti) {
+        r->gl.BindTexture(GL_TEXTURE_2D, uobp_texs[ti]);
+        r->gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        r->gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        r->gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        r->gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
 
 #define ELOC(field, name) r->field = r->gl.GetUniformLocation(r->prog_emblem, (name))
     ELOC(u_res,         "u_res");
@@ -305,6 +331,10 @@ uniohos_gles_renderer_t *uniohos_gles_create(uniohos_gl_loader_fn loader,
     WLOC(w_alpha,     "u_alpha");
 #undef WLOC
 
+    r->q_ndcRect = r->gl.GetUniformLocation(r->prog_quad, "u_ndcRect");
+    r->q_tex     = r->gl.GetUniformLocation(r->prog_quad, "u_tex");
+    r->q_gain    = r->gl.GetUniformLocation(r->prog_quad, "u_gain");
+
     return r;
 }
 
@@ -330,7 +360,8 @@ void uniohos_gles_render(uniohos_gles_renderer_t *r,
     const float fw = (float)width;
     const float fh = (float)height;
     const float min_dim = fw < fh ? fw : fh;
-    const float scale = min_dim / 900.0f;
+    const float zoom = (st->zoom_scale > 0.10f && st->zoom_scale <= 2.0f) ? st->zoom_scale : 0.74f;
+    const float scale = (min_dim / 900.0f) * zoom;
     const float px = 1.0f / (scale > 0.05f ? scale : 0.05f);
 
     r->gl.Viewport(0, 0, width, height);
@@ -439,12 +470,93 @@ void uniohos_gles_render(uniohos_gles_renderer_t *r,
     r->gl.Disable(GL_BLEND);
 }
 
+static void uobp_rect_to_ndc(uint16_t rx, uint16_t ry, uint16_t rw, uint16_t rh,
+                             float fit, float ox, float oy, float fw, float fh,
+                             float out_ndc[4])
+{
+    const float px_l = ox + (float)rx * fit;
+    const float px_r = ox + (float)(rx + rw) * fit;
+    const float px_t = oy + (float)ry * fit;
+    const float px_b = oy + (float)(ry + rh) * fit;
+
+    out_ndc[0] = (px_l / fw) * 2.0f - 1.0f;
+    out_ndc[1] = 1.0f - (px_b / fh) * 2.0f; /* bottom in NDC */
+    out_ndc[2] = (px_r / fw) * 2.0f - 1.0f;
+    out_ndc[3] = 1.0f - (px_t / fh) * 2.0f; /* top in NDC */
+}
+
+void uniohos_gles_render_uobp(uniohos_gles_renderer_t *r,
+                              int width,
+                              int height,
+                              uniohos_uobp_pack_t *pack,
+                              uint32_t frame_idx,
+                              float fade_alpha)
+{
+    if (!r || width <= 0 || height <= 0) return;
+    uniohos_gles_clear_black(r, width, height);
+    if (!pack || fade_alpha <= 0.0005f) return;
+
+    const float gain = fade_alpha > 1.0f ? 1.0f : fade_alpha;
+    const float cw = (float)(pack->canvas_w > 0u ? pack->canvas_w : 1440u);
+    const float ch = (float)(pack->canvas_h > 0u ? pack->canvas_h : 3200u);
+    const float fw = (float)width;
+    const float fh = (float)height;
+    const float sx = fw / cw;
+    const float sy = fh / ch;
+    const float fit = (sx < sy) ? sx : sy;
+    const float ox = 0.5f * (fw - cw * fit);
+    const float oy = 0.5f * (fh - ch * fit);
+
+    r->gl.BindVertexArray(r->vao);
+    r->gl.UseProgram(r->prog_quad);
+    r->gl.ActiveTexture(GL_TEXTURE0);
+    r->gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    r->gl.Uniform1i(r->q_tex, 0);
+    r->gl.Uniform1f(r->q_gain, gain);
+
+    if (pack->has_static && pack->static_rgb && pack->static_w > 0u && pack->static_h > 0u) {
+        r->gl.BindTexture(GL_TEXTURE_2D, r->tex_uobp_static);
+        if (r->uobp_static_owner != pack->static_rgb) {
+            r->gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB8,
+                             (GLsizei)pack->static_w, (GLsizei)pack->static_h,
+                             0, GL_RGB, GL_UNSIGNED_BYTE, pack->static_rgb);
+            r->uobp_static_owner = pack->static_rgb;
+        }
+        float ndc[4];
+        uobp_rect_to_ndc(pack->static_x, pack->static_y, pack->static_w, pack->static_h,
+                         fit, ox, oy, fw, fh, ndc);
+        r->gl.Uniform4f(r->q_ndcRect, ndc[0], ndc[1], ndc[2], ndc[3]);
+        r->gl.DrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    uniohos_uobp_frame_t frm;
+    int need_upload = 0;
+    if (uniohos_uobp_get_frame(pack, frame_idx, &frm, &need_upload) == 0 &&
+        frm.dst_w > 0u && frm.dst_h > 0u && frm.tex_w > 0u && frm.tex_h > 0u) {
+        r->gl.BindTexture(GL_TEXTURE_2D, r->tex_uobp_dyn);
+        if (need_upload || r->uobp_dyn_owner != pack) {
+            r->gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGB8,
+                             (GLsizei)frm.tex_w, (GLsizei)frm.tex_h,
+                             0, GL_RGB, GL_UNSIGNED_BYTE, pack->scratch_rgb);
+            r->uobp_dyn_owner = pack;
+        }
+        float ndc[4];
+        uobp_rect_to_ndc(frm.dst_x, frm.dst_y, frm.dst_w, frm.dst_h,
+                         fit, ox, oy, fw, fh, ndc);
+        r->gl.Uniform4f(r->q_ndcRect, ndc[0], ndc[1], ndc[2], ndc[3]);
+        r->gl.DrawArrays(GL_TRIANGLES, 0, 6);
+    }
+}
+
 void uniohos_gles_destroy(uniohos_gles_renderer_t *r)
 {
     if (!r) return;
     if (r->tex_wordmark && r->gl.DeleteTextures) r->gl.DeleteTextures(1, &r->tex_wordmark);
+    if (r->tex_uobp_static && r->gl.DeleteTextures) r->gl.DeleteTextures(1, &r->tex_uobp_static);
+    if (r->tex_uobp_dyn && r->gl.DeleteTextures) r->gl.DeleteTextures(1, &r->tex_uobp_dyn);
     if (r->vao && r->gl.DeleteVertexArrays) r->gl.DeleteVertexArrays(1, &r->vao);
     if (r->prog_emblem && r->gl.DeleteProgram) r->gl.DeleteProgram(r->prog_emblem);
     if (r->prog_wordmark && r->gl.DeleteProgram) r->gl.DeleteProgram(r->prog_wordmark);
+    if (r->prog_quad && r->gl.DeleteProgram) r->gl.DeleteProgram(r->prog_quad);
     free(r);
 }

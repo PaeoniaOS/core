@@ -6,10 +6,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DIJUN_DEFAULT_NPU_EROFS_PATH "/data/dijun-ext/npu_runtime.erofs"
+#define DIJUN_BUILTIN_NPU_EROFS_PATH "/vendor/etc/sidecar/npu_runtime.erofs"
+#define DIJUN_LEGACY_NPU_EROFS_PATH  "/data/dijun-ext/npu_runtime.erofs"
+#define DIJUN_DEFAULT_NPU_EROFS_PATH DIJUN_BUILTIN_NPU_EROFS_PATH
 #define DIJUN_SIDECAR_NPU_MOUNTPOINT "/mnt/vendor/npu_runtime"
-#define DIJUN_DEFAULT_UWB_EROFS_PATH "/data/dijun-ext/uwb_fw.erofs"
+#define DIJUN_BUILTIN_UWB_EROFS_PATH "/vendor/etc/sidecar/uwb_fw.erofs"
+#define DIJUN_LEGACY_UWB_EROFS_PATH  "/data/dijun-ext/uwb_fw.erofs"
+#define DIJUN_DEFAULT_UWB_EROFS_PATH DIJUN_BUILTIN_UWB_EROFS_PATH
 #define DIJUN_SIDECAR_UWB_MOUNTPOINT "/mnt/vendor/uwb_fw"
+#define DIJUN_BUILTIN_CAM_EROFS_PATH "/vendor/etc/sidecar/camera_os4050_assets.erofs"
+#define DIJUN_BUILTIN_HYPER_FUSION_EROFS_PATH "/vendor/etc/sidecar/hyper_fusion.erofs"
+#define DIJUN_BUILTIN_ANCO_ENGINE_EROFS_PATH  "/vendor/etc/sidecar/anco_engine_r5.erofs"
+#define DIJUN_OPTIONAL_ANCO_ROOTFS_EROFS_PATH "/data/dijun-ext/anco_os4_gms_rootfs.erofs"
+#define DIJUN_HOST_LHDCV5_LIB_PATH "/vendor/etc/sidecar/bt-codecs/liblhdcv5.so"
+#define DIJUN_PERSIST_SELINUX_CONTEXT_OPT "context=u:object_r:dijun_sidecar_file:s0"
+#define DIJUN_HOST_MALI_HYBRIS_DIR "/vendor/lib64/mali_hybris"
+#define DIJUN_HOST_MALI_CL_DAEMON_BIN "/vendor/bin/dijun_mali_cl_daemon"
 
 enum dijun_sidecar_stage {
     DIJUN_STAGE_S0 = 0,
@@ -92,5 +104,35 @@ int dijun_build_overlay_lowerdir_opts(const char *const *candidate_dirs, size_t 
 int dijun_mount_readonly_overlay_or_bind(const char *const *candidate_dirs, size_t candidate_cnt,
                                          const char *target_dir, dijun_mount_fn_t mount_fn,
                                          size_t *out_layer_cnt);
+
+/* Mounts UFS persist partition strictly read-only with SELinux context=u:object_r:dijun_sidecar_file:s0
+ * (preventing Android xattrs from becoming unlabeled under Enforcing=1), with automatic EINVAL fallback. */
+int dijun_mount_persist_ro_labeled(const char *src_dev, const char *target_dir,
+                                   const char *fstype, dijun_mount_fn_t mount_fn);
+
+/* Bind-mounts host /vendor/lib64/mali_hybris strictly read-only (MS_BIND + MS_REMOUNT|MS_RDONLY|MS_NOSUID|MS_NODEV)
+ * into Sidecar /vendor/lib64/mali_hybris and /mnt/mali_drv/lib64/egl so OpenCL runs with zero /data/dijun-ext dependency. */
+int dijun_bind_host_mali_hybris_ro(const char *host_mali_dir, const char *sidecar_root,
+                                   bool bind_mali_drv_compat, dijun_mount_fn_t mount_fn);
+
+/* Resolves OS4 camera assets EROFS path strictly from built-in /vendor/etc/sidecar/
+ * (or explicit non-legacy test override), with dead external /data fallbacks purged. */
+const char *dijun_resolve_cam_erofs_path(const char *requested_cam_erofs,
+                                         bool (*readable_fn)(const char *));
+
+/* Resolves NPU runtime EROFS path: prefers built-in /vendor/etc/sidecar/npu_runtime.erofs
+ * first so pure HarmonyOS boots with zero /data/dijun-ext dependency after /data format. */
+const char *dijun_resolve_npu_erofs_path(const char *requested_npu_erofs,
+                                         bool (*readable_fn)(const char *));
+
+/* Resolves UWB firmware EROFS path: prefers built-in /vendor/etc/sidecar/uwb_fw.erofs
+ * first so pure HarmonyOS boots with zero /data/dijun-ext dependency after /data format. */
+const char *dijun_resolve_uwb_erofs_path(const char *requested_uwb_erofs,
+                                         bool (*readable_fn)(const char *));
+
+/* Resolves built-in /vendor/etc/sidecar micro EROFS container (hyper_fusion, anco_engine_r5,
+ * npu_runtime, uwb_fw) before optional /data/dijun-ext fallback. */
+const char *dijun_resolve_sidecar_micro_erofs(const char *name_or_path,
+                                              bool (*readable_fn)(const char *));
 
 #endif /* DIJUN_SIDECAR_MOUNTS_H */

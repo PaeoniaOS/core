@@ -26,7 +26,8 @@ typedef enum {
     STAGE1_ROUTE_HMOS_MAIN           = 2,
     STAGE1_ROUTE_RECOVERY_UI         = 3,
     STAGE1_ROUTE_RECOVERY_AUTO_OTA   = 4,
-    STAGE1_ROUTE_FASTBOOTD           = 5
+    STAGE1_ROUTE_FASTBOOTD           = 5,
+    STAGE1_ROUTE_CHARGER_UI          = 6
 } stage1_route_t;
 
 typedef struct {
@@ -43,6 +44,9 @@ typedef struct {
     int usb_partner_attached;
     int djbc_consumed;
     int fallback_from_corrupt_recovery;
+    int slot_fallback_warn;
+    char slot_suffix[4];
+    char recovery_part[32];
     char ota_pkg_path[64];
     char reason[64];
 } stage1_route_plan_t;
@@ -53,6 +57,15 @@ int stage1_prepare_early_devfs(const char *root_prefix);
 /* Parse active slot from BOTH /proc/cmdline and /proc/bootconfig */
 stage1_slot_t stage1_detect_active_slot(const char *cmdline, const char *bootconfig);
 
+/* Resolve slot suffix ("_a" or "_b"); missing/illegal safely falls back to "_b" with warn=1;
+ * explicit _a vs _b contradiction returns STAGE1_SLOT_UNKNOWN (fail-closed). */
+stage1_slot_t stage1_resolve_slot_suffix(const char *cmdline, const char *bootconfig,
+                                         char out_suffix[4], int *out_fallback_warn);
+
+/* Format "<base_name><slot_suffix>" with strict traversal and whitelist checks */
+int stage1_format_slot_partition(const char *base_name, const char *slot_suffix,
+                                 char *out_buf, size_t out_cap);
+
 /* Check whether Type-C host/cable partner is attached (0 = unplugged fast-path) */
 int stage1_is_typec_partner_attached(const char *sysfs_root);
 
@@ -62,7 +75,10 @@ int stage1_load_early_modules(const char *mod_root, const char *board_id,
                               stage1_ko_load_hook_t test_hook, void *user_ctx,
                               stage1_mod_stats_t *out_stats);
 
-/* Evaluate t=0.5s 3-way routing decision */
+/* Check strict token-boundary offline charger mode (androidboot.mode=charger / bootmode=charger) */
+int stage1_boot_text_requests_charger(const char *txt);
+
+/* Evaluate t=0.5s multi-way routing decision (DJBC / volup / recovery / charger / normal) */
 int stage1_decide_route(const char *misc_path, int volup_pressed,
                         const char *cmdline, const char *bootconfig,
                         int usb_attached,

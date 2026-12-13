@@ -13,6 +13,19 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static const char *g_noexec_prefix_for_test = NULL;
+
+void dijun_bionic_set_noexec_prefix_for_test(const char *prefix) {
+    __atomic_store_n(&g_noexec_prefix_for_test, prefix, __ATOMIC_RELEASE);
+}
+
+static int dijun_loader_matches_noexec_prefix(const char *path) {
+    const char *pfx = __atomic_load_n(&g_noexec_prefix_for_test, __ATOMIC_ACQUIRE);
+    if (!pfx || !pfx[0] || !path) return 0;
+    size_t n = strlen(pfx);
+    return (strncmp(path, pfx, n) == 0) ? 1 : 0;
+}
+
 #ifndef DT_RELR
 #define DT_RELR 36
 #endif
@@ -1160,6 +1173,13 @@ static dijun_bionic_dso_t *open_and_parse_dso(dijun_bionic_namespace_t *ns,
 
             if (seg_end_file_pg > seg_start && ph->p_filesz > 0) {
                 size_t map_len = seg_end_file_pg - seg_start;
+                if ((prot & PROT_EXEC) != 0 && dijun_loader_matches_noexec_prefix(path)) {
+                    free(phdrs);
+                    close(fd);
+                    destroy_dso(d);
+                    set_err(err_buf, err_cap, "mmap PT_LOAD segment failed (PROT_EXEC EACCES)");
+                    return NULL;
+                }
                 if (mmap((void *)seg_start, map_len, prot, MAP_PRIVATE | MAP_FIXED, fd, foff_aligned) == MAP_FAILED) {
                     free(phdrs);
                     close(fd);

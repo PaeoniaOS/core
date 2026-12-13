@@ -109,6 +109,7 @@ typedef struct dijun_mali_runtime {
 
 dijun_mali_runtime_t *dijun_mali_runtime_acquire(char *err_buf, size_t err_cap);
 void dijun_mali_runtime_release(void);
+void dijun_bionic_set_noexec_prefix_for_test(const char *prefix);
 
 #ifdef __cplusplus
 }

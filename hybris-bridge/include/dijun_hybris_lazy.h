@@ -37,7 +37,7 @@
 
 /* BH#13 Guard: Reject 0-byte / truncated (< 4096B) / non-ELF shadow files in writable
  * Tier-1 (/data/vendor/dijun/mali_hybris/...) so stale empty files never mask real
- * /vendor/lib64/mali_hybris/fallback/*.so libraries! */
+ * /vendor/lib64/mali_hybris/fallback/ libraries! */
 static inline int dijun_is_usable_dso_file(const char *path) {
     if (!path || !path[0]) return 0;
     if (strchr(path, '/') == NULL) {
@@ -52,6 +52,21 @@ static inline int dijun_is_usable_dso_file(const char *path) {
     ssize_t n = read(fd, hdr, sizeof(hdr));
     close(fd);
     return (n == 4 && hdr[0] == 0x7fU && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F') ? 1 : 0;
+}
+
+/* W49F BUG-GFX-00 Guard: Hotbind paths under /data/vendor are NEVER probed by default;
+ * only when explicit debug env DIJUN_MALI_ALLOW_HOTBIND=1 is set AND faccessat(..., X_OK)==0! */
+static inline int dijun_hotbind_debug_enabled(void) {
+    const char *v = getenv("DIJUN_MALI_ALLOW_HOTBIND");
+    return (v && (strcmp(v, "1") == 0 || strcmp(v, "true") == 0)) ? 1 : 0;
+}
+
+static inline int dijun_is_hotbind_exec_dso_file(const char *path) {
+    if (!dijun_is_usable_dso_file(path)) return 0;
+    if (strchr(path, '/') != NULL && faccessat(AT_FDCWD, path, X_OK, 0) != 0) {
+        return 0;
+    }
+    return 1;
 }
 
 typedef struct dijun_hybris_api {
@@ -104,17 +119,22 @@ static inline void *dijun_hybris_lazy_dlopen(void) {
         }
         return dlopen(env_p, RTLD_NOW | RTLD_LOCAL);
     }
-    /* Tier 1: Inner-loop hotbind in /data/vendor/dijun/mali_hybris/lib64 (highest priority) */
-    const char *staged_p = getenv("DIJUN_HYBRIS_STAGED_SO_PATH");
-    if (!staged_p || !staged_p[0]) {
-        staged_p = DIJUN_HYBRIS_SO_DEFAULT;
+    void *h = NULL;
+    /* Optional debug hotbind ONLY when DIJUN_MALI_ALLOW_HOTBIND=1 AND faccessat(..., X_OK)==0;
+     * if dlopen fails (e.g. SELinux PROT_EXEC EACCES), automatically fall back to /vendor/lib64! */
+    if (dijun_hotbind_debug_enabled()) {
+        const char *staged_p = getenv("DIJUN_HYBRIS_STAGED_SO_PATH");
+        if (!staged_p || !staged_p[0]) {
+            staged_p = DIJUN_HYBRIS_SO_DEFAULT;
+        }
+        if (dijun_is_hotbind_exec_dso_file(staged_p)) {
+            h = dlopen(staged_p, RTLD_NOW | RTLD_LOCAL);
+            if (h) {
+                return h;
+            }
+        }
     }
-    void *h = dijun_is_usable_dso_file(staged_p) ? dlopen(staged_p, RTLD_NOW | RTLD_LOCAL) : NULL;
-    if (h) {
-        return h;
-    }
-    /* Tier 2: Outer-converge solidified /vendor/lib64/{mali_hybris/,} for isolated_gpu sandboxes
-     * where /data/vendor is not mounted (W48-P1 primary Mali-G925 path). */
+    /* Tier 1 (Default Primary): Solidified /vendor/lib64/mali_hybris/ (100% empty-/data & Enforcing=1 safe) */
     const char *vdir = getenv("DIJUN_MALI_VENDOR_DIR");
     if (vdir && vdir[0]) {
         if (strcmp(vdir, "none") == 0) {
@@ -142,7 +162,7 @@ static inline void *dijun_hybris_lazy_dlopen(void) {
             if (h) return h;
         }
     }
-    /* Tier 3: DT_RUNPATH ($ORIGIN:/data/vendor/dijun/mali_hybris/lib64:/vendor/lib64/mali_hybris:/vendor/lib64) */
+    /* Tier 2: DT_RUNPATH ($ORIGIN:/vendor/lib64/mali_hybris:/vendor/lib64) */
     return dlopen("libdijun_mali_hybris.so", RTLD_NOW | RTLD_LOCAL);
 }
 
@@ -254,12 +274,13 @@ static inline void *dijun_open_panvk_fallback_so(const char *env_key,
     if (ep && ep[0]) {
         cands[n++] = ep;
     }
-    if (data_fb_path && data_fb_path[0]) {
+    if (dijun_hotbind_debug_enabled() && data_fb_path && data_fb_path[0] &&
+        dijun_is_hotbind_exec_dso_file(data_fb_path)) {
         cands[n++] = data_fb_path;
     }
     if (sandbox_fb_filename && sandbox_fb_filename[0]) {
-        cands[n++] = sb_buf;
         cands[n++] = vfb_buf;
+        cands[n++] = sb_buf;
         cands[n++] = vp_buf;
     }
     if (stock_vendor_path && stock_vendor_path[0]) {

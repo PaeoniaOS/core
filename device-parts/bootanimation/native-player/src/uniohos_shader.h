@@ -375,4 +375,33 @@ static const char UNIOHOS_WORDMARK_FS[] =
 "  fragColor = vec4(1.0, 1.0, 1.0, clamp(a, 0.0, 1.0));\n"
 "}\n";
 
+static const char UNIOHOS_QUAD_VS[] =
+"#version 300 es\n"
+"precision highp float;\n"
+"uniform vec4 u_ndcRect; /* x0, y0(bottom), x1, y1(top) in NDC */\n"
+"out vec2 v_uv;\n"
+"const vec2 C[6] = vec2[6](\n"
+"  vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0),\n"
+"  vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0)\n"
+");\n"
+"void main() {\n"
+"  vec2 c = C[gl_VertexID];\n"
+"  float x = mix(u_ndcRect.x, u_ndcRect.z, c.x);\n"
+"  float y = mix(u_ndcRect.y, u_ndcRect.w, c.y);\n"
+"  v_uv = vec2(c.x, 1.0 - c.y);\n"
+"  gl_Position = vec4(x, y, 0.0, 1.0);\n"
+"}\n";
+
+static const char UNIOHOS_QUAD_FS[] =
+"#version 300 es\n"
+"precision highp float;\n"
+"uniform sampler2D u_tex;\n"
+"uniform float u_gain;\n"
+"in vec2 v_uv;\n"
+"out vec4 fragColor;\n"
+"void main() {\n"
+"  vec3 c = texture(u_tex, v_uv).rgb * u_gain;\n"
+"  fragColor = vec4(clamp(c, 0.0, 1.0), 1.0);\n"
+"}\n";
+
 #endif /* UNIOHOS_SHADER_H */

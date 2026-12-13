@@ -29,12 +29,22 @@ static void kmsg_log(const char *msg) {
 }
 
 static void read_proc_text(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0U) return;
     out[0] = '\0';
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    ssize_t n = read(fd, out, cap - 1U);
+    size_t got = 0U;
+    while (got < cap - 1U) {
+        ssize_t n = read(fd, out + got, cap - 1U - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
     close(fd);
-    if (n > 0) out[n] = '\0';
+    out[got] = '\0';
 }
 
 static int poll_volumeup_500ms(void) {
@@ -98,23 +108,19 @@ int main(int argc, char **argv, char **envp) {
     (void)mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
     (void)stage1_prepare_early_devfs("/");
 
-    char cmdline[4096], bootconfig[4096];
+    char cmdline[4096], bootconfig[8192];
     read_proc_text("/proc/cmdline", cmdline, sizeof(cmdline));
     read_proc_text("/proc/bootconfig", bootconfig, sizeof(bootconfig));
 
-    stage1_slot_t slot = stage1_detect_active_slot(cmdline, bootconfig);
+    char slot_suffix[4] = "_b";
+    int slot_fallback_warn = 0;
+    stage1_slot_t slot = stage1_resolve_slot_suffix(cmdline, bootconfig,
+                                                    slot_suffix, &slot_fallback_warn);
     if (slot == STAGE1_SLOT_UNKNOWN) {
-        pet_watchdog_forever_pid1("FAIL_CLOSED: unknown slot_suffix in cmdline/bootconfig");
+        pet_watchdog_forever_pid1("FAIL_CLOSED: conflicting slot_suffix in cmdline/bootconfig");
     }
-    if (slot == STAGE1_SLOT_A) {
-        /* Never interfere with stock _a boot path: detach early pseudo-fs mounts
-         * so Android first_stage_init never hits EBUSY, and preserve /dev/kmsg. */
-        (void)umount2("/sys", MNT_DETACH);
-        (void)umount2("/proc", MNT_DETACH);
-        (void)umount2("/dev", MNT_DETACH);
-        char *stock_argv[] = { "/system/bin/init", "first_stage", NULL };
-        execve("/system/bin/init", stock_argv, envp);
-        pet_watchdog_forever_pid1("slot_a fallback init missing");
+    if (slot_fallback_warn) {
+        kmsg_log("WARN: missing/invalid androidboot.slot_suffix, safe fallback to _b");
     }
 
     int has_hmos_probe = (access("/dijun-compat-v1/hmos-probe", X_OK) == 0);
@@ -141,13 +147,21 @@ int main(int argc, char **argv, char **envp) {
 
     if (plan.route == STAGE1_ROUTE_RECOVERY_UI ||
         plan.route == STAGE1_ROUTE_RECOVERY_AUTO_OTA ||
-        plan.route == STAGE1_ROUTE_FASTBOOTD) {
+        plan.route == STAGE1_ROUTE_FASTBOOTD ||
+        plan.route == STAGE1_ROUTE_CHARGER_UI) {
         (void)mkdir("/newroot_rec", 0755);
         (void)chmod("/newroot_rec", 0755);
         (void)mount("tmpfs", "/newroot_rec", "tmpfs", 0, "size=128M,mode=0755");
+        char rec_part[32] = "recovery_b";
+        char rec_dev[128];
+        if (stage1_format_slot_partition("recovery", plan.slot_suffix,
+                                         rec_part, sizeof(rec_part)) != 0) {
+            snprintf(rec_part, sizeof(rec_part), "recovery_b");
+        }
+        snprintf(rec_dev, sizeof(rec_dev), "/dev/block/by-name/%s", rec_part);
         char err[128] = "";
         (void)stage1_prepare_recovery_or_fallback(
-            "/dev/block/by-name/recovery_b", "/newroot_rec", &plan, err, sizeof(err));
+            rec_dev, "/newroot_rec", &plan, err, sizeof(err));
         if (plan.route != STAGE1_ROUTE_HMOS_MAIN) {
             /* Move pseudo-filesystems and pivot into unpacked recovery root */
             (void)mkdir("/newroot_rec/dev", 0755);
@@ -159,8 +173,13 @@ int main(int argc, char **argv, char **envp) {
             if (chdir("/newroot_rec") == 0 &&
                 mount("/newroot_rec", "/", NULL, MS_MOVE, NULL) == 0 &&
                 chroot(".") == 0 && chdir("/") == 0) {
-                char *rec_argv[] = { "/init", NULL };
-                execve("/init", rec_argv, envp);
+                if (plan.route == STAGE1_ROUTE_CHARGER_UI) {
+                    char *chg_argv[] = { "/init", "--mode=charger", NULL };
+                    execve("/init", chg_argv, envp);
+                } else {
+                    char *rec_argv[] = { "/init", NULL };
+                    execve("/init", rec_argv, envp);
+                }
             }
             kmsg_log("recovery execve failed, falling back to HarmonyOS main");
         }
@@ -182,6 +201,11 @@ int main(int argc, char **argv, char **envp) {
             char *hargv[] = { (char *)kHmosEntries[i], NULL };
             execve(kHmosEntries[i], hargv, envp);
         }
+    }
+    if (slot == STAGE1_SLOT_A) {
+        (void)umount2("/dev", MNT_DETACH);
+        char *stock_argv[] = { "/system/bin/init", "first_stage", NULL };
+        execve("/system/bin/init", stock_argv, envp);
     }
 
     /* PID 1 MUST NEVER return */

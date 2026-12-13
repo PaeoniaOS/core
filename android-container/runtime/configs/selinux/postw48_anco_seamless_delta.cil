@@ -1,0 +1,53 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; Android 17 Seamless Native Fusion Minimal SELinux Delta
+;; Layered cleanly on postw48-sec-fp (vendor_common.postw48.cil) & base.
+;; Strict Invariants:
+;;   - new_domains == 0, new_types == 0
+;;   - Normal neverallow: 379 -> 379 (+0)
+;;   - Developer neverallow: 653 -> 653 (+0)
+;;   - ZERO rules granting /dev/dri/card0, /dev/rpmb*, /dev/block/*, /dev/snd/*, /dev/usb-ffs/*
+;; ============================================================================
+
+;; 1. FUSE Passthrough (/dev/fuse) & Controlled MiTEE Widevine/ChinaDRM (/dev/tee0)
+;;    (/dev/teepriv*, /dev/rpmb*, /dev/block/rpmb remain strictly unmounted & blocked)
+(allow dijun_anco_container dev_fuse_file_40 (chr_file (getattr ioctl map open read write)))
+(allow dijun_anco_container dev_tee_file_40 (chr_file (getattr ioctl map open read write)))
+(allow dijun_anco_container unlabeled_40 (dir (getattr mounton open read search)))
+(allow dijun_anco_container unlabeled_40 (file (getattr map open read)))
+
+;; 2. Zero-Copy Share Staging (linkat hardlinks in /data/dijun-shared) & inotify Watchers
+;;    (DCIM/Camera MediaScanner + /data/vendor/dijun/ril_call_active.state <10ms preemption)
+(allow dijun_anco_container data_file_40 (dir (mounton rmdir setattr watch)))
+(allow dijun_anco_container data_file_40 (file (append ioctl link map watch)))
+(allow dijun_anco_container data_file_40 (lnk_file (create getattr read unlink)))
+(allow dijun_anco_container ohsw_file_40 (dir (watch)))
+(allow dijun_anco_container ohsw_file_40 (file (ioctl link watch)))
+(allow dijun_anco_container data_vendor_40 (dir (watch)))
+(allow dijun_anco_container data_vendor_40 (file (map watch)))
+(allow dijun_anco_container inotify (dir (ioctl open read)))
+
+;; 3. CameraSessionArbiter (cam.v1 DIJUN_CAM_ROUTE_ANCO_B) & NV12 DMA-BUF Borrow
+(allow dijun_anco_container dijun_sidecar_socket (dir (getattr open read search)))
+(allow dijun_anco_container dijun_sidecar_socket (sock_file (getattr open read write)))
+(allow dijun_anco_container dijun_sidecar_bridge (unix_stream_socket (connectto)))
+(allow dijun_anco_container dijun_sidecar_cam (unix_stream_socket (connectto)))
+(allow dijun_anco_container dijun_sidecar_init (unix_stream_socket (connectto)))
+(allow dijun_anco_container dijun_sidecar_cam (fd (use)))
+(allow dijun_anco_container camera_host_40 (fd (use)))
+
+;; 4. Re-Kernel (<2ms Binder/Signal Wakeup Netlink 22..28) & Host OHOS VSync/OHAudio dlopen
+(allow dijun_anco_container self (netlink_socket (bind create getattr getopt read setopt write)))
+(allow dijun_anco_container self (netlink_generic_socket (bind create getattr getopt read setopt write)))
+(allow dijun_anco_container self (netlink_kobject_uevent_socket (bind create getattr getopt read setopt)))
+(allow dijun_anco_container system_lib_file_40 (dir (getattr open read search)))
+(allow dijun_anco_container system_lib_file_40 (file (execute getattr map open read)))
+(allow dijun_anco_container vendor_lib_file_40 (dir (getattr open read search)))
+(allow dijun_anco_container vendor_lib_file_40 (file (execute getattr map open read)))
+
+;; 5. Companion DijunAncoViewport.hap (normal_hap_40) VSync SHM, IPC Sockets & Shared Files
+(allow normal_hap_40 ohsw_file_40 (dir (getattr open read search)))
+(allow normal_hap_40 ohsw_file_40 (file (getattr map open read)))
+(allow normal_hap_40 ohsw_file_40 (sock_file (getattr open read write)))
+(allow normal_hap_40 data_file_40 (dir (add_name create getattr open read remove_name search write)))
+(allow normal_hap_40 data_file_40 (file (append create getattr lock map open read rename setattr unlink write)))

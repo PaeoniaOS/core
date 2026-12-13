@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -963,19 +964,28 @@ static void test_search_chain_gles_and_auto_fallback(void) {
     snprintf(sent_dir, sizeof(sent_dir), "%s/sentinels", tdir);
     snprintf(conf_file, sizeof(conf_file), "%s/gpu_engine.conf", tdir);
 
-    /* 1. 3-tier Mali .so search chain */
+    /* 1. W49F BUG-GFX-00 Mali .so search chain (/vendor primary by default; hotbind gated by DIJUN_MALI_ALLOW_HOTBIND=1 + X_OK) */
     unsetenv("DIJUN_MALI_SO_PATH");
+    unsetenv("DIJUN_MALI_ALLOW_HOTBIND");
+    unsetenv("DIJUN_MALI_VENDOR_DIR");
     setenv("DIJUN_MALI_SO_STAGED_PATH", staged_so, 1);
     char out_path[512];
-    /* Staged file does not exist yet -> falls through to /mnt/mali_drv/... */
-    assert(strcmp(dijun_mali_resolve_so_path(out_path, sizeof(out_path)), DIJUN_MALI_SO_DEFAULT) == 0);
+    /* Staged file does not exist yet -> falls through to /vendor/lib64/mali_hybris/os4_lib64/... */
+    assert(strcmp(dijun_mali_resolve_so_path(out_path, sizeof(out_path)), DIJUN_MALI_SO_VENDOR_OS4) == 0);
 
     int sfd = open(staged_so, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     assert(sfd >= 0);
     assert(write(sfd, "ELF", 3) == 3);
     close(sfd);
-    /* Staged file exists -> selected over /mnt/mali_drv */
+    /* Staged file 0644 without DIJUN_MALI_ALLOW_HOTBIND -> MUST be ignored (BUG-GFX-00 R_OK trap defense!) */
+    assert(strcmp(dijun_mali_resolve_so_path(out_path, sizeof(out_path)), DIJUN_MALI_SO_VENDOR_OS4) == 0);
+    /* Even with DIJUN_MALI_ALLOW_HOTBIND=1, 0644 lacks X_OK -> STILL rejected! */
+    setenv("DIJUN_MALI_ALLOW_HOTBIND", "1", 1);
+    assert(strcmp(dijun_mali_resolve_so_path(out_path, sizeof(out_path)), DIJUN_MALI_SO_VENDOR_OS4) == 0);
+    /* Only when DIJUN_MALI_ALLOW_HOTBIND=1 AND chmod 0755 (X_OK) -> hotbind accepted */
+    assert(chmod(staged_so, 0755) == 0);
     assert(strcmp(dijun_mali_resolve_so_path(out_path, sizeof(out_path)), staged_so) == 0);
+    unsetenv("DIJUN_MALI_ALLOW_HOTBIND");
 
     /* DIJUN_MALI_SO_PATH set -> highest priority */
     setenv("DIJUN_MALI_SO_PATH", env_so, 1);
@@ -4437,9 +4447,15 @@ static void test_w48_p1_p3_p4_p6a_regressions(void) {
     dijun_mali_resolve_dep_paths(rz, sizeof(rz), rcpp, sizeof(rcpp), rshim, sizeof(rshim), rmali, sizeof(rmali));
     assert(strcmp(rcpp, p_musl_cpp) != 0);
 
-    /* Verify /data/vendor hotbind takes priority over /vendor/lib64 when accessible */
+    /* W49F BUG-GFX-00: Without DIJUN_MALI_ALLOW_HOTBIND=1, /vendor/lib64 MUST stay primary even when p_hot_mali is 0755! */
+    assert(chmod(p_hot_mali, 0755) == 0);
     setenv("DIJUN_MALI_SO_STAGED_PATH", p_hot_mali, 1);
+    unsetenv("DIJUN_MALI_ALLOW_HOTBIND");
+    assert(strcmp(dijun_mali_resolve_so_path(rmali, sizeof(rmali)), p_v_mali) == 0);
+    /* Only when DIJUN_MALI_ALLOW_HOTBIND=1 AND X_OK == 0 does hotbind override /vendor/lib64 */
+    setenv("DIJUN_MALI_ALLOW_HOTBIND", "1", 1);
     assert(strcmp(dijun_mali_resolve_so_path(rmali, sizeof(rmali)), p_hot_mali) == 0);
+    unsetenv("DIJUN_MALI_ALLOW_HOTBIND");
 
     unsetenv("DIJUN_MALI_SO_STAGED_PATH");
     unsetenv("DIJUN_MALI_HYBRIS_DIR");
@@ -4941,6 +4957,610 @@ static void test_w49b_t1_formats_wsi_aimapper_vk(void) {
     printf("[OK] test_w49b_t1_formats_wsi_aimapper_vk (BUF-BUG-01..06,08 RGB_888 192B + YV12 3-plane + BLOB + ALPHA_8 + 64b AHB + VK hints, fd_delta=0)\n");
 }
 
+static void test_w49f_bug_gfx_00_vendor_primary_and_mmap_fallback(void) {
+    const int fd_start = count_open_fds_w48();
+    char tmp_tpl[] = "/tmp/dijun_w49f_gfx00_XXXXXX";
+    char *root = mkdtemp(tmp_tpl);
+    assert(root != NULL);
+
+    char dirty_hyb[512], dirty_os4[512], clean_vroot[512], clean_hyb[512], clean_os4[512];
+    snprintf(dirty_hyb, sizeof(dirty_hyb), "%s/dirty_data_lib64", root);
+    snprintf(dirty_os4, sizeof(dirty_os4), "%s/dirty_data_os4", root);
+    snprintf(clean_vroot, sizeof(clean_vroot), "%s/vendor_lib64", root);
+    snprintf(clean_hyb, sizeof(clean_hyb), "%s/vendor_lib64/mali_hybris", root);
+    snprintf(clean_os4, sizeof(clean_os4), "%s/vendor_lib64/mali_hybris/os4_lib64", root);
+    assert(mkdir(dirty_hyb, 0755) == 0 && mkdir(dirty_os4, 0755) == 0);
+    assert(mkdir(clean_vroot, 0755) == 0 && mkdir(clean_hyb, 0755) == 0 && mkdir(clean_os4, 0755) == 0);
+
+    char d_z[512], d_cpp[512], d_shim[512], d_mali[512];
+    char v_z[512], v_cpp[512], v_shim[512], v_mali[512];
+    snprintf(d_z, sizeof(d_z), "%s/libz.so", dirty_os4);
+    snprintf(d_cpp, sizeof(d_cpp), "%s/libc++.so", dirty_os4);
+    snprintf(d_shim, sizeof(d_shim), "%s/libdijun_mali_bionic_shim.so", dirty_hyb);
+    snprintf(d_mali, sizeof(d_mali), "%s/libGLES_mali.so", dirty_os4);
+
+    snprintf(v_z, sizeof(v_z), "%s/libz.so", clean_os4);
+    snprintf(v_cpp, sizeof(v_cpp), "%s/libc++.so", clean_os4);
+    snprintf(v_shim, sizeof(v_shim), "%s/libdijun_mali_bionic_shim.so", clean_hyb);
+    snprintf(v_mali, sizeof(v_mali), "%s/libGLES_mali.so", clean_os4);
+
+    /* Build valid synthetic AArch64 ET_DYN libraries in both dirty_data and clean_vendor */
+    write_synthetic_cyclic_aarch64_dso(d_z, "libz.so", "dirty_z_sym", 0x1100ULL, "dirty_cpp_sym", 0);
+    write_synthetic_cyclic_aarch64_dso(d_cpp, "libc++.so", "dirty_cpp_sym", 0x1100ULL, "dirty_z_sym", 0);
+    write_synthetic_cyclic_aarch64_dso(d_shim, "libdijun_mali_bionic_shim.so", "dirty_shim_sym", 0x1100ULL, "dirty_z_sym", 0);
+    write_synthetic_cyclic_aarch64_dso(d_mali, "libGLES_mali.so", "dirty_mali_marker", 0x1100ULL, "dirty_shim_sym", 0);
+
+    write_synthetic_cyclic_aarch64_dso(v_z, "libz.so", "vendor_z_sym", 0x1100ULL, "vendor_cpp_sym", 0);
+    write_synthetic_cyclic_aarch64_dso(v_cpp, "libc++.so", "vendor_cpp_sym", 0x1100ULL, "vendor_z_sym", 0);
+    write_synthetic_cyclic_aarch64_dso(v_shim, "libdijun_mali_bionic_shim.so", "vendor_shim_sym", 0x1100ULL, "vendor_z_sym", 0);
+    write_synthetic_cyclic_aarch64_dso(v_mali, "libGLES_mali.so", "vendor_mali_marker", 0x1100ULL, "vendor_shim_sym", 0);
+
+    /* Make dirty_data files 0755 (X_OK passes DAC!) AND block PROT_EXEC mmap via SELinux simulator! */
+    assert(chmod(d_z, 0755) == 0 && chmod(d_cpp, 0755) == 0 &&
+           chmod(d_shim, 0755) == 0 && chmod(d_mali, 0755) == 0);
+    dijun_bionic_set_noexec_prefix_for_test(dirty_hyb);
+
+    unsetenv("DIJUN_MALI_SO_PATH");
+    setenv("DIJUN_MALI_SO_STAGED_PATH", d_mali, 1);
+    setenv("DIJUN_MALI_HYBRIS_DIR", dirty_hyb, 1);
+    setenv("DIJUN_MALI_OS4_DIR", dirty_os4, 1);
+    setenv("DIJUN_MALI_VENDOR_DIR", clean_vroot, 1);
+
+    /* Case 1: Default (DIJUN_MALI_ALLOW_HOTBIND unset) -> /vendor/lib64/mali_hybris/os4_lib64/ absolute primary! */
+    unsetenv("DIJUN_MALI_ALLOW_HOTBIND");
+    char err[256] = {0};
+    dijun_mali_runtime_t *rt = dijun_mali_runtime_acquire(err, sizeof(err));
+    assert(rt != NULL && rt->ns != NULL && rt->mali_dso != NULL);
+    assert(dijun_bionic_ns_dlsym_raw(rt->ns, rt->mali_dso, "vendor_mali_marker") != NULL);
+    assert(dijun_bionic_ns_dlsym_raw(rt->ns, rt->mali_dso, "dirty_mali_marker") == NULL);
+    dijun_mali_runtime_release();
+
+    /* Case 2: Explicit DIJUN_MALI_ALLOW_HOTBIND=1 + X_OK==0 passes, BUT mmap(PROT_READ|PROT_EXEC)
+     * fails EACCES under Enforcing=1 -> 100% automatic retry loads /vendor/lib64/mali_hybris/os4_lib64/! */
+    dijun_bionic_set_noexec_prefix_for_test(root); /* wait: apply only to dirty prefix! */
+    char dirty_prefix[512];
+    snprintf(dirty_prefix, sizeof(dirty_prefix), "%s/dirty_data_", root);
+    dijun_bionic_set_noexec_prefix_for_test(dirty_prefix);
+    setenv("DIJUN_MALI_ALLOW_HOTBIND", "1", 1);
+
+    char probe_mali[512] = {0};
+    assert(strcmp(dijun_mali_resolve_so_path(probe_mali, sizeof(probe_mali)), d_mali) == 0);
+
+    rt = dijun_mali_runtime_acquire(err, sizeof(err));
+    assert(rt != NULL && rt->ns != NULL && rt->mali_dso != NULL);
+    assert(dijun_bionic_ns_dlsym_raw(rt->ns, rt->mali_dso, "vendor_mali_marker") != NULL);
+    assert(dijun_bionic_ns_dlsym_raw(rt->ns, rt->mali_dso, "dirty_mali_marker") == NULL);
+    dijun_mali_runtime_release();
+
+    dijun_bionic_set_noexec_prefix_for_test(NULL);
+    unsetenv("DIJUN_MALI_ALLOW_HOTBIND");
+    unsetenv("DIJUN_MALI_SO_STAGED_PATH");
+    unsetenv("DIJUN_MALI_HYBRIS_DIR");
+    unsetenv("DIJUN_MALI_OS4_DIR");
+    unsetenv("DIJUN_MALI_VENDOR_DIR");
+
+    unlink(d_z); unlink(d_cpp); unlink(d_shim); unlink(d_mali);
+    unlink(v_z); unlink(v_cpp); unlink(v_shim); unlink(v_mali);
+    rmdir(dirty_hyb); rmdir(dirty_os4);
+    rmdir(clean_os4); rmdir(clean_hyb); rmdir(clean_vroot);
+    rmdir(root);
+
+    assert(count_open_fds_w48() == fd_start);
+    printf("[OK] test_w49f_bug_gfx_00_vendor_primary_and_mmap_fallback (/vendor primary + X_OK gate + PROT_EXEC EACCES 100%% vendor retry, fd_delta=0)\n");
+}
+
+static int32_t g_w49g_last_vk_fmt = -1;
+static uint32_t g_w49g_last_img_usage = 0U;
+static uint32_t g_w49g_last_sc_usage = 999U;
+static int g_w49g_usage2_calls = 0;
+
+/* Exact 6-argument Android ABI mirror of OS4 libGLES_mali.so::vkGetSwapchainGrallocUsage2ANDROID (@ 0xf4a4c4):
+ * unconditionally dereferences BOTH x4 (grallocConsumerUsage) and x5 (grallocProducerUsage) @ +36! */
+static int32_t mock_w49g_mali_get_swapchain_usage2_android(
+    void *dev, int32_t format, uint32_t imageUsage, uint32_t swapchainImageUsage,
+    uint64_t *grallocConsumerUsage, uint64_t *grallocProducerUsage) {
+    assert(dev != NULL);
+    assert(grallocConsumerUsage != NULL);
+    assert(grallocProducerUsage != NULL);
+    g_w49g_last_vk_fmt = format;
+    g_w49g_last_img_usage = imageUsage;
+    g_w49g_last_sc_usage = swapchainImageUsage;
+    g_w49g_usage2_calls++;
+    /* Unconditional writes mirroring `str xzr, [x4]; ... str x8, [x5]` in libGLES_mali.so */
+    *grallocConsumerUsage = BIONIC_AHB_USAGE_GPU_SAMPLED | BIONIC_AHB_USAGE_COMPOSER_OVERLAY;
+    *grallocProducerUsage = BIONIC_AHB_USAGE_GPU_FRAMEBUFFER;
+    return 0; /* VK_SUCCESS */
+}
+
+static test_vk_pfn_t mock_w49g_vk_gdpa(void *dev, const char *name) {
+    if (!name) return NULL;
+    if (strcmp(name, "vkGetSwapchainGrallocUsage2ANDROID") == 0) {
+        return (test_vk_pfn_t)mock_w49g_mali_get_swapchain_usage2_android;
+    }
+    return mock_w48_vk_gdpa(dev, name);
+}
+
+static void test_w49g_t2_vk_swapchain_usage2_6arg_abi(void) {
+    const int fd_start = count_open_fds_w48();
+    dijun_vk_test_bind_mock_backend(mock_vk_create_dev, mock_w49g_vk_gdpa);
+
+    typedef int32_t (*pfn_cdev_t)(void *, const void *, const void *, void **);
+    typedef test_vk_pfn_t (*pfn_gdpa_t)(void *, const char *);
+    typedef void (*pfn_ddev_t)(void *, const void *);
+    typedef int32_t (*pfn_su_ohos_t)(void *, int32_t, uint32_t, uint64_t *);
+    typedef int32_t (*pfn_su2_and_t)(void *, int32_t, uint32_t, uint32_t, uint64_t *, uint64_t *);
+    typedef int32_t (*pfn_su1_and_t)(void *, int32_t, uint32_t, int *);
+
+    pfn_cdev_t fn_cdev = (pfn_cdev_t)vk_icdGetInstanceProcAddr(NULL, "vkCreateDevice");
+    pfn_gdpa_t fn_gdpa = (pfn_gdpa_t)vk_icdGetInstanceProcAddr(NULL, "vkGetDeviceProcAddr");
+    assert(fn_cdev != NULL && fn_gdpa != NULL);
+
+    struct {
+        int32_t sType; uint32_t pad0; const void *pNext; uint32_t flags;
+        uint32_t qcnt; const void *pq; uint32_t lcnt; const char *const *pl;
+        uint32_t ecnt; const char *const *pe; const void *pf;
+    } dci = { 3, 0, NULL, 0, 0, NULL, 0, NULL, 0, NULL, NULL };
+    void *dev = NULL;
+    assert(fn_cdev((void *)0x1, &dci, NULL, &dev) == 0 && dev != NULL);
+
+    /* 1. Exact totemweather crash reproducer: VK_FORMAT_A2B10G10R10_UNORM_PACK32 (0x40 = 64),
+     *    imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT (0x10) via OHOS & OpenHarmony aliases */
+    pfn_su_ohos_t fn_su_ohos = (pfn_su_ohos_t)fn_gdpa(dev, "vkGetSwapchainGrallocUsageOHOS");
+    pfn_su_ohos_t fn_su_openhm = (pfn_su_ohos_t)fn_gdpa(dev, "vkGetSwapchainGrallocUsageOpenHarmony");
+    pfn_su2_and_t fn_su2_and = (pfn_su2_and_t)fn_gdpa(dev, "vkGetSwapchainGrallocUsage2ANDROID");
+    pfn_su1_and_t fn_su1_and = (pfn_su1_and_t)fn_gdpa(dev, "vkGetSwapchainGrallocUsageANDROID");
+    assert(fn_su_ohos != NULL && fn_su_openhm == fn_su_ohos);
+    assert(fn_su2_and != NULL && fn_su1_and != NULL);
+    assert(vk_icdGetInstanceProcAddr(NULL, "vkGetSwapchainGrallocUsageOpenHarmony") == (test_vk_pfn_t)fn_su_ohos);
+    assert(vk_icdGetInstanceProcAddr(NULL, "vkGetSwapchainGrallocUsage2ANDROID") == (test_vk_pfn_t)fn_su2_and);
+
+    g_w49g_usage2_calls = 0;
+    uint64_t oh_usage = 0ULL;
+    assert(fn_su_ohos(dev, 64, 0x10U, &oh_usage) == 0);
+    assert(g_w49g_usage2_calls == 1 && g_w49g_last_vk_fmt == 64 &&
+           g_w49g_last_img_usage == 0x10U && g_w49g_last_sc_usage == 0U);
+    /* Must combine consumer (GPU_SAMPLED -> HW_TEXTURE) | producer (GPU_FRAMEBUFFER -> HW_RENDER)! */
+    assert((oh_usage & DIJUN_HBM_USE_HW_TEXTURE) != 0ULL);
+    assert((oh_usage & DIJUN_HBM_USE_HW_RENDER) != 0ULL);
+
+    uint64_t oh_usage2 = 0ULL;
+    assert(fn_su_openhm(dev, 44 /* B8G8R8A8_UNORM */, 0x11U, &oh_usage2) == 0);
+    assert(oh_usage2 == oh_usage && g_w49g_usage2_calls == 2);
+
+    /* 2. Direct 6-arg vkGetSwapchainGrallocUsage2ANDROID wrapper with non-null AND null output pointers */
+    uint64_t out_c = 0ULL, out_p = 0ULL;
+    assert(fn_su2_and(dev, 64, 0x10U, 1U, &out_c, &out_p) == 0);
+    assert(out_c != 0ULL && out_p == BIONIC_AHB_USAGE_GPU_FRAMEBUFFER && g_w49g_last_sc_usage == 1U);
+    assert(fn_su2_and(dev, 64, 0x10U, 0U, &out_c, NULL) == 0);
+    assert(fn_su2_and(dev, 64, 0x10U, 0U, NULL, &out_p) == 0);
+    assert(fn_su2_and(dev, 64, 0x10U, 0U, NULL, NULL) == 0);
+
+    /* 3. Legacy 4-arg vkGetSwapchainGrallocUsageANDROID synthesized safely from 6-arg backend */
+    int u32_out = 0;
+    assert(fn_su1_and(dev, 64, 0x10U, &u32_out) == 0 && u32_out != 0);
+    assert(fn_su1_and(dev, 64, 0x10U, NULL) == 0);
+    assert(fn_su_ohos(dev, 64, 0x10U, NULL) != 0); /* Null ohos_usage rejected cleanly */
+
+    ((pfn_ddev_t)fn_gdpa(dev, "vkDestroyDevice"))(dev, NULL);
+    dijun_vk_test_bind_mock_backend(NULL, NULL);
+    assert(count_open_fds_w48() == fd_start);
+    printf("[OK] test_w49g_t2_vk_swapchain_usage2_6arg_abi (totemweather 6-arg x4+x5 ABI + OpenHarmony alias + NULL guards, fd_delta=0)\n");
+}
+
+static void write_test_dmta_v4_tail_page(int fd, size_t total_size, uint32_t seq,
+                                         int with_slice_h, uint32_t slice_h) {
+    assert(fd >= 0 && total_size >= 8192U && (total_size & 4095U) == 0U);
+    void *mp = mmap(NULL, 4096U, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                    (off_t)(total_size - 4096U));
+    assert(mp != MAP_FAILED);
+    memset(mp, 0, 4096U);
+    uint32_t *u32 = (uint32_t *)mp;
+    uint8_t *arena = (uint8_t *)mp + (32U + 32U * 12U);
+    u32[0] = 0x444D5441U; /* 'DMTA' */
+    u32[1] = 4U;          /* version 4 */
+    u32[2] = 0U;          /* writeLock */
+    u32[3] = seq;         /* seqlock (even = consistent, odd = write in progress) */
+    if (with_slice_h) {
+        u32[4] = 1U;      /* count */
+        u32[5] = 4U;      /* arenaUsed */
+        uint32_t *ent = u32 + 8U;
+        ent[0] = 0x444A5348U;          /* DMTA_KEY_DIJUN_SLICE_H */
+        ent[1] = (4U << 16U) | 0U;     /* length=4, offset=0 */
+        ent[2] = 1U;                   /* flags=ACTIVE */
+        arena[0] = (uint8_t)(slice_h & 0xFFU);
+        arena[1] = (uint8_t)((slice_h >> 8U) & 0xFFU);
+        arena[2] = (uint8_t)((slice_h >> 16U) & 0xFFU);
+        arena[3] = (uint8_t)((slice_h >> 24U) & 0xFFU);
+    } else {
+        u32[4] = 0U;
+        u32[5] = 0U;
+    }
+    assert(munmap(mp, 4096U) == 0);
+}
+
+static void test_mod03_r3p5_dmta_tail_ipc_stripped_slice_h(void) {
+    const int fd_start = count_open_fds_w48();
+    void (*ahb_rel)(bionic_AHardwareBuffer_t *) =
+        (void (*)(bionic_AHardwareBuffer_t *))dijun_ohos_wsi_lookup_symbol("AHardwareBuffer_release");
+    const bionic_native_handle_t *(*ahb_nh)(const bionic_AHardwareBuffer_t *) =
+        (const bionic_native_handle_t *(*)(const bionic_AHardwareBuffer_t *))
+        dijun_ohos_wsi_lookup_symbol("AHardwareBuffer_getNativeHandle");
+    assert(ahb_rel != NULL && ahb_nh != NULL);
+
+    /* Case 1: IPC-stripped reserveInts=0 + USE_VIDEO_DECODER ALIGN64 backing + 4KB 'DMTA' v4 tail
+     * on 1280x720, 1280x544, 1920x808 NV12 and 1280x720 P010 MUST stay compact (720/544/808),
+     * NEVER misfiring into cands[1]=ALIGN64 (768/576/832)! */
+    const struct {
+        const char *name;
+        int32_t fmt;
+        int32_t width;
+        int32_t height;
+        int32_t stride;
+        uint32_t aligned64_h;
+    } rp4_cases[] = {
+        { "rp4a_1280x720_nv12", DIJUN_OHOS_FMT_YCBCR_420_SP, 1280, 720, 1280, 768U },
+        { "rp4b_1280x544_nv12", DIJUN_OHOS_FMT_YCBCR_420_SP, 1280, 544, 1280, 576U },
+        { "rp4c_1920x808_nv12", DIJUN_OHOS_FMT_YCBCR_420_SP, 1920, 808, 1920, 832U },
+        { "rp4d_1280x720_p010", DIJUN_OHOS_FMT_YCBCR_P010,   1280, 720, 2560, 768U },
+    };
+    for (size_t i = 0; i < sizeof(rp4_cases) / sizeof(rp4_cases[0]); ++i) {
+        size_t backing = (size_t)rp4_cases[i].stride * (size_t)rp4_cases[i].aligned64_h * 3U / 2U;
+        size_t total_sz = ((backing + 4095U) & ~4095U) + 4096U;
+        int fd = memfd_create(rp4_cases[i].name, MFD_CLOEXEC);
+        assert(fd >= 0 && ftruncate(fd, (off_t)total_sz) == 0);
+        write_test_dmta_v4_tail_page(fd, total_sz, 0U, 0, 0U);
+
+        dijun_ohos_buffer_handle_t bh;
+        memset(&bh, 0, sizeof(bh));
+        bh.fd = fd;
+        bh.width = rp4_cases[i].width;
+        bh.height = rp4_cases[i].height;
+        bh.stride = rp4_cases[i].stride;
+        bh.size = (int32_t)total_sz;
+        bh.format = rp4_cases[i].fmt;
+        bh.usage = DIJUN_HBM_USE_MEM_DMA | DIJUN_HBM_USE_HW_TEXTURE | DIJUN_HBM_USE_VIDEO_DECODER;
+        bh.reserveFds = 0U;
+        bh.reserveInts = 0U; /* Stripped by OHOS Surface/BufferQueue Binder IPC */
+
+        bionic_AHardwareBuffer_t *ahb = dijun_ohos_wrap_native_buffer(NULL, &bh);
+        assert(ahb != NULL);
+        dijun_shim_buffer_meta_t meta;
+        memset(&meta, 0, sizeof(meta));
+        assert(dijun_ohos_query_handle_meta(ahb_nh(ahb), &meta) == 0);
+        assert(meta.slice_height == (uint32_t)rp4_cases[i].height);
+        assert(meta.slice_height != rp4_cases[i].aligned64_h);
+        assert(meta.plane_offsets[0] == 0ULL);
+        assert(meta.plane_offsets[1] == (uint64_t)rp4_cases[i].stride * (uint64_t)rp4_cases[i].height);
+        ahb_rel(ahb);
+        close(fd);
+    }
+
+    /* Case 2a: DMTA_KEY_DIJUN_SLICE_H=1088 on 1920x1080 NV12 with sufficient backing (3,137,536 B)
+     * takes effect even with reserveInts=0, staying strictly before 4KB DMTA tail page */
+    {
+        const size_t total_sz = 3137536U; /* align4k(1920*1088*3/2) + 4096 */
+        int fd = memfd_create("r3p5_dmta_sh1088_ok", MFD_CLOEXEC);
+        assert(fd >= 0 && ftruncate(fd, (off_t)total_sz) == 0);
+        write_test_dmta_v4_tail_page(fd, total_sz, 2U, 1, 1088U);
+
+        dijun_ohos_buffer_handle_t bh;
+        memset(&bh, 0, sizeof(bh));
+        bh.fd = fd;
+        bh.width = 1920;
+        bh.height = 1080;
+        bh.stride = 1920;
+        bh.size = (int32_t)total_sz;
+        bh.format = DIJUN_OHOS_FMT_YCBCR_420_SP;
+        bh.usage = DIJUN_HBM_USE_MEM_DMA | DIJUN_HBM_USE_HW_TEXTURE | DIJUN_HBM_USE_VIDEO_DECODER;
+
+        bionic_AHardwareBuffer_t *ahb = dijun_ohos_wrap_native_buffer(NULL, &bh);
+        assert(ahb != NULL);
+        dijun_shim_buffer_meta_t meta;
+        memset(&meta, 0, sizeof(meta));
+        assert(dijun_ohos_query_handle_meta(ahb_nh(ahb), &meta) == 0);
+        assert(meta.slice_height == 1088U);
+        assert(meta.plane_offsets[1] == 1920ULL * 1088ULL);
+        assert(meta.plane_offsets[1] + meta.plane_sizes[1] <= meta.allocation_size - 4096ULL);
+        ahb_rel(ahb);
+        close(fd);
+    }
+
+    /* Case 2b: Tight 1920x1080 NV12 + 4KB DMTA (3,117,056 B): DMTA_KEY_DIJUN_SLICE_H=1088
+     * MUST safely clamp to 1080 so UV plane never crosses into the 4KB DMTA page */
+    {
+        const size_t total_sz = 3117056U; /* align4k(1920*1080*3/2) + 4096 */
+        int fd = memfd_create("r3p5_dmta_sh1088_clamp", MFD_CLOEXEC);
+        assert(fd >= 0 && ftruncate(fd, (off_t)total_sz) == 0);
+        write_test_dmta_v4_tail_page(fd, total_sz, 2U, 1, 1088U);
+
+        dijun_ohos_buffer_handle_t bh;
+        memset(&bh, 0, sizeof(bh));
+        bh.fd = fd;
+        bh.width = 1920;
+        bh.height = 1080;
+        bh.stride = 1920;
+        bh.size = (int32_t)total_sz;
+        bh.format = DIJUN_OHOS_FMT_YCBCR_420_SP;
+        bh.usage = DIJUN_HBM_USE_MEM_DMA | DIJUN_HBM_USE_HW_TEXTURE;
+
+        bionic_AHardwareBuffer_t *ahb = dijun_ohos_wrap_native_buffer(NULL, &bh);
+        assert(ahb != NULL);
+        dijun_shim_buffer_meta_t meta;
+        memset(&meta, 0, sizeof(meta));
+        assert(dijun_ohos_query_handle_meta(ahb_nh(ahb), &meta) == 0);
+        assert(meta.slice_height == 1080U);
+        assert(meta.plane_offsets[1] == 1920ULL * 1080ULL);
+        ahb_rel(ahb);
+        close(fd);
+    }
+
+    /* Case 2c: Seqlock odd-seq guard (concurrent writer) still identifies 'DMTA' v4 origin and
+     * falls back to compact height=1080 without reading torn DJSH or falling into heuristic */
+    {
+        const size_t total_sz = 3137536U;
+        int fd = memfd_create("r3p5_dmta_odd_seq", MFD_CLOEXEC);
+        assert(fd >= 0 && ftruncate(fd, (off_t)total_sz) == 0);
+        write_test_dmta_v4_tail_page(fd, total_sz, 3U, 1, 1088U);
+
+        dijun_ohos_buffer_handle_t bh;
+        memset(&bh, 0, sizeof(bh));
+        bh.fd = fd;
+        bh.width = 1920;
+        bh.height = 1080;
+        bh.stride = 1920;
+        bh.size = (int32_t)total_sz;
+        bh.format = DIJUN_OHOS_FMT_YCBCR_420_SP;
+        bh.usage = DIJUN_HBM_USE_MEM_DMA | DIJUN_HBM_USE_HW_TEXTURE;
+
+        bionic_AHardwareBuffer_t *ahb = dijun_ohos_wrap_native_buffer(NULL, &bh);
+        assert(ahb != NULL);
+        dijun_shim_buffer_meta_t meta;
+        memset(&meta, 0, sizeof(meta));
+        assert(dijun_ohos_query_handle_meta(ahb_nh(ahb), &meta) == 0);
+        assert(meta.slice_height == 1080U);
+        assert(meta.plane_offsets[1] == 1920ULL * 1080ULL);
+        ahb_rel(ahb);
+        close(fd);
+    }
+
+    /* Case 2d: Priority 1 (reserve[base+4]) takes precedence over Priority 2 (DMTA DJSH) */
+    {
+        const size_t total_sz = 3276800U;
+        int fd = memfd_create("r3p5_prio1_over_prio2", MFD_CLOEXEC);
+        assert(fd >= 0 && ftruncate(fd, (off_t)total_sz) == 0);
+        write_test_dmta_v4_tail_page(fd, total_sz, 2U, 1, 1096U);
+
+        union {
+            uint8_t raw[sizeof(dijun_ohos_buffer_handle_t) + 5 * sizeof(int32_t)];
+            dijun_ohos_buffer_handle_t bh;
+        } ubh;
+        memset(&ubh, 0, sizeof(ubh));
+        ubh.bh.fd = fd;
+        ubh.bh.width = 1920;
+        ubh.bh.height = 1080;
+        ubh.bh.stride = 1920;
+        ubh.bh.size = (int32_t)total_sz;
+        ubh.bh.format = DIJUN_OHOS_FMT_YCBCR_420_SP;
+        ubh.bh.usage = DIJUN_HBM_USE_MEM_DMA | DIJUN_HBM_USE_HW_TEXTURE;
+        ubh.bh.reserveInts = 5U;
+        ubh.bh.reserve[0] = DIJUN_BH_RESERVE_MOD_MAGIC_ALT;
+        ubh.bh.reserve[4] = 1088;
+
+        bionic_AHardwareBuffer_t *ahb = dijun_ohos_wrap_native_buffer(NULL, &ubh.bh);
+        assert(ahb != NULL);
+        dijun_shim_buffer_meta_t meta;
+        memset(&meta, 0, sizeof(meta));
+        assert(dijun_ohos_query_handle_meta(ahb_nh(ahb), &meta) == 0);
+        assert(meta.slice_height == 1088U);
+        ahb_rel(ahb);
+        close(fd);
+    }
+
+    /* Case 3: External buffer with NO 'DJMD' tag and NO 'DMTA' tail page preserves legacy
+     * ALIGN16/ALIGN64 coded-height heuristic with zero regressions */
+    {
+        /* 3a: 1280x720 external 64-row coded buffer without DMTA tail -> 768 */
+        const size_t ext_720_sz = (1280U * 768U * 3U / 2U) + 4096U;
+        int fd720 = memfd_create("r3p5_ext_720_no_dmta", MFD_CLOEXEC);
+        assert(fd720 >= 0 && ftruncate(fd720, (off_t)ext_720_sz) == 0);
+
+        dijun_ohos_buffer_handle_t bh;
+        memset(&bh, 0, sizeof(bh));
+        bh.fd = fd720;
+        bh.width = 1280;
+        bh.height = 720;
+        bh.stride = 1280;
+        bh.size = (int32_t)ext_720_sz;
+        bh.format = DIJUN_OHOS_FMT_YCBCR_420_SP;
+        bh.usage = DIJUN_HBM_USE_MEM_DMA | DIJUN_HBM_USE_HW_TEXTURE;
+
+        bionic_AHardwareBuffer_t *ahb720 = dijun_ohos_wrap_native_buffer(NULL, &bh);
+        assert(ahb720 != NULL);
+        dijun_shim_buffer_meta_t meta;
+        memset(&meta, 0, sizeof(meta));
+        assert(dijun_ohos_query_handle_meta(ahb_nh(ahb720), &meta) == 0);
+        assert(meta.slice_height == 768U);
+        assert(meta.plane_offsets[1] == 1280ULL * 768ULL);
+        ahb_rel(ahb720);
+        close(fd720);
+
+        /* 3b: 1920x1080 external 16-row coded buffer without DMTA tail -> 1088 */
+        const size_t ext_1080_sz = 3137536U;
+        int fd1080 = memfd_create("r3p5_ext_1080_no_dmta", MFD_CLOEXEC);
+        assert(fd1080 >= 0 && ftruncate(fd1080, (off_t)ext_1080_sz) == 0);
+
+        memset(&bh, 0, sizeof(bh));
+        bh.fd = fd1080;
+        bh.width = 1920;
+        bh.height = 1080;
+        bh.stride = 1920;
+        bh.size = (int32_t)ext_1080_sz;
+        bh.format = DIJUN_OHOS_FMT_YCBCR_420_SP;
+        bh.usage = DIJUN_HBM_USE_MEM_DMA | DIJUN_HBM_USE_HW_TEXTURE;
+
+        bionic_AHardwareBuffer_t *ahb1080 = dijun_ohos_wrap_native_buffer(NULL, &bh);
+        assert(ahb1080 != NULL);
+        memset(&meta, 0, sizeof(meta));
+        assert(dijun_ohos_query_handle_meta(ahb_nh(ahb1080), &meta) == 0);
+        assert(meta.slice_height == 1088U);
+        assert(meta.plane_offsets[1] == 1920ULL * 1088ULL);
+        ahb_rel(ahb1080);
+        close(fd1080);
+    }
+
+    assert(count_open_fds_w48() == fd_start);
+    printf("[OK] test_mod03_r3p5_dmta_tail_ipc_stripped_slice_h (720/544/808p IPC-stripped compact + DMTA DJSH 1088/clamp/seqlock + external fallback, fd_delta=0)\n");
+}
+
+static void *mod04_afbc_prop_reader_thread(void *arg) {
+    const char *expect = (const char *)arg;
+    for (int i = 0; i < 64; ++i) {
+        char buf[92];
+        memset(buf, 0, sizeof(buf));
+        int len = dijun_test_bionic_prop_get("vendor.xring.gralloc.afbc_scramble", buf);
+        assert(len == 1 && strcmp(buf, expect) == 0);
+    }
+    return NULL;
+}
+
+static void test_mod04_afbc_scramble_vendor_default_fallback(void) {
+    const int fd_start = count_open_fds_w48();
+    const char *tdir = getenv("TMPDIR");
+    if (!tdir || !tdir[0]) tdir = "/tmp";
+
+    char def_path[256];
+    char pri_path[256];
+    char miss_path[256];
+    snprintf(def_path, sizeof(def_path), "%s/dijun_afbc_def_XXXXXX", tdir);
+    snprintf(pri_path, sizeof(pri_path), "%s/dijun_afbc_pri_XXXXXX", tdir);
+    snprintf(miss_path, sizeof(miss_path), "%s/dijun_afbc_missing_%d.conf", tdir, (int)getpid());
+    unlink(miss_path);
+
+    int dfd = mkstemp(def_path);
+    int pfd = mkstemp(pri_path);
+    assert(dfd >= 0 && pfd >= 0);
+
+    const char *def_off = "enable=1\nscramble=0\nvpu_afbc=0\n";
+    assert(write(dfd, def_off, strlen(def_off)) == (ssize_t)strlen(def_off));
+    close(dfd);
+
+    const char *pri_on = "enable=1\nscramble=1\n";
+    assert(write(pfd, pri_on, strlen(pri_on)) == (ssize_t)strlen(pri_on));
+    close(pfd);
+
+    char sbuf[92];
+    unsetenv("DIJUN_PROP_VENDOR_XRING_GRALLOC_AFBC_SCRAMBLE");
+    unsetenv("DIJUN_DPU_AFBC_CONF_PATH");
+    setenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH", def_path, 1);
+
+    /* 1. /data unreachable + env primary unset -> falls back to .default scramble=0 */
+    memset(sbuf, 0, sizeof(sbuf));
+    assert(dijun_test_bionic_prop_get("vendor.xring.gralloc.afbc_scramble", sbuf) == 1 &&
+           strcmp(sbuf, "0") == 0);
+
+    /* 2. .default updated to scramble=1 -> returns "1" */
+    dfd = open(def_path, O_WRONLY | O_TRUNC);
+    assert(dfd >= 0);
+    const char *def_on = "# comment header\nenable=1\nscramble=1\nvpu_afbc=1\n";
+    assert(write(dfd, def_on, strlen(def_on)) == (ssize_t)strlen(def_on));
+    close(dfd);
+    memset(sbuf, 0, sizeof(sbuf));
+    assert(dijun_test_bionic_prop_get("vendor.xring.gralloc.afbc_scramble", sbuf) == 1 &&
+           strcmp(sbuf, "1") == 0);
+
+    /* 3. >280B comment header before scramble=0 in .default (regression vs old 255B read cap) */
+    dfd = open(def_path, O_WRONLY | O_TRUNC);
+    assert(dfd >= 0);
+    char long_hdr[360];
+    memset(long_hdr, '#', 300);
+    long_hdr[300] = '\n';
+    const char *tail = "enable=1\nscramble=1\nscramble=0\n";
+    memcpy(long_hdr + 301, tail, strlen(tail));
+    size_t long_len = 301U + strlen(tail);
+    assert(write(dfd, long_hdr, long_len) == (ssize_t)long_len);
+    close(dfd);
+    setenv("DIJUN_DPU_AFBC_CONF_PATH", miss_path, 1);
+    memset(sbuf, 0, sizeof(sbuf));
+    assert(dijun_test_bionic_prop_get("vendor.xring.gralloc.afbc_scramble", sbuf) == 1 &&
+           strcmp(sbuf, "0") == 0);
+
+    /* 4. Primary readable overrides .default (primary scramble=1 wins over .default scramble=0) */
+    setenv("DIJUN_DPU_AFBC_CONF_PATH", pri_path, 1);
+    memset(sbuf, 0, sizeof(sbuf));
+    assert(dijun_test_bionic_prop_get("vendor.xring.gralloc.afbc_scramble", sbuf) == 1 &&
+           strcmp(sbuf, "1") == 0);
+
+    /* 5. Primary readable WITHOUT scramble= stops fallback and defaults to "1" (parity with buffer_vdi) */
+    pfd = open(pri_path, O_WRONLY | O_TRUNC);
+    assert(pfd >= 0);
+    const char *pri_noscr = "enable=1\nvpu_afbc=0\n";
+    assert(write(pfd, pri_noscr, strlen(pri_noscr)) == (ssize_t)strlen(pri_noscr));
+    close(pfd);
+    memset(sbuf, 0, sizeof(sbuf));
+    assert(dijun_test_bionic_prop_get("vendor.xring.gralloc.afbc_scramble", sbuf) == 1 &&
+           strcmp(sbuf, "1") == 0);
+
+    /* 6. All 4 paths missing -> hardcoded default "1" */
+    setenv("DIJUN_DPU_AFBC_CONF_PATH", miss_path, 1);
+    setenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH", miss_path, 1);
+    memset(sbuf, 0, sizeof(sbuf));
+    assert(dijun_test_bionic_prop_get("vendor.xring.gralloc.afbc_scramble", sbuf) == 1 &&
+           strcmp(sbuf, "1") == 0);
+
+    /* 7. >700B comment header + CRLF + leading whitespace + commented scramble=1 -> "0" (1024B parity with buffer_vdi) */
+    dfd = open(def_path, O_WRONLY | O_TRUNC);
+    assert(dfd >= 0);
+    char big_hdr[800];
+    memset(big_hdr, '#', 700);
+    const char *big_tail = "\r\n  # scramble=1\r\n\tenable=1\r\n  scramble=1\r\n\tscramble=0\r\n";
+    memcpy(big_hdr + 700, big_tail, strlen(big_tail));
+    size_t big_len = 700U + strlen(big_tail);
+    assert(write(dfd, big_hdr, big_len) == (ssize_t)big_len);
+    close(dfd);
+    setenv("DIJUN_DPU_AFBC_CONF_PATH", "", 1); /* empty string ignored */
+    setenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH", def_path, 1);
+    memset(sbuf, 0, sizeof(sbuf));
+    assert(dijun_test_bionic_prop_get("vendor.xring.gralloc.afbc_scramble", sbuf) == 1 &&
+           strcmp(sbuf, "0") == 0);
+
+    /* 8. 4-thread concurrent TSan read of .default fallback scramble=0 */
+    pthread_t th[4];
+    for (int i = 0; i < 4; ++i) {
+        assert(pthread_create(&th[i], NULL, mod04_afbc_prop_reader_thread, (void *)"0") == 0);
+    }
+    for (int i = 0; i < 4; ++i) {
+        assert(pthread_join(th[i], NULL) == 0);
+    }
+
+    /* 9. Empty 0-byte primary file stops fallback and returns "1" (parity with buffer_vdi); directory EISDIR returns "1" */
+    pfd = open(pri_path, O_WRONLY | O_TRUNC);
+    assert(pfd >= 0);
+    close(pfd);
+    setenv("DIJUN_DPU_AFBC_CONF_PATH", pri_path, 1);
+    memset(sbuf, 0, sizeof(sbuf));
+    assert(dijun_test_bionic_prop_get("vendor.xring.gralloc.afbc_scramble", sbuf) == 1 &&
+           strcmp(sbuf, "1") == 0);
+
+    setenv("DIJUN_DPU_AFBC_CONF_PATH", tdir, 1);
+    memset(sbuf, 0, sizeof(sbuf));
+    assert(dijun_test_bionic_prop_get("vendor.xring.gralloc.afbc_scramble", sbuf) == 1 &&
+           strcmp(sbuf, "1") == 0);
+
+    /* 10. Empty DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH safely falls back to default constant path */
+    setenv("DIJUN_DPU_AFBC_CONF_PATH", miss_path, 1);
+    setenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH", "", 1);
+    memset(sbuf, 0, sizeof(sbuf));
+    assert(dijun_test_bionic_prop_get("vendor.xring.gralloc.afbc_scramble", sbuf) == 1 &&
+           strcmp(sbuf, "1") == 0);
+
+    unsetenv("DIJUN_DPU_AFBC_CONF_PATH");
+    unsetenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH");
+    unlink(def_path);
+    unlink(pri_path);
+    assert(count_open_fds_w48() == fd_start);
+    printf("[OK] test_mod04_afbc_scramble_vendor_default_fallback (C7 .default 0/1 + >700B CRLF + 4T TSan + empty/EISDIR + primary precedence + default=1, fd_delta=0)\n");
+}
+
 int main(void) {
     test_tcb_and_trampolines();
     test_sem_16b_and_signals();
@@ -4968,6 +5588,10 @@ int main(void) {
     test_w47_img0156_afbc_compression_enum_and_planes();
     test_w48_p1_p3_p4_p6a_regressions();
     test_w49b_t1_formats_wsi_aimapper_vk();
+    test_w49f_bug_gfx_00_vendor_primary_and_mmap_fallback();
+    test_w49g_t2_vk_swapchain_usage2_6arg_abi();
+    test_mod03_r3p5_dmta_tail_ipc_stripped_slice_h();
+    test_mod04_afbc_scramble_vendor_default_fallback();
     printf("TEST_HYBRIS_BRIDGE_SUITE=PASS\n");
     return 0;
 }

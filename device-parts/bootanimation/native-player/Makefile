@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 CC ?= clang
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -Isrc
-CORE_SRCS = src/uniohos_scene.c src/uniohos_wordmark.c src/uniohos_renderer_gles.c
+CORE_SRCS = src/uniohos_scene.c src/uniohos_wordmark.c src/uniohos_renderer_gles.c src/uniohos_uobp.c
 
 .PHONY: all test-cpu test-gpu clean
 

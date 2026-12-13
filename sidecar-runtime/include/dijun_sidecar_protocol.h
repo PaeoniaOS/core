@@ -149,12 +149,15 @@ enum dijun_audio_stream_flags {
     DIJUN_AUDIO_FLAG_USB_DOP_DSD      = (1u << 4), /* DoP DSD64/128 stream over 24/32-bit USB DAC */
     DIJUN_AUDIO_FLAG_SPATIAL_DAP_SPATIAL    = (1u << 5), /* SpatialDap Atmos spatial mode active */
     DIJUN_AUDIO_FLAG_OUTDOOR_200      = (1u << 6), /* 200% outdoor vocal boost mode active */
+    DIJUN_AUDIO_FLAG_DP_BIT_EXACT     = (1u << 7), /* MOD11-W5: DP-1 MI2S0 raw s16/s24/s32 & up to 8ch LPCM passthrough */
     DIJUN_AUDIO_FLAG_SMARTPA_OK       = (1u << 8), /* libaudioserviceimpl.so + libcrussp.so active */
     DIJUN_AUDIO_FLAG_LIMITER_12DB     = (1u << 9), /* -12 dB speaker coil guard enforced */
     DIJUN_AUDIO_FLAG_VDI_SPEAKER_COND = (1u << 10), /* VDI RenderFrame applied HPF+soft-limiter */
     DIJUN_AUDIO_FLAG_VDI_SPEAKER_HPF  = (1u << 11), /* VDI RenderFrame applied linear HPF */
     DIJUN_AUDIO_FLAG_INCALL_SILENT    = (1u << 12), /* Silent hardware ADSP mix, zero remote beep tone */
     DIJUN_AUDIO_FLAG_BRIDGE_SINGLE_DSP = (1u << 13), /* Single-stage DSP owned cleanly by Sidecar bridge */
+    DIJUN_AUDIO_FLAG_VOICE_COMM       = (1u << 14), /* Voice communication uplink mic (captureId 4097 / VOIP) */
+    DIJUN_AUDIO_FLAG_MULTICHANNEL     = (1u << 15), /* pcmC0D2p XR_media2 deepbuffer concurrent playback */
 };
 
 enum dijun_sound_effect_mode {
@@ -174,8 +177,8 @@ struct dijun_audio_shm_ring {
     uint32_t magic;            /* DIJUN_AUDIO_RING_MAGIC */
     uint32_t version;          /* 1 */
     uint32_t sample_rate;      /* 8000..384000 */
-    uint32_t channels;         /* 1 or 2 */
-    uint32_t bytes_per_frame;  /* 2/4/6/8 */
+    uint32_t channels;         /* 1..2 (or 1..8 on DP_AUX bit-exact) */
+    uint32_t bytes_per_frame;  /* 2..8 (or up to 32 on DP_AUX 8ch s32le) */
     uint32_t capacity_frames;  /* power-of-two frames (e.g. 4096) */
     uint32_t stream_flags;     /* enum dijun_audio_stream_flags */
     uint32_t route_id;         /* active enum dijun_audio_route_id */

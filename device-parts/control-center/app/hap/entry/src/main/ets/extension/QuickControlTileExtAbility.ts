@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 import UIExtensionAbility from "@ohos:app.ability.UIExtensionAbility";
 import hilog from "@ohos:hilog";
 

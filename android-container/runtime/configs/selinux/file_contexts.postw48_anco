@@ -1,0 +1,6 @@
+# Android 17 Seamless Native Fusion file_contexts Delta
+# Updated in MOD11-W6: /dev/dijun_rekernel_hmos uses dedicated dijun_rekernel_device (not dijun_npu_device)
+/data/virt_service/w46_bin(/.*)?                                 u:object_r:dijun_anco_ctl_exec:s0
+/data/virt_service/postw48_bin(/.*)?                             u:object_r:dijun_anco_ctl_exec:s0
+/dev/dijun_rekernel_hmos                                         u:object_r:dijun_rekernel_device:s0
+/vendor/bin/hotbind_verify_postw48_anco_seamless\.sh             u:object_r:dijun_hw_diag_exec:s0

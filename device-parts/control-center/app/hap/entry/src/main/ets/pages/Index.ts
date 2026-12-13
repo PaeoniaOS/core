@@ -1,4 +1,6 @@
-import { getSafeTopVp, getSafeBottomVp, setSafeAreaListener } from "../model/SafeAreaBus";
+/* SPDX-License-Identifier: Apache-2.0 */
+import router from "@ohos:router";
+import { getSafeTopVp, getSafeBottomVp, addSafeAreaListener, removeSafeAreaListener } from "../model/SafeAreaBus";
 import { ControlBridge } from "../model/ControlBridge";
 import type { ControlCenterState } from "../model/ControlBridge";
 
@@ -134,10 +136,7 @@ export class Index extends ViewPU {
     this.__powerCapW = this.mkObs(st.powerCapW);
     this.__nightGuard = this.mkObs(st.nightGuard);
     this.__reverse10w = this.mkObs(st.reverse10w);
-    const tempC = (st.battTempDeciC / 10.0).toFixed(1);
-    this.__battSummary = this.mkObs(
-      "电量 " + String(st.battPct) + "% | 电池温度 " + tempC + " C | 真实健康度 " + String(st.battHealthPct) + "%"
-    );
+    this.__battSummary = this.mkObs(this.formatBattSummary(st));
 
     this.__hapPreset = this.mkObs(st.hapPreset);
     this.__tapPct = this.mkObs(st.tapPct);
@@ -173,7 +172,10 @@ export class Index extends ViewPU {
       this.__safeTopVp.set(topVp);
       this.__safeBottomVp.set(botVp);
     };
-    setSafeAreaListener(this.safeAreaListener);
+    addSafeAreaListener(this.safeAreaListener);
+    this.bridge.setFailClosedHook((err: string) => {
+      this.__bannerNote.set("操作已拒绝 (Fail-Closed): " + err);
+    });
 
     this.setInitiallyProvidedValue(params);
     this.finalizeConstruction();
@@ -195,11 +197,11 @@ export class Index extends ViewPU {
   }
 
   aboutToDisappear(): void {
-    setSafeAreaListener(undefined);
+    removeSafeAreaListener(this.safeAreaListener);
   }
 
   aboutToBeDeleted(): void {
-    setSafeAreaListener(undefined);
+    removeSafeAreaListener(this.safeAreaListener);
     for (let i = 0; i < this.obsList.length; ++i) {
       this.obsList[i].aboutToBeDeleted();
     }
@@ -257,6 +259,20 @@ export class Index extends ViewPU {
     return s;
   }
 
+  private formatBattSummary(st: ControlCenterState): string {
+    const socText = st.guardOnline ? (String(st.battPct) + "%") : "待读取";
+    const tempText = st.guardOnline ? ((st.battTempDeciC / 10.0).toFixed(1) + " C") : "--";
+    let modeText = "100% 充满模式";
+    if (!st.guardOnline) {
+      modeText = "守护未连通 (目标 " + String(st.chargeLimit) + "%)";
+    } else if (st.bypassActiveLive) {
+      modeText = String(st.chargeLimit) + "% 旁路停充生效中 (" + st.smartChgHex + ")";
+    } else if (st.bypassArmedLive) {
+      modeText = String(st.chargeLimit) + "% 旁路护机已布防 (" + st.smartChgHex + ")";
+    }
+    return "实时电量 " + socText + " | " + modeText + " | 温度 " + tempText + " | 健康度 " + String(st.battHealthPct) + "%";
+  }
+
   private refreshFromNative(note: string): void {
     const st = this.bridge.loadState();
     this.__perfMode.set(st.perfMode);
@@ -274,6 +290,7 @@ export class Index extends ViewPU {
     this.__powerCapW.set(st.powerCapW);
     this.__nightGuard.set(st.nightGuard);
     this.__reverse10w.set(st.reverse10w);
+    this.__battSummary.set(this.formatBattSummary(st));
 
     this.__hapPreset.set(st.hapPreset);
     this.__tapPct.set(st.tapPct);
@@ -447,7 +464,7 @@ export class Index extends ViewPU {
     }, Column);
 
     this.observeComponentCreation2(() => {
-      Text.create("玄戒硬件与高级设置");
+      Text.create("玄戒高级设置");
       Text.fontSize(22);
       Text.fontWeight(FontWeight.Bold);
       Text.fontColor("#182431");
@@ -460,6 +477,39 @@ export class Index extends ViewPU {
       Text.fontColor("#0A59F7");
     }, Text);
     Text.pop();
+    Column.pop();
+
+    /* ==================== Priority Entry: Problem Feedback & Sanitized Logs ==================== */
+    this.observeComponentCreation2(() => {
+      Column.create({ space: 8 });
+      Column.width("100%");
+      Column.padding(16);
+      Column.backgroundColor("#FFFFFF");
+      Column.borderRadius(20);
+      Column.alignItems(HorizontalAlign.Start);
+    }, Column);
+    this.renderSectionHeader(
+      "问题反馈与日志",
+      "精简场景包 / 复现录制包 / 全量日志包 (纯本地强制脱敏 | 零联网上报 | 极简群反馈模板)"
+    );
+    this.observeComponentCreation2(() => {
+      Button.createWithLabel("进入问题反馈与日志");
+      Button.width("100%");
+      Button.height(40);
+      Button.fontSize(14);
+      Button.fontWeight(FontWeight.Medium);
+      Button.fontColor("#FFFFFF");
+      Button.backgroundColor("#0A59F7");
+      Button.borderRadius(20);
+      Button.onClick(() => {
+        try {
+          router.pushUrl({ url: "pages/FeedbackLogPage" });
+        } catch (_e) {
+          this.__bannerNote.set("页面跳转失败，请通过系统设置子项「问题反馈与日志」直接进入");
+        }
+      });
+    }, Button);
+    Button.pop();
     Column.pop();
 
     /* ==================== Group 1: Performance, Display, Touch & AOD ==================== */
@@ -612,6 +662,7 @@ export class Index extends ViewPU {
         Button.onClick(() => {
           const s = this.snapshotFromObs();
           s.chargeLimit = lv;
+          s.bypass80 = (lv < 100);
           if (this.bridge.saveGroup2(s)) this.refreshFromNative("充电上限已设为 " + String(lv) + "%");
         });
       }, Button);
@@ -986,6 +1037,8 @@ export class Index extends ViewPU {
       Button.onClick(() => {
         if (this.bridge.armRebootTarget(1, "")) {
           this.refreshFromNative("已写入一次性恢复中心指令，重启后生效");
+        } else {
+          this.__bannerNote.set("拒绝写入重启指令: " + (this.bridge.getLastError() || "需特权代理 (Fail-Closed)"));
         }
       });
     }, Button);
@@ -1003,6 +1056,8 @@ export class Index extends ViewPU {
       Button.onClick(() => {
         if (this.bridge.armRebootTarget(2, "")) {
           this.refreshFromNative("已写入一次性高速刷写指令，重启后生效");
+        } else {
+          this.__bannerNote.set("拒绝写入刷写指令: " + (this.bridge.getLastError() || "需特权代理 (Fail-Closed)"));
         }
       });
     }, Button);

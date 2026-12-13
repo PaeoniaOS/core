@@ -36,7 +36,7 @@ typedef struct {
     uint16_t version;          /* [4..6)   1 */
     uint16_t flags;            /* [6..8)   DJBC_FLAG_* */
     uint32_t target_mode;      /* [8..12)  djbc_target_mode_t */
-    char     slot_hint[4];     /* [12..16) "_b\0\0" */
+    char     slot_hint[4];     /* [12..16) "_a\0\0" or "_b\0\0" */
     uint32_t nonce;            /* [16..20) monotonic / boot nonce */
     char     ota_pkg_path[40]; /* [20..60) optional /data/ota_package/<pkg>.sota */
     uint32_t crc32;            /* [60..64) IEEE 802.3 CRC32 over bytes [0..60) */
@@ -47,13 +47,20 @@ uint32_t djbc_crc32_ieee(const uint8_t *data, size_t len);
 /* Encode/decode 64-byte wire buffer */
 int djbc_pack_block(const djbc_block_t *in, uint8_t out_raw[DJBC_BLOCK_SIZE]);
 int djbc_unpack_block(const uint8_t raw[DJBC_BLOCK_SIZE], djbc_block_t *out);
+int djbc_resolve_slot_sources(const char *misc_path, const char *explicit_slot,
+                              const char *cmdline_text, const char *bootconfig_text,
+                              char out_slot[4]);
 
 /* Safe writer:
  * 1. Refuses to touch offsets < 0x1000 (preserves BCB 0x0000 and BCAB 0x0800).
  * 2. Reads existing 64B at 0x1000 first; refuses write if existing bytes are
  *    neither all-0x00 nor valid/previous "DJBC" magic.
- * 3. Enforces slot_hint == "_b" and writes 64B + fsync().
+ * 3. Resolves slot_hint dynamically (explicit "_a"/"_b" > BCAB > /proc/cmdline > "_b")
+ *    and writes 64B + fsync().
  */
+int djbc_write_oneshot_slot(const char *misc_path, const char *slot_suffix,
+                            uint32_t target_mode, const char *ota_pkg_path,
+                            uint32_t nonce, char *err_buf, size_t err_cap);
 int djbc_write_oneshot(const char *misc_path, uint32_t target_mode,
                        const char *ota_pkg_path, uint32_t nonce,
                        char *err_buf, size_t err_cap);

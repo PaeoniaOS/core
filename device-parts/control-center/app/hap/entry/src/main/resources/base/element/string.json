@@ -2,27 +2,35 @@
   "string": [
     {
       "name": "app_name",
-      "value": "玄戒硬件与高级设置"
+      "value": "玄戒高级设置"
     },
     {
       "name": "module_desc",
-      "value": "系统设置内嵌玄戒硬件控制中心与一键安装包分发器"
+      "value": "系统设置内嵌玄戒高级设置、问题反馈与日志脱敏导出器"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "玄戒硬件与高级设置主页面"
+      "value": "玄戒高级设置主页面"
     },
     {
       "name": "EntryAbility_label",
-      "value": "玄戒硬件与高级设置"
+      "value": "玄戒高级设置"
     },
     {
       "name": "EntryAbility_summary",
-      "value": "性能温控、满血快充、触感工坊、隐私纯净与系统恢复"
+      "value": "问题反馈与日志、性能温控、满血快充、触感工坊与系统恢复"
+    },
+    {
+      "name": "FeedbackLog_label",
+      "value": "问题反馈与日志"
+    },
+    {
+      "name": "FeedbackLog_summary",
+      "value": "精简/复现录制/全量日志本地强制脱敏导出与极简群反馈模板"
     },
     {
       "name": "PkgInstall_desc",
-      "value": "原生文件管理与浏览器点击安装包一键智能直装"
+      "value": "原生文件管理与浏览器点击安装包校验与代理安装"
     },
     {
       "name": "PkgInstall_label",
@@ -42,7 +50,7 @@
     },
     {
       "name": "perm_settings_reason",
-      "value": "用于在系统设置列表中挂载玄戒硬件与高级设置菜单项"
+      "value": "用于在系统设置列表中挂载玄戒高级设置与问题反馈菜单项"
     }
   ]
 }

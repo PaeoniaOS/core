@@ -405,7 +405,8 @@ typedef struct vk_dev_dispatch {
     VkResult (*GetSemaphoreFdKHR)(VkDevice, const vk_sem_get_fd_info_t *, int *);
     VkResult (*ImportSemaphoreFdKHR)(VkDevice, const vk_import_sem_fd_info_t *);
     VkResult (*ImportFenceFdKHR)(VkDevice, const vk_import_fence_fd_info_t *);
-    VkResult (*GetSwapchainUsage2ANDROID)(VkDevice, int32_t, VkFlags, const void *, uint64_t *);
+    VkResult (*GetSwapchainUsage2ANDROID)(VkDevice, int32_t, VkFlags, VkFlags, uint64_t *, uint64_t *);
+    VkResult (*GetSwapchainUsageANDROID)(VkDevice, int32_t, VkFlags, int *);
     VkResult (*AcquireImageANDROID)(VkDevice, VkImage, int, VkSemaphore, uint64_t);
     VkResult (*QueueSignalReleaseImageANDROID)(VkQueue, uint32_t, const VkSemaphore *, VkImage, int *);
     VkResult (*GetAHBPropsANDROID)(VkDevice, const void *, void *);
@@ -1056,7 +1057,9 @@ static void populate_dev_dispatch_slot(VkDevice dev, PFN_vkVoidFunction (*gdpa)(
     RESOLVE_DEV(ImportSemaphoreFdKHR, "vkImportSemaphoreFdKHR", VkResult (*)(VkDevice, const vk_import_sem_fd_info_t *));
     RESOLVE_DEV(ImportFenceFdKHR, "vkImportFenceFdKHR", VkResult (*)(VkDevice, const vk_import_fence_fd_info_t *));
     RESOLVE_DEV(GetSwapchainUsage2ANDROID, "vkGetSwapchainGrallocUsage2ANDROID",
-                VkResult (*)(VkDevice, int32_t, VkFlags, const void *, uint64_t *));
+                VkResult (*)(VkDevice, int32_t, VkFlags, VkFlags, uint64_t *, uint64_t *));
+    RESOLVE_DEV(GetSwapchainUsageANDROID, "vkGetSwapchainGrallocUsageANDROID",
+                VkResult (*)(VkDevice, int32_t, VkFlags, int *));
     RESOLVE_DEV(AcquireImageANDROID, "vkAcquireImageANDROID",
                 VkResult (*)(VkDevice, VkImage, int, VkSemaphore, uint64_t));
     RESOLVE_DEV(QueueSignalReleaseImageANDROID, "vkQueueSignalReleaseImageANDROID",
@@ -1672,13 +1675,70 @@ static VkResult wrapped_ImportFenceFdKHR(VkDevice dev, const vk_import_fence_fd_
 
 static VkResult wrapped_GetSwapchainGrallocUsageOHOS(VkDevice dev, int32_t vk_fmt, VkFlags img_usage, uint64_t *ohos_usage) {
     vk_dev_dispatch_t d;
-    if (!ohos_usage || !lookup_dev_dispatch(dev, &d) || !d.GetSwapchainUsage2ANDROID) {
+    if (!ohos_usage || !lookup_dev_dispatch(dev, &d)) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    uint64_t android_u = 0;
-    VkResult rc = d.GetSwapchainUsage2ANDROID(dev, vk_fmt, img_usage, NULL, &android_u);
-    if (rc == VK_SUCCESS) *ohos_usage = VK_HYB_USAGE_AND_TO_OH(android_u);
+    if (d.GetSwapchainUsage2ANDROID) {
+        uint64_t and_cons = 0ULL;
+        uint64_t and_prod = 0ULL;
+        /* OS4 libGLES_mali.so::vkGetSwapchainGrallocUsage2ANDROID (@ 0xf4a4c4) takes 6 args:
+         * (VkDevice, VkFormat, VkImageUsageFlags, VkSwapchainImageUsageFlagsANDROID,
+         *  uint64_t *grallocConsumerUsage [x4], uint64_t *grallocProducerUsage [x5]).
+         * Always pass valid stack pointers for both x4 & x5, then OR consumer|producer! */
+        VkResult rc = d.GetSwapchainUsage2ANDROID(dev, vk_fmt, img_usage, 0U, &and_cons, &and_prod);
+        if (rc == VK_SUCCESS) {
+            *ohos_usage = VK_HYB_USAGE_AND_TO_OH(and_cons | and_prod);
+        }
+        return rc;
+    }
+    if (d.GetSwapchainUsageANDROID) {
+        int and_u32 = 0;
+        VkResult rc = d.GetSwapchainUsageANDROID(dev, vk_fmt, img_usage, &and_u32);
+        if (rc == VK_SUCCESS) {
+            *ohos_usage = VK_HYB_USAGE_AND_TO_OH((uint64_t)(uint32_t)and_u32);
+        }
+        return rc;
+    }
+    return VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+
+static VkResult wrapped_GetSwapchainGrallocUsage2ANDROID(VkDevice dev, int32_t vk_fmt,
+                                                         VkFlags img_usage, VkFlags sc_usage,
+                                                         uint64_t *gralloc_cons, uint64_t *gralloc_prod) {
+    vk_dev_dispatch_t d;
+    if (!lookup_dev_dispatch(dev, &d) || !d.GetSwapchainUsage2ANDROID) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    uint64_t local_cons = 0ULL;
+    uint64_t local_prod = 0ULL;
+    VkResult rc = d.GetSwapchainUsage2ANDROID(dev, vk_fmt, img_usage, sc_usage, &local_cons, &local_prod);
+    if (rc == VK_SUCCESS) {
+        if (gralloc_cons) *gralloc_cons = local_cons;
+        if (gralloc_prod) *gralloc_prod = local_prod;
+    }
     return rc;
+}
+
+static VkResult wrapped_GetSwapchainGrallocUsageANDROID(VkDevice dev, int32_t vk_fmt,
+                                                        VkFlags img_usage, int *gralloc_u32) {
+    vk_dev_dispatch_t d;
+    if (!lookup_dev_dispatch(dev, &d)) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (d.GetSwapchainUsageANDROID) {
+        int local_u32 = 0;
+        VkResult rc = d.GetSwapchainUsageANDROID(dev, vk_fmt, img_usage, &local_u32);
+        if (rc == VK_SUCCESS && gralloc_u32) *gralloc_u32 = local_u32;
+        return rc;
+    }
+    if (d.GetSwapchainUsage2ANDROID) {
+        uint64_t c = 0ULL;
+        uint64_t p = 0ULL;
+        VkResult rc = d.GetSwapchainUsage2ANDROID(dev, vk_fmt, img_usage, 0U, &c, &p);
+        if (rc == VK_SUCCESS && gralloc_u32) *gralloc_u32 = (int)(uint32_t)(c | p);
+        return rc;
+    }
+    return VK_ERROR_EXTENSION_NOT_PRESENT;
 }
 
 static VkResult wrapped_AcquireImageOHOS(VkDevice dev, VkImage img, int nativeFenceFd, VkSemaphore sem, uint64_t fence) {
@@ -1883,7 +1943,16 @@ static PFN_vkVoidFunction wrapped_GetDeviceProcAddr(VkDevice dev, const char *pN
     if (strcmp(pName, "vkImportFenceFdKHR") == 0) {
         return (have_d && d.ImportFenceFdKHR) ? (PFN_vkVoidFunction)wrapped_ImportFenceFdKHR : NULL;
     }
-    if (strcmp(pName, "vkGetSwapchainGrallocUsageOHOS") == 0) return (PFN_vkVoidFunction)wrapped_GetSwapchainGrallocUsageOHOS;
+    if (strcmp(pName, "vkGetSwapchainGrallocUsageOHOS") == 0 ||
+        strcmp(pName, "vkGetSwapchainGrallocUsageOpenHarmony") == 0) {
+        return (PFN_vkVoidFunction)wrapped_GetSwapchainGrallocUsageOHOS;
+    }
+    if (strcmp(pName, "vkGetSwapchainGrallocUsage2ANDROID") == 0) {
+        return (PFN_vkVoidFunction)wrapped_GetSwapchainGrallocUsage2ANDROID;
+    }
+    if (strcmp(pName, "vkGetSwapchainGrallocUsageANDROID") == 0) {
+        return (PFN_vkVoidFunction)wrapped_GetSwapchainGrallocUsageANDROID;
+    }
     if (strcmp(pName, "vkAcquireImageOHOS") == 0 ||
         strcmp(pName, "vkAcquireImageANDROID") == 0) {
         return (PFN_vkVoidFunction)wrapped_AcquireImageOHOS;
@@ -1993,8 +2062,10 @@ static PFN_vkVoidFunction fb_wrapped_GetDeviceProcAddr(VkDevice dev, const char 
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0) {
         return (PFN_vkVoidFunction)fb_wrapped_GetDeviceProcAddr;
     }
-    if (strcmp(pName, "vkGetSwapchainGrallocUsageOHOS") == 0) {
+    if (strcmp(pName, "vkGetSwapchainGrallocUsageOHOS") == 0 ||
+        strcmp(pName, "vkGetSwapchainGrallocUsageOpenHarmony") == 0) {
         PFN_vkVoidFunction raw_u = gdpa(dev, pName);
+        if (!raw_u) raw_u = gdpa(dev, "vkGetSwapchainGrallocUsageOHOS");
         if (!raw_u) return NULL;
         __atomic_store_n(&g_fb_raw_swapchain_usage_ohos,
                          (VkResult (*)(VkDevice, int32_t, VkFlags, uint64_t *))raw_u,
@@ -2075,8 +2146,15 @@ PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pN
     if (strcmp(pName, "vkGetSemaphoreFdKHR") == 0) return (PFN_vkVoidFunction)wrapped_GetSemaphoreFdKHR;
     if (strcmp(pName, "vkImportSemaphoreFdKHR") == 0) return (PFN_vkVoidFunction)wrapped_ImportSemaphoreFdKHR;
     if (strcmp(pName, "vkImportFenceFdKHR") == 0) return (PFN_vkVoidFunction)wrapped_ImportFenceFdKHR;
-    if (strcmp(pName, "vkGetSwapchainGrallocUsageOHOS") == 0) {
+    if (strcmp(pName, "vkGetSwapchainGrallocUsageOHOS") == 0 ||
+        strcmp(pName, "vkGetSwapchainGrallocUsageOpenHarmony") == 0) {
         return (PFN_vkVoidFunction)wrapped_GetSwapchainGrallocUsageOHOS;
+    }
+    if (strcmp(pName, "vkGetSwapchainGrallocUsage2ANDROID") == 0) {
+        return (PFN_vkVoidFunction)wrapped_GetSwapchainGrallocUsage2ANDROID;
+    }
+    if (strcmp(pName, "vkGetSwapchainGrallocUsageANDROID") == 0) {
+        return (PFN_vkVoidFunction)wrapped_GetSwapchainGrallocUsageANDROID;
     }
     if (strcmp(pName, "vkAcquireImageOHOS") == 0 ||
         strcmp(pName, "vkAcquireImageANDROID") == 0) {

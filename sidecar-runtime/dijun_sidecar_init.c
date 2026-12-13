@@ -47,7 +47,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SIDECAR_BUILD_ID "dijun-sidecar-init-20261129-w49b (compat:dijun-sidecar-init-20261128-postw48 dijun-sidecar-init-20261127-wave4.6 dijun-sidecar-init-20261126-wave4.3 dijun-sidecar-init-20261124-wave3.7 dijun-sidecar-init-20261120-wave3.3)"
+#define SIDECAR_BUILD_ID "dijun-sidecar-init-20261206-mod08 (compat:dijun-sidecar-init-20261130-w49f dijun-sidecar-init-20261129-w49b dijun-sidecar-init-20261128-postw48 dijun-sidecar-init-20261127-wave4.6 dijun-sidecar-init-20261126-wave4.3 dijun-sidecar-init-20261124-wave3.7 dijun-sidecar-init-20261120-wave3.3)"
 
 #define STAGE_S0    DIJUN_STAGE_S0
 #define STAGE_S1    DIJUN_STAGE_S1
@@ -85,10 +85,10 @@ static const char k_ld_config_txt[] =
     "additional.namespaces = system\n"
     "namespace.default.isolated = true\n"
     "namespace.default.visible = true\n"
-    "namespace.default.search.paths = /odm/lib64:/odm/lib64/hw:/odm/lib64/camera:/odm/lib64/camera/suite:/odm/lib64/camera/node:/odm/lib64/camera/plugins:/vendor/lib64:/vendor/lib64/hw:/vendor/lib64/camera:/vendor/lib64/camera/suite:/vendor/lib64/camera/node:/vendor/lib64/egl:/vendor/lib64/soundfx:/vendor/lib64/vndk\n"
-    "namespace.default.permitted.paths = /odm:/vendor:/system/vendor:/data/vendor:/mnt/vendor:/data/hmos_cam\n"
+    "namespace.default.search.paths = /odm/lib64:/odm/lib64/hw:/odm/lib64/camera:/odm/lib64/camera/suite:/odm/lib64/camera/node:/odm/lib64/camera/plugins:/vendor/lib64:/vendor/lib64/hw:/vendor/lib64/camera:/vendor/lib64/camera/suite:/vendor/lib64/camera/node:/vendor/lib64/egl:/vendor/lib64/mali_hybris:/vendor/lib64/soundfx:/vendor/lib64/vndk\n"
+    "namespace.default.permitted.paths = /odm:/vendor:/system/vendor:/data/vendor:/mnt/vendor\n"
     "namespace.default.links = system\n"
-    "namespace.default.link.system.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so:liblog.so:libbinder_ndk.so:libvendorsupport.so:libvndksupport.so:libapexsupport.so:libnativewindow.so:libsync.so:libEGL.so:libGLESv1_CM.so:libGLESv2.so:libGLESv3.so:libvulkan.so:libcamera_metadata.so:libmediandk.so:libselinux.so:libcgrouprc.so:libandroid_net.so:libft2.so:libnpumanager.so:libwrapfd.so:libandroidicu.so\n"
+    "namespace.default.link.system.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so:liblog.so:libbinder_ndk.so:libvendorsupport.so:libvndksupport.so:libapexsupport.so:libnativewindow.so:libsync.so:libEGL.so:libGLESv1_CM.so:libGLESv2.so:libGLESv3.so:libvulkan.so:libcamera_metadata.so:libmediandk.so:libselinux.so:libcgrouprc.so:libandroid_net.so:libft2.so:libnpumanager.so:libwrapfd.so:libandroidicu.so:libstdc++.so:liblhdcv5.so\n"
     "\n"
     "namespace.system.isolated = true\n"
     "namespace.system.search.paths = /apex/com.android.runtime/lib64/bionic:/apex/com.android.i18n/lib64:/system/lib64:/system_ext/lib64\n"
@@ -111,7 +111,7 @@ static const char k_ld_config_txt[] =
     "\n"
     "namespace.sphal.isolated = true\n"
     "namespace.sphal.visible = true\n"
-    "namespace.sphal.search.paths = /odm/lib64:/odm/lib64/hw:/vendor/lib64:/vendor/lib64/hw:/vendor/lib64/egl\n"
+    "namespace.sphal.search.paths = /odm/lib64:/odm/lib64/hw:/vendor/lib64:/vendor/lib64/hw:/vendor/lib64/egl:/vendor/lib64/mali_hybris\n"
     "namespace.sphal.permitted.paths = /odm:/vendor:/system/vendor\n"
     "namespace.sphal.links = default\n"
     "namespace.sphal.link.default.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so:liblog.so:libvndksupport.so:libnativewindow.so:libsync.so\n";
@@ -201,10 +201,13 @@ static int verify_shared_init_namespaces(void) {
 
 static void detect_slot_suffix(char *out, size_t cap) {
     snprintf(out, cap, "_b");
-    int fd = open("/proc/bootconfig", O_RDONLY | O_CLOEXEC);
+    int fd = open("/proc/bootconfig", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0) {
+        struct stat st;
         char buf[4096];
-        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        ssize_t n = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+                        ? read(fd, buf, sizeof(buf) - 1)
+                        : -1;
         close(fd);
         if (n > 0) {
             buf[n] = '\0';
@@ -332,8 +335,8 @@ static int step2_cgroup2_bpf_guard(uint32_t binderfs_major, bool enable_nfc_brid
         "/dev/app_router_hal", "/dev/direct_channel",
         "/dev/tee0", "/dev/teepriv0", "/dev/ufs-bsg0", "/dev/timestamp",
         "/dev/xring_audio_cal", "/dev/xring_audio_tool",
-        "/dev/vi530x", "/dev/stmvl53l8",
-        "/dev/xrisp-reg", "/dev/xrisp-rproc", "/dev/xrisp_ramlog",
+        "/dev/vi530x", "/dev/stmvl53l8", "/dev/camlog", "/dev/cameralog", "/dev/ois",
+        "/dev/xrisp-manager", "/dev/xrisp-reg", "/dev/xrisp-rproc", "/dev/xrisp_ramlog",
         "/dev/xvp_queue", "/dev/xvp", "/dev/graphics/dpu_iommu",
         "/dev/wwan_pwrctl", "/dev/wwanD0AUD", "/dev/wwanD0Speech", "/dev/wwanD0MIPC6",
         "/dev/xiaomi-fp", "/dev/mifp_id", "/dev/mi_display/disp_feature",
@@ -356,7 +359,10 @@ static int step2_cgroup2_bpf_guard(uint32_t binderfs_major, bool enable_nfc_brid
         sc_log("step2: BPF allow /dev/sr200 char %u:%u", sr200_dp.major, sr200_dp.minor);
     }
 
-    /* Dynamic major families for dma_heap, wwan*, xring_audio_*, v4l2/media if present */
+    /* Dynamic major families for dma_heap, wwan*, xring_audio_*, v4l2/media if present.
+     * Pre-authorize Linux standard VIDEO_MAJOR (81) unconditionally so async xr_isp/sensor
+     * probes appearing after Step 2 (/dev/video*, /dev/v4l-subdev*) are never blocked by BPF. */
+    add_char_major_unique(&cfg, 81u);
     struct dijun_dev_pair dp = {0, 0};
     if (probe_dev_pair("/dev/dma_heap/system", &dp)) add_char_major_unique(&cfg, dp.major);
     if (probe_dev_pair("/dev/wwanD0MIPC2", &dp)) add_char_major_unique(&cfg, dp.major);
@@ -379,7 +385,9 @@ static int step2_cgroup2_bpf_guard(uint32_t binderfs_major, bool enable_nfc_brid
         while ((de = readdir(dev_scan)) != NULL) {
             if (strncmp(de->d_name, "wwan", 4) == 0 ||
                 strncmp(de->d_name, "video", 5) == 0 ||
+                strncmp(de->d_name, "v4l-subdev", 10) == 0 ||
                 strncmp(de->d_name, "media", 5) == 0 ||
+                strncmp(de->d_name, "xrisp", 5) == 0 ||
                 strncmp(de->d_name, "xring_audio_", 12) == 0 ||
                 strncmp(de->d_name, "hpc-", 4) == 0) {
                 char dpath[280];
@@ -406,6 +414,14 @@ static int step2_cgroup2_bpf_guard(uint32_t binderfs_major, bool enable_nfc_brid
             } else if (dijun_parse_proc_devices_major(pdev_buf, "wwan", &ccci_maj) == 0) {
                 add_char_major_unique(&cfg, ccci_maj);
                 sc_log("step2: BPF allow wwan char major=%u", ccci_maj);
+            }
+            static const char *const cam_drv_names[] = { "media", "video4linux", "camlog", "xrisp" };
+            for (size_t k = 0; k < sizeof(cam_drv_names) / sizeof(cam_drv_names[0]); k++) {
+                uint32_t dmaj = 0;
+                if (dijun_parse_proc_devices_major(pdev_buf, cam_drv_names[k], &dmaj) == 0) {
+                    add_char_major_unique(&cfg, dmaj);
+                    sc_log("step2: BPF allow %s char major=%u", cam_drv_names[k], dmaj);
+                }
             }
         }
     }
@@ -436,7 +452,8 @@ static int step2_cgroup2_bpf_guard(uint32_t binderfs_major, bool enable_nfc_brid
     load_attr.insns = (uint64_t)(uintptr_t)insns;
     load_attr.license = (uint64_t)(uintptr_t)"GPL";
 
-    int prog_fd = (int)syscall(SYS_bpf, BPF_PROG_LOAD, &load_attr, sizeof(load_attr));
+    int prog_fd = (int)syscall((long)SYS_bpf, (long)BPF_PROG_LOAD,
+                               (long)(uintptr_t)&load_attr, (long)sizeof(load_attr));
     if (prog_fd < 0) {
         sc_log("step2: BPF_PROG_LOAD failed errno=%d", errno);
         return -errno;
@@ -455,7 +472,8 @@ static int step2_cgroup2_bpf_guard(uint32_t binderfs_major, bool enable_nfc_brid
     att_attr.attach_bpf_fd = (uint32_t)prog_fd;
     att_attr.attach_type = BPF_CGROUP_DEVICE;
 
-    int rc = (int)syscall(SYS_bpf, BPF_PROG_ATTACH, &att_attr, sizeof(att_attr));
+    int rc = (int)syscall((long)SYS_bpf, (long)BPF_PROG_ATTACH,
+                          (long)(uintptr_t)&att_attr, (long)sizeof(att_attr));
     int saved_err = errno;
     close(cg_fd);
     close(prog_fd);
@@ -634,8 +652,6 @@ static bool file_readable(const char *path) {
 static const char *find_host_cam_host_bin(void) {
     static const char *const cands[] = {
         "/vendor/bin/xring_cam_host",
-        "/data/hmos_cam/xring_cam_host",
-        "/data/hmos_cam/mnt/vendor/bin/xring_cam_host",
     };
     for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
         if (access(cands[i], X_OK) == 0) return cands[i];
@@ -646,7 +662,6 @@ static const char *find_host_cam_host_bin(void) {
 static const char *find_host_thermal_stub_bin(void) {
     static const char *const cands[] = {
         "/vendor/bin/dijun_sidecar_thermal_stub",
-        "/data/hmos_cam/dijun_sidecar_thermal_stub",
         "/data/dijun-sidecar/bin/dijun_sidecar_thermal_stub",
     };
     for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
@@ -846,14 +861,12 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         }
     }
 
-    const char *cam_img = opts->cam_erofs;
-    if (cam_img && !file_readable(cam_img)) {
-        if (strcmp(cam_img, "/data/hmos_cam/camera_os4050_assets.erofs") == 0 &&
-            file_readable("/data/hmos_cam/camera_os4050_assets.core.erofs")) {
-            cam_img = "/data/hmos_cam/camera_os4050_assets.core.erofs";
-        } else {
-            sc_log("step3: optional cam erofs skipped (absent): %s", cam_img);
-            cam_img = NULL;
+    const char *cam_img = dijun_resolve_cam_erofs_path(opts->cam_erofs, NULL);
+    if (opts->cam_erofs && opts->cam_erofs[0] != '\0' && strcmp(opts->cam_erofs, "none") != 0) {
+        if (!cam_img) {
+            sc_log("step3: optional cam erofs skipped (absent across all fallbacks): %s", opts->cam_erofs);
+        } else if (strcmp(cam_img, opts->cam_erofs) != 0) {
+            sc_log("step3: resolved cam erofs %s -> %s", opts->cam_erofs, cam_img);
         }
     }
 
@@ -885,12 +898,15 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         }
     }
 
-    /* External NPU Runtime EROFS (/data/dijun-ext/npu_runtime.erofs -> /mnt/vendor/npu_runtime,
-     * 0 B in super; inside [vendor] permitted.paths AND joined into /vendor + /odm read-only overlayfs) */
-    const char *npu_img = opts->npu_erofs;
-    if (npu_img && !file_readable(npu_img)) {
-        sc_log("step3: optional npu_runtime erofs skipped (absent): %s", npu_img);
-        npu_img = NULL;
+    /* #00-B3a Built-in NPU Runtime EROFS (/vendor/etc/sidecar/npu_runtime.erofs -> /mnt/vendor/npu_runtime,
+     * zero /data/dijun-ext dependency; joined into /vendor + /odm read-only overlayfs) */
+    const char *npu_img = dijun_resolve_npu_erofs_path(opts->npu_erofs, NULL);
+    if (opts->npu_erofs && opts->npu_erofs[0] != '\0' && strcmp(opts->npu_erofs, "none") != 0) {
+        if (!npu_img) {
+            sc_log("step3: optional npu_runtime erofs skipped (absent): %s", opts->npu_erofs);
+        } else if (strcmp(npu_img, opts->npu_erofs) != 0) {
+            sc_log("step3: resolved npu_runtime erofs %s -> %s", opts->npu_erofs, npu_img);
+        }
     }
 
     bool npu_mounted = false;
@@ -908,13 +924,16 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         }
     }
 
-    /* External UWB Firmware EROFS (/data/dijun-ext/uwb_fw.erofs -> /mnt/vendor/uwb_fw,
-     * 0 B in super; joined into /odm read-only overlayfs so /odm/firmware/uwb/libsr200t_fw.so and
-     * /odm/etc/libuwb-{nxp,uci}.conf are natively visible inside Sidecar at cold boot) */
-    const char *uwb_img = opts->uwb_erofs;
-    if (uwb_img && !file_readable(uwb_img)) {
-        sc_log("step3: optional uwb_fw erofs skipped (absent): %s", uwb_img);
-        uwb_img = NULL;
+    /* #00-B3a Built-in UWB Firmware EROFS (/vendor/etc/sidecar/uwb_fw.erofs -> /mnt/vendor/uwb_fw,
+     * zero /data/dijun-ext dependency; joined into /odm read-only overlayfs so /odm/firmware/uwb/libsr200t_fw.so
+     * and /odm/etc/libuwb-{nxp,uci}.conf are natively visible inside Sidecar at cold boot) */
+    const char *uwb_img = dijun_resolve_uwb_erofs_path(opts->uwb_erofs, NULL);
+    if (opts->uwb_erofs && opts->uwb_erofs[0] != '\0' && strcmp(opts->uwb_erofs, "none") != 0) {
+        if (!uwb_img) {
+            sc_log("step3: optional uwb_fw erofs skipped (absent): %s", opts->uwb_erofs);
+        } else if (strcmp(uwb_img, opts->uwb_erofs) != 0) {
+            sc_log("step3: resolved uwb_fw erofs %s -> %s", opts->uwb_erofs, uwb_img);
+        }
     }
 
     bool uwb_mounted = false;
@@ -969,21 +988,14 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         }
     }
 
-    /* Optional staged extras (libmtkmipc-rilop.so, lib_con.so, sap_log) if missing from core/modem EROFS */
+    /* Optional staged extras (libmtkmipc-rilop.so) if missing from core/modem EROFS */
     const char *extra_rilop = NULL;
     if (!file_readable("/tmp/.sidecar_core/vendor/lib64/libmtkmipc-rilop.so") &&
         !(modem_mounted && file_readable("/tmp/.sidecar_modem/vendor/lib64/libmtkmipc-rilop.so"))) {
-        static const char *const cands[] = {
-            "/data/hmos_modem/extra/vendor/lib64/libmtkmipc-rilop.so",
-            "/vendor/etc/sidecar/libmtkmipc-rilop.so",
-        };
-        for (size_t i = 0; i < 2; i++) {
-            if (file_readable(cands[i])) {
-                extra_rilop = cands[i];
-                create_empty_file_p("/tmp/.sidecar_w3_shim/vendor/lib64/libmtkmipc-rilop.so", 0755);
-                w3_vendor_shim = true;
-                break;
-            }
+        if (file_readable("/vendor/etc/sidecar/libmtkmipc-rilop.so")) {
+            extra_rilop = "/vendor/etc/sidecar/libmtkmipc-rilop.so";
+            create_empty_file_p("/tmp/.sidecar_w3_shim/vendor/lib64/libmtkmipc-rilop.so", 0755);
+            w3_vendor_shim = true;
         }
     }
 
@@ -1006,6 +1018,12 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
     bool bind_host_vpu_bridge = (host_vpu_bridge != NULL && !has_vpu_in_root);
     const char *host_sec_fp_bridge = find_host_sec_fp_bridge_bin();
     bool has_sec_fp_in_root = access("/tmp/.sidecar_core/vendor/bin/dijun_sec_fp_bridge", F_OK) == 0;
+    bool bind_host_mali_hybris = dir_exists(DIJUN_HOST_MALI_HYBRIS_DIR) &&
+                                 !dir_exists("/tmp/.sidecar_core/vendor/lib64/mali_hybris");
+    bool bind_host_mali_cl_bin = (access(DIJUN_HOST_MALI_CL_DAEMON_BIN, X_OK) == 0) &&
+                                 (access("/tmp/.sidecar_core/vendor/bin/dijun_mali_cl_daemon", F_OK) != 0);
+    bool bind_host_lhdcv5_so = file_readable(DIJUN_HOST_LHDCV5_LIB_PATH) &&
+                               !file_readable("/tmp/.sidecar_core/vendor/etc/sidecar/bt-codecs/liblhdcv5.so");
 
     bool shim_vendor = false;
     if (bind_host_cam_host) {
@@ -1030,6 +1048,18 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
     }
     if (host_sec_fp_bridge != NULL && !has_sec_fp_in_root) {
         create_empty_file_p("/tmp/.sidecar_shim/vendor/bin/dijun_sec_fp_bridge", 0755);
+        shim_vendor = true;
+    }
+    if (bind_host_mali_hybris) {
+        (void)mkdir_p("/tmp/.sidecar_shim/vendor/lib64/mali_hybris", 0755);
+        shim_vendor = true;
+    }
+    if (bind_host_mali_cl_bin) {
+        create_empty_file_p("/tmp/.sidecar_shim/vendor/bin/dijun_mali_cl_daemon", 0755);
+        shim_vendor = true;
+    }
+    if (bind_host_lhdcv5_so) {
+        create_empty_file_p("/tmp/.sidecar_shim/vendor/etc/sidecar/bt-codecs/liblhdcv5.so", 0644);
         shim_vendor = true;
     }
 
@@ -1143,6 +1173,22 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
             sc_log("step3: MS_BIND dijun_sec_fp_bridge from %s", host_sec_fp_bridge);
         }
     }
+    if (bind_host_mali_cl_bin) {
+        char dst_mcl[384];
+        snprintf(dst_mcl, sizeof(dst_mcl), "%s/vendor/bin/dijun_mali_cl_daemon", R);
+        if (mount(DIJUN_HOST_MALI_CL_DAEMON_BIN, dst_mcl, NULL, MS_BIND, NULL) == 0) {
+            (void)mount(NULL, dst_mcl, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID, NULL);
+            sc_log("step3: MS_BIND dijun_mali_cl_daemon from %s", DIJUN_HOST_MALI_CL_DAEMON_BIN);
+        }
+    }
+    if (bind_host_lhdcv5_so) {
+        char dst_lhdc[384];
+        snprintf(dst_lhdc, sizeof(dst_lhdc), "%s/vendor/etc/sidecar/bt-codecs/liblhdcv5.so", R);
+        if (mount(DIJUN_HOST_LHDCV5_LIB_PATH, dst_lhdc, NULL, MS_BIND, NULL) == 0) {
+            (void)mount(NULL, dst_lhdc, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL);
+            sc_log("step3: MS_BIND liblhdcv5.so ro from %s", DIJUN_HOST_LHDCV5_LIB_PATH);
+        }
+    }
 
     /* /linkerconfig/ld.config.txt -> MS_RDONLY */
     char pbuf[384];
@@ -1250,6 +1296,11 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         (void)mount("/data/vendor/dijun", pbuf, NULL, MS_BIND, NULL);
     }
 
+    (void)mkdir_p("/data/hmos_cam/captures", 0775);
+    (void)chown("/data/hmos_cam", 1000, 1006);
+    (void)chmod("/data/hmos_cam", 0775);
+    (void)chown("/data/hmos_cam/captures", 1000, 1006);
+    (void)chmod("/data/hmos_cam/captures", 0775);
     if (dir_exists("/data/hmos_cam/captures")) {
         snprintf(pbuf, sizeof(pbuf), "%s/data/hmos_cam/captures", R);
         if (mkdir_p(pbuf, 0775) == 0) {
@@ -1272,8 +1323,15 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
             access(devp, R_OK) == 0) {
             snprintf(mpp, sizeof(mpp), "%s/%s", R, gpt_ro[i].mp);
             (void)mkdir_p(mpp, 0755);
-            if (strcmp(gpt_ro[i].part, "persist") != 0 &&
-                dijun_mount_ufs_ro_checked(devp, mpp, gpt_ro[i].part, "erofs", NULL, NULL) == 0) {
+            if (strcmp(gpt_ro[i].part, "persist") == 0) {
+                /* baseline-T4: Mount factory persist RO with SELinux context=u:object_r:dijun_sidecar_file:s0
+                 * so Android xattrs on /mnt/vendor/persist/{audio,camera} never map to unlabeled under Enforcing=1 */
+                if (dijun_mount_persist_ro_labeled(devp, mpp, "ext4", NULL) != 0) {
+                    (void)dijun_mount_persist_ro_labeled(devp, mpp, "f2fs", NULL);
+                }
+                continue;
+            }
+            if (dijun_mount_ufs_ro_checked(devp, mpp, gpt_ro[i].part, "erofs", NULL, NULL) == 0) {
                 continue;
             }
             if (dijun_mount_ufs_ro_checked(devp, mpp, gpt_ro[i].part, "ext4", NULL, NULL) != 0) {
@@ -1367,15 +1425,15 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         }
     }
 
-    /* W38 Optional External Mali OpenCL EROFS (/data/dijun-ext/mali_drv.erofs, 0 super bytes) */
-    if (file_readable("/data/dijun-ext/mali_drv.erofs")) {
-        snprintf(pbuf, sizeof(pbuf), "%s/mnt/mali_drv", R);
-        (void)mkdir_p(pbuf, 0755);
-        int mrc = mount_erofs_ro("/data/dijun-ext/mali_drv.erofs", pbuf,
-                                 "defcontext=u:object_r:dijun_sidecar_file:s0");
-        sc_log("step3: external mali_drv.erofs mount rc=%d", mrc);
+    /* #00-B3a: Bind host /vendor/lib64/mali_hybris strictly read-only into Sidecar so OpenCL
+     * (dijun_mali_cl_daemon) runs self-contained from /vendor EROFS (dead mali_drv.erofs purged). */
+    if (bind_host_mali_hybris) {
+        int mh_rc = dijun_bind_host_mali_hybris_ro(DIJUN_HOST_MALI_HYBRIS_DIR, R, true, NULL);
+        sc_log("step3: MS_BIND|MS_RDONLY %s -> Sidecar mali_hybris (compat_mali_drv=1) rc=%d",
+               DIJUN_HOST_MALI_HYBRIS_DIR, mh_rc);
     } else {
-        sc_log("step3: optional /data/dijun-ext/mali_drv.erofs absent (skipped)");
+        sc_log("step3: host %s absent or already built into Sidecar root (skipped)",
+               DIJUN_HOST_MALI_HYBRIS_DIR);
     }
 
     /* Step 4: Private /dev tmpfs + /dev/unix/socket/dijun hole + §4.2 whitelist */
@@ -1391,20 +1449,20 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
     (void)mkdir_p(pbuf, 01777);
 
     /* Cross-runtime IPC bridge directory */
-    (void)mkdir_p(DIJUN_SC_SOCK_DIR, 0755);
+    (void)mkdir_p(DIJUN_SC_SOCK_DIR, 0775);
     (void)chmod("/dev/unix", 0755);
     (void)chmod("/dev/unix/socket", 0755);
-    (void)chmod(DIJUN_SC_SOCK_DIR, 0755);
+    (void)chmod(DIJUN_SC_SOCK_DIR, 0775);
     (void)chown(DIJUN_SC_SOCK_DIR, 0, 1000);
     snprintf(pbuf, sizeof(pbuf), "%s%s", R, DIJUN_SC_SOCK_DIR);
-    (void)mkdir_p(pbuf, 0755);
+    (void)mkdir_p(pbuf, 0775);
     {
         char up1[384], up2[384];
         snprintf(up1, sizeof(up1), "%s/dev/unix", R);
         snprintf(up2, sizeof(up2), "%s/dev/unix/socket", R);
         (void)chmod(up1, 0755);
         (void)chmod(up2, 0755);
-        (void)chmod(pbuf, 0755);
+        (void)chmod(pbuf, 0775);
     }
     (void)mount(DIJUN_SC_SOCK_DIR, pbuf, NULL, MS_BIND, NULL);
 
@@ -1428,7 +1486,24 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
     bind_dev_node_if_safe("/dev/ufs-bsg0",       R, 0600, 1000, 1000);
     bind_dev_node_if_safe("/dev/timestamp",      R, 0444, 0, 0);
 
-    /* W3 Audio (/dev/snd/... + xring_audio_...) & W4 WWAN (/dev/wwan_pwrctl + /dev/wwan...) */
+    /* W3 Audio (/dev/snd/... + xring_audio_...) & W4 WWAN (/dev/wwan_pwrctl + /dev/wwan...)
+     * Bounded poll up to 5000ms for xring_audio_asoc deferred_probe so Sidecar private /dev/snd
+     * never snapshots empty before controlC0 and pcmC0D1p appear (fixes CreateRender rc=-2). */
+    {
+        unsigned snd_waited_ms = 0u;
+        while (snd_waited_ms < 5000u) {
+            if (access("/dev/snd/controlC0", F_OK) == 0 &&
+                access("/dev/snd/pcmC0D1p", F_OK) == 0) {
+                break;
+            }
+            usleep(50000);
+            snd_waited_ms += 50u;
+        }
+        sc_log("step3: /dev/snd ready waited_ms=%u ctrl0=%d pcm0d1p=%d",
+               snd_waited_ms,
+               access("/dev/snd/controlC0", F_OK) == 0 ? 1 : 0,
+               access("/dev/snd/pcmC0D1p", F_OK) == 0 ? 1 : 0);
+    }
     DIR *snd_dir = opendir("/dev/snd");
     if (snd_dir) {
         struct dirent *de;
@@ -1449,6 +1524,9 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
     /* W6 Camera/ISP, DMA-HEAP, Graphics IOMMU, WWAN, and Audio selective binds */
     bind_dev_node_if_safe("/dev/vi530x",           R, 0660, 1000, 1006);
     bind_dev_node_if_safe("/dev/stmvl53l8",        R, 0660, 1000, 1006);
+    bind_dev_node_if_safe("/dev/camlog",           R, 0666, 1000, 1006);
+    bind_dev_node_if_safe("/dev/cameralog",        R, 0666, 1000, 1006);
+    bind_dev_node_if_safe("/dev/ois",              R, 0660, 1000, 1006);
     bind_dev_node_if_safe("/dev/xr_dmabuf_helper", R, 0660, 1000, 1000);
     bind_dev_node_if_safe("/dev/xring_vdec",       R, 0660, 0, 1000);
     bind_dev_node_if_safe("/dev/xring_venc",       R, 0660, 0, 1000);
@@ -1631,7 +1709,8 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
 static int step6_pivot_root(void) {
     (void)mkdir_p("/tmp/.sidecar_root/mnt/.oldroot", 0700);
     if (chdir("/tmp/.sidecar_root") != 0) return -errno;
-    if (syscall(SYS_pivot_root, ".", "mnt/.oldroot") != 0) {
+    if (syscall((long)SYS_pivot_root, (long)(uintptr_t)".",
+                (long)(uintptr_t)"mnt/.oldroot") != 0) {
         sc_log("step6: pivot_root failed errno=%d", errno);
         return -errno;
     }
@@ -1649,8 +1728,13 @@ static void read_boot_kv_or_default(const char *key, const char *defval, char *o
     static const char *const srcs[] = { "/proc/bootconfig", "/proc/cmdline" };
     size_t klen = strlen(key);
     for (size_t s = 0; s < 2; s++) {
-        int fd = open(srcs[s], O_RDONLY | O_CLOEXEC);
+        int fd = open(srcs[s], O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            continue;
+        }
         char buf[8192];
         ssize_t n = read(fd, buf, sizeof(buf) - 1);
         close(fd);
@@ -1736,9 +1820,11 @@ struct daemon_spec {
     size_t extra_gid_cnt;
     uint64_t caps_mask;
     const char *ld_preload;
+    const char *ld_library_path;
     int pass_sock_fd;
     const char *pass_sock_env;
     char *const *argv;
+    bool own_pgrp;
 };
 
 static void append_gid_unique(gid_t *gids, size_t *ng, size_t max_ng, gid_t g) {
@@ -1754,10 +1840,17 @@ static pid_t spawn_sidecar_daemon(const struct daemon_spec *sp) {
     pid_t pid = fork();
     if (pid < 0) return -errno;
     if (pid > 0) {
+        if (sp->own_pgrp) {
+            (void)setpgid(pid, pid);
+        }
         sc_log("spawned %s pid=%d uid=%u gid=%u secon=%s",
                sp->name, (int)pid, (unsigned)sp->uid, (unsigned)sp->gid,
                sp->secon ? sp->secon : "-");
         return pid;
+    }
+
+    if (sp->own_pgrp) {
+        (void)setpgid(0, 0);
     }
 
     /* Merge primary gid, daemon extra_gids, and HMOS hardware groups (deduplicated) */
@@ -1802,7 +1895,7 @@ static pid_t spawn_sidecar_daemon(const struct daemon_spec *sp) {
         memset(cd, 0, sizeof(cd));
         cd[0].effective = cd[0].permitted = cd[0].inheritable = (uint32_t)(sp->caps_mask & 0xffffffffu);
         cd[1].effective = cd[1].permitted = cd[1].inheritable = (uint32_t)(sp->caps_mask >> 32);
-        (void)syscall(SYS_capset, &ch, cd);
+        (void)syscall((long)SYS_capset, (long)(uintptr_t)&ch, (long)(uintptr_t)cd);
         for (int c = 0; c < 40; c++) {
             if ((sp->caps_mask >> c) & 1ull)
                 (void)prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, c, 0, 0);
@@ -1811,6 +1904,7 @@ static pid_t spawn_sidecar_daemon(const struct daemon_spec *sp) {
 
     if (sp->ld_preload) setenv("LD_PRELOAD", sp->ld_preload, 1);
     else unsetenv("LD_PRELOAD");
+    if (sp->ld_library_path) setenv("LD_LIBRARY_PATH", sp->ld_library_path, 1);
 
     if (sp->pass_sock_fd >= 0 && sp->pass_sock_env) {
         int dup_fd = dup(sp->pass_sock_fd);
@@ -1825,12 +1919,48 @@ static pid_t spawn_sidecar_daemon(const struct daemon_spec *sp) {
     _exit(127);
 }
 
-static void ensure_dijun_socket_perms(void) {
-    (void)chmod("/dev/unix", 0755);
-    (void)chmod("/dev/unix/socket", 0755);
-    (void)chmod(DIJUN_SC_SOCK_DIR, 0755);
+static bool normalize_dir_no_slash(const char *path, char *out, size_t cap) {
+    if (!path || !path[0] || !out || cap < 2u) return false;
+    size_t len = strlen(path);
+    while (len > 1u && path[len - 1u] == '/') len--;
+    if (len >= cap) return false;
+    memcpy(out, path, len);
+    out[len] = '\0';
+    return true;
+}
 
-    DIR *d = opendir(DIJUN_SC_SOCK_DIR);
+static void ensure_dir_mode(const char *path, mode_t want_mode) {
+    char norm[256];
+    if (!normalize_dir_no_slash(path, norm, sizeof(norm))) return;
+    struct stat st;
+    if (lstat(norm, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) != want_mode) {
+        (void)chmod(norm, want_mode);
+    }
+}
+
+/* Security-critical biometric/TEE IPC sockets MUST remain strictly 0660
+ * (zero world access):
+ *   - fp.v1         -> 0:1115 (root + fingerprint_auth_host + dijun_fod_touch_bridge)
+ *   - keymint.v1    -> 0:3510 (root storage_daemon + huks_server [gid=3510])
+ *   - gatekeeper.v1 -> 0:1113 (root + pin_auth_host [gid=1113])
+ */
+static bool is_restricted_sec_socket_name(const char *name) {
+    if (!name) return false;
+    return strcmp(name, "fp.v1") == 0 ||
+           strcmp(name, "keymint.v1") == 0 ||
+           strcmp(name, "gatekeeper.v1") == 0;
+}
+
+static void ensure_dijun_socket_perms_in_dir(const char *sock_dir) {
+    char norm[256];
+    if (!normalize_dir_no_slash(sock_dir, norm, sizeof(norm))) return;
+    struct stat dst;
+    if (lstat(norm, &dst) != 0 || !S_ISDIR(dst.st_mode)) return;
+    if ((dst.st_mode & 0777) != 0775) {
+        (void)chmod(norm, 0775);
+    }
+
+    DIR *d = opendir(norm);
     if (!d) return;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
@@ -1839,12 +1969,36 @@ static void ensure_dijun_socket_perms(void) {
         if ((nlen >= 3 && strcmp(de->d_name + nlen - 3, ".v1") == 0) ||
             (nlen >= 5 && strcmp(de->d_name + nlen - 5, ".sock") == 0)) {
             char spath[280];
-            snprintf(spath, sizeof(spath), "%s/%s", DIJUN_SC_SOCK_DIR, de->d_name);
-            (void)chmod(spath, 0666);
+            int sn = snprintf(spath, sizeof(spath), "%s/%s", norm, de->d_name);
+            if (sn > 0 && (size_t)sn < sizeof(spath)) {
+                struct stat st;
+                if (lstat(spath, &st) == 0 && S_ISSOCK(st.st_mode)) {
+                    if (is_restricted_sec_socket_name(de->d_name)) {
+                        if ((st.st_mode & 07117) != 0) {
+                            mode_t safe_mode = (st.st_mode & 0660) ? (st.st_mode & 0660) : 0660;
+                            (void)chmod(spath, safe_mode);
+                        }
+                    } else if ((st.st_mode & 0777) != 0666) {
+                        (void)chmod(spath, 0666);
+                    }
+                }
+            }
         }
     }
     closedir(d);
 }
+
+static void ensure_dijun_socket_perms(void) {
+    ensure_dir_mode("/dev/unix", 0755);
+    ensure_dir_mode("/dev/unix/socket", 0755);
+    ensure_dijun_socket_perms_in_dir(DIJUN_SC_SOCK_DIR);
+}
+
+#ifdef DIJUN_SIDECAR_INIT_HOST_TEST
+void dijun_test_ensure_socket_perms_in_dir(const char *sock_dir) {
+    ensure_dijun_socket_perms_in_dir(sock_dir);
+}
+#endif
 
 static bool has_wwan_modem_node(void) {
     if (access("/dev/wwan_pwrctl", F_OK) == 0) return true;
@@ -1937,6 +2091,82 @@ static void sync_dynamic_wwan_nodes(void) {
     prune_stale_wwan_nodes();
 }
 
+/* Mirror asynchronously probed V4L2/Media/ISP char nodes (/dev/video*, /dev/v4l-subdev*,
+ * /dev/media*, and /dev/xrisp-manager symlink) into Sidecar private /dev tmpfs after pivot_root. */
+static void sync_dynamic_cam_in_sysfs(const char *sys_dir, bool check_xrisp_mgr) {
+    DIR *d = opendir(sys_dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        if (strchr(de->d_name, '/') != NULL || strstr(de->d_name, "..") != NULL) continue;
+
+        char dev_node[280];
+        snprintf(dev_node, sizeof(dev_node), "/dev/%s", de->d_name);
+        if (!dijun_is_cam_modem_bind_candidate(dev_node)) continue;
+
+        char sys_dev_path[340], buf[64];
+        snprintf(sys_dev_path, sizeof(sys_dev_path), "%s/%s/dev", sys_dir, de->d_name);
+        int sfd = open(sys_dev_path, O_RDONLY | O_CLOEXEC);
+        if (sfd < 0) continue;
+        ssize_t n = read(sfd, buf, sizeof(buf) - 1);
+        close(sfd);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+
+        uint32_t maj = 0, min = 0;
+        if (dijun_parse_sys_dev_major_minor(buf, &maj, &min) != 0 || maj == 0 || maj == 226) {
+            continue;
+        }
+
+        dev_t want = makedev(maj, min);
+        struct stat st;
+        bool created = false;
+        if (stat(dev_node, &st) == 0) {
+            if (!S_ISCHR(st.st_mode) || st.st_rdev != want) {
+                (void)unlink(dev_node);
+            } else {
+                created = true;
+            }
+        }
+        if (!created) {
+            int mk_rc = mknod(dev_node, S_IFCHR | 0660, want);
+            if (mk_rc == 0 || errno == EEXIST) {
+                (void)chown(dev_node, 1000u, 1006u);
+                (void)chmod(dev_node, 0660);
+                if (mk_rc == 0) {
+                    sc_log("sync_dynamic_cam_v4l_nodes: created %s (%u:%u)", dev_node, maj, min);
+                }
+            }
+        }
+
+        if (check_xrisp_mgr && strncmp(de->d_name, "video", 5) == 0) {
+            struct stat lst;
+            if (lstat("/dev/xrisp-manager", &lst) != 0) {
+                char np[340], nbuf[64];
+                snprintf(np, sizeof(np), "%s/%s/name", sys_dir, de->d_name);
+                int nfd = open(np, O_RDONLY | O_CLOEXEC);
+                if (nfd >= 0) {
+                    ssize_t nr = read(nfd, nbuf, sizeof(nbuf) - 1);
+                    close(nfd);
+                    if (nr > 0) {
+                        nbuf[nr] = '\0';
+                        if (strstr(nbuf, "xrisp-manager") != NULL) {
+                            (void)symlink(dev_node, "/dev/xrisp-manager");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    closedir(d);
+}
+
+static void sync_dynamic_cam_v4l_nodes(void) {
+    sync_dynamic_cam_in_sysfs("/sys/class/video4linux", true);
+    sync_dynamic_cam_in_sysfs("/sys/bus/media/devices", false);
+}
+
 struct loop_state;
 static void on_prop_changed(const char *key, const char *val, void *user);
 
@@ -2017,6 +2247,7 @@ struct loop_state {
     struct dijun_prop_ctx *pctx;
     bool bridge_started;
     bool workloads_started;
+    bool workloads_done;
     bool w3_started;
     bool mdl_started;
     bool suspend_stub_started;
@@ -2335,15 +2566,20 @@ static unsigned int resolve_sensor_calib_wait_ms(void) {
     const char *env = getenv("DIJUN_SENSOR_CALIB_WAIT_MS");
     if (env && env[0]) {
         unsigned long v = strtoul(env, NULL, 10);
-        if (v >= 100UL && v <= 15000UL) {
+        if (v >= 100UL && v <= 30000UL) {
             return (unsigned int)v;
         }
     }
-    return 3500u;
+    /* W49C (FINDING-W49B-LIVE-01): dijun_sensor_calib_runner forks an xr_calibration.so
+     * worker child whose normal SensorHub coldboot calibration takes ~8.4..8.7s and has
+     * an internal 16.5s watchdog. Waiting 17000ms (with dedicated pgrp reap) prevents
+     * killing the wrapper early at 3.5s and orphaning the worker child to PPID=1. */
+    return 17000u;
 }
 
-/* W49B-T3 MRC-A Fix: Strictly serialize one-shot dijun_sensor_calib_runner BEFORE spawning
- * dijun_sensor_bridge so both processes NEVER contend over /dev/app_router_hal at coldboot! */
+/* W49B-T3 / W49C Fix: Strictly serialize one-shot dijun_sensor_calib_runner in its own
+ * process group BEFORE spawning dijun_sensor_bridge, and unconditionally reap -cpid so
+ * zero worker child ever leaks to PPID=1 or contends over /dev/app_router_hal! */
 static void launch_sensor_calib_and_bridge(struct dijun_prop_ctx *pctx, struct loop_state *lst) {
     const char *calib_bin = "/vendor/bin/dijun_sensor_calib_runner";
     const char *bridge_bin = "/vendor/bin/dijun_sensor_bridge";
@@ -2364,27 +2600,32 @@ static void launch_sensor_calib_and_bridge(struct dijun_prop_ctx *pctx, struct l
             .caps_mask = (1ull << CAP_SYS_NICE),
             .pass_sock_fd = -1,
             .argv = cal_argv,
+            .own_pgrp = true,
         };
         pid_t cpid = spawn_sidecar_daemon(&csp);
         if (cpid > 0) {
             unsigned int wait_ms = resolve_sensor_calib_wait_ms();
             lst->sensor_calib_pid = cpid;
-            sc_log("W4.9B: spawned one-shot dijun_sensor_calib_runner pid=%d (serial wait <=%ums)",
-                   (int)cpid, wait_ms);
+            sc_log("W4.9C: spawned one-shot dijun_sensor_calib_runner pid=%d pgrp=%d (serial wait <=%ums)",
+                   (int)cpid, (int)cpid, wait_ms);
             int crc = wait_brief_with_props(pctx, cpid, wait_ms, lst);
             if (crc == -ETIMEDOUT) {
-                sc_log("W4.9B: dijun_sensor_calib_runner pid=%d timed out after %ums, terminating before sensor_bridge",
+                sc_log("W4.9C: dijun_sensor_calib_runner pid=%d timed out after %ums, reaping pgrp before sensor_bridge",
                        (int)cpid, wait_ms);
+                (void)kill(-cpid, SIGTERM);
                 (void)kill(cpid, SIGTERM);
-                if (wait_brief_with_props(pctx, cpid, 120u, lst) == -ETIMEDOUT) {
+                if (wait_brief_with_props(pctx, cpid, 200u, lst) == -ETIMEDOUT) {
                     int kst = 0;
+                    (void)kill(-cpid, SIGKILL);
                     (void)kill(cpid, SIGKILL);
                     (void)waitpid(cpid, &kst, 0);
                 }
             } else {
-                sc_log("W4.9B: dijun_sensor_calib_runner pid=%d completed rc=%d before sensor_bridge",
+                sc_log("W4.9C: dijun_sensor_calib_runner pid=%d completed rc=%d before sensor_bridge",
                        (int)cpid, crc);
             }
+            /* Reap any residual worker grandchild in -cpid so zero PPID=1 orphan can survive */
+            (void)kill(-cpid, SIGKILL);
             lst->sensor_calib_pid = -1;
         }
     }
@@ -2665,7 +2906,9 @@ static void launch_stage_workloads(const struct dijun_init_opts *opts, bool *w3_
             };
             (void)spawn_sidecar_daemon(&sp);
         }
-        launch_sensor_calib_and_bridge(pctx, lst);
+        /* R14: launch_sensor_calib_and_bridge() is deferred until AFTER fast core bridges +
+         * spawn_bridge_once() so its <=17s one-shot calibration wait never starves keymint.v1 /
+         * gatekeeper.v1 / fp.v1 / vpu.v1 / audio.v1 / huks_service / bootevent.boot.completed! */
         if (access("/vendor/bin/dijun_sec_fp_bridge", X_OK) == 0) {
             char *const sec_argv[] = {
                 "/vendor/bin/dijun_sec_fp_bridge",
@@ -2793,26 +3036,41 @@ static void launch_stage_workloads(const struct dijun_init_opts *opts, bool *w3_
             };
             (void)spawn_sidecar_daemon(&nlpasp);
         }
-        if (access("/mnt/mali_drv/lib64/egl/libGLES_mali.so", R_OK) == 0 &&
-            (access("/mnt/mali_drv/bin/dijun_mali_cl_daemon", X_OK) == 0 ||
-             access("/vendor/bin/dijun_mali_cl_daemon", X_OK) == 0)) {
-            const char *mcl_bin = (access("/mnt/mali_drv/bin/dijun_mali_cl_daemon", X_OK) == 0)
-                ? "/mnt/mali_drv/bin/dijun_mali_cl_daemon"
-                : "/vendor/bin/dijun_mali_cl_daemon";
-            char *const mcl_argv[] = {
-                (char *)mcl_bin,
-                "--socket", "/dev/unix/socket/dijun/mali_cl.sock",
-                NULL
-            };
-            struct daemon_spec mclsp = {
-                .name = "dijun_mali_cl_daemon",
-                .secon = "u:r:dijun_sidecar_bridge:s0",
-                .uid = 0, .gid = 1000,
-                .caps_mask = (1ull << CAP_SYS_NICE),
-                .pass_sock_fd = -1,
-                .argv = mcl_argv,
-            };
-            (void)spawn_sidecar_daemon(&mclsp);
+        /* baseline-T4: Prefer self-contained /vendor/lib64/mali_hybris/libGLES_mali.so bound RO from
+         * host /vendor EROFS (zero /data/dijun-ext/mali_drv.erofs dependency), with legacy fallback. */
+        {
+            const char *mcl_blob = NULL;
+            if (access("/vendor/lib64/mali_hybris/libGLES_mali.so", R_OK) == 0) {
+                mcl_blob = "/vendor/lib64/mali_hybris/libGLES_mali.so";
+            } else if (access("/mnt/mali_drv/lib64/egl/libGLES_mali.so", R_OK) == 0) {
+                mcl_blob = "/mnt/mali_drv/lib64/egl/libGLES_mali.so";
+            } else if (access("/vendor/lib64/egl/libGLES_mali.so", R_OK) == 0) {
+                mcl_blob = "/vendor/lib64/egl/libGLES_mali.so";
+            }
+            const char *mcl_bin = NULL;
+            if (access("/vendor/bin/dijun_mali_cl_daemon", X_OK) == 0) {
+                mcl_bin = "/vendor/bin/dijun_mali_cl_daemon";
+            } else if (access("/mnt/mali_drv/bin/dijun_mali_cl_daemon", X_OK) == 0) {
+                mcl_bin = "/mnt/mali_drv/bin/dijun_mali_cl_daemon";
+            }
+            if (mcl_blob && mcl_bin) {
+                char *const mcl_argv[] = {
+                    (char *)mcl_bin,
+                    "--socket", "/dev/unix/socket/dijun/mali_cl.sock",
+                    "--blob", (char *)mcl_blob,
+                    NULL
+                };
+                struct daemon_spec mclsp = {
+                    .name = "dijun_mali_cl_daemon",
+                    .secon = "u:r:dijun_sidecar_bridge:s0",
+                    .uid = 0, .gid = 1000,
+                    .caps_mask = (1ull << CAP_SYS_NICE),
+                    .ld_library_path = "/vendor/lib64/mali_hybris:/mnt/mali_drv/lib64:/vendor/lib64:/system/lib64",
+                    .pass_sock_fd = -1,
+                    .argv = mcl_argv,
+                };
+                (void)spawn_sidecar_daemon(&mclsp);
+            }
         }
         /* M7/W4.3 VPU Hantro VCMD/OS4 bridge inside container (tracked for crash log, stale sock cleanup & auto-restart) */
         if (lst && access("/vendor/bin/dijun_vpu_bridge", X_OK) == 0) {
@@ -3001,8 +3259,12 @@ static void on_prop_changed(const char *key, const char *val, void *user) {
         if (st && !st->workloads_started) {
             st->workloads_started = true;
             launch_stage_workloads(st->opts, &st->w3_started, st->pctx, st);
+            st->workloads_done = true;
         }
-        if (st && !st->bridge_started) {
+        /* R15: Guard bridge_started with workloads_done so re-entrant servicemanager.ready
+         * from vndbinder inside launch_suspend_stub_and_wait() NEVER jumps ahead of core
+         * bridges, and defer launch_sensor_calib_and_bridge() strictly to top-level epoll loop! */
+        if (st && st->workloads_done && !st->bridge_started) {
             if (st->w3_started) {
                 /* Give android.hardware.audio.service-aidl time to register IModule/default */
                 usleep(300000);
@@ -3180,6 +3442,7 @@ int main(int argc, char **argv) {
         .pctx = &pctx,
         .bridge_started = false,
         .workloads_started = false,
+        .workloads_done = false,
         .w3_started = false,
         .mdl_started = false,
         .suspend_stub_started = false,
@@ -3215,6 +3478,13 @@ int main(int argc, char **argv) {
     while (!g_stop) {
         struct epoll_event events[8];
         int n = epoll_wait(ep, events, 8, 100);
+        if (n < 0) {
+            if (errno != EINTR) {
+                sc_log("epoll_wait error errno=%d, backing off", errno);
+                usleep(100000);
+            }
+            n = 0;
+        }
         for (int i = 0; i < n; i++) {
             int lfd = events[i].data.fd;
             for (;;) {
@@ -3231,18 +3501,26 @@ int main(int argc, char **argv) {
                 sc_log("SIDECAR_WORKLOAD_FALLBACK_START=1 stage=%d", (int)opts.stage);
                 lst.workloads_started = true;
                 launch_stage_workloads(&opts, &lst.w3_started, &pctx, &lst);
+                lst.workloads_done = true;
                 if (!lst.bridge_started) {
                     if (lst.w3_started) usleep(300000);
                     spawn_bridge_once(&lst);
                 }
             }
-        } else if (!lst.bridge_started) {
+        } else if (!lst.bridge_started && lst.workloads_done) {
             idle_ticks++;
             if (idle_ticks >= 3u) {
                 spawn_bridge_once(&lst);
             }
         }
+        /* R15: Run one-shot sensor calib + sensor_bridge strictly at top-level AFTER all fast
+         * core bridges (audio/keymint/gatekeeper/fp/vpu/cam/ril) are already live! */
+        if (lst.workloads_done && lst.bridge_started && !lst.sensor_bridge_started &&
+            (opts.stage == STAGE_TIER1 || opts.stage == STAGE_TIER2)) {
+            launch_sensor_calib_and_bridge(&pctx, &lst);
+        }
         sync_dynamic_wwan_nodes();
+        sync_dynamic_cam_v4l_nodes();
         maybe_restart_suspend_stub(&lst);
         maybe_launch_mtkfusionrild(&lst);
         maybe_restart_xring_cam_host(&lst);

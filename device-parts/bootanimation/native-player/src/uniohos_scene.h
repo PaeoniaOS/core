@@ -21,10 +21,11 @@ typedef enum {
 typedef struct {
     int   demo_id;       /* 0: yurun, 1: tide, 2: star_wake (locked default) */
     int   palette_id;    /* uniohos_palette_id_t (default: HARMONY) */
-    float speed;         /* default 0.50 */
+    float speed;         /* default 0.65 (Plan C damped-spring cadence) */
     float glow_gain;     /* default 0.00 (pure #000000 OLED) */
     float range_scale;   /* default 0.50 */
     float flash_gain;    /* default 1.00 */
+    float zoom_scale;    /* default 0.74 (74% approved scale on 1440x3200 dijun) */
     int   opt_bounce;    /* default 1 */
     int   opt_caustic;   /* default 1 */
 } uniohos_config_t;
@@ -68,6 +69,7 @@ typedef struct {
 
     float glow_gain;
     float range_scale;
+    float zoom_scale;
     float breath;
 
     int   demo_id;
