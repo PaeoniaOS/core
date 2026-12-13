@@ -2,13 +2,16 @@
 
 # UniOHOS/core
 
+[![CI](https://github.com/UniOHOS/core/actions/workflows/ci.yml/badge.svg)](https://github.com/UniOHOS/core/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/UniOHOS/core?include_prereleases&label=Release)](https://github.com/UniOHOS/core/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563eb)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/tools/core)
+
 **Core OpenHarmony Runtime Framework, `TPIDR_EL0` Hybris GPU Bridge, Bionic Sidecar, Android Container Engine & System Components (R3.5.2)**
 
+> **Official Documentation**: [Core Runtime Guide — UniOHOS Docs Portal](https://uniohos.github.io/docs/tools/core)  
 > **Early Development & Compliance**: UniOHOS is under active development and interfaces may change. Public repositories contain source code, recipes, and documentation only (no proprietary firmware or prebuilt commercial images); see [`LEGAL.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.md) for full compliance and non-affiliation terms.
 
 ---
 
-## Core Subsystems
+## 1. Core Subsystems
 
 Maintaining these five runtime subsystems in one `Apache-2.0` repository keeps shared IPC protocols and core system interfaces synchronized:
 
@@ -22,7 +25,7 @@ Maintaining these five runtime subsystems in one `Apache-2.0` repository keeps s
 
 ---
 
-## Validation Scope & Portability Status
+## 2. Validation Scope & Portability Status
 
 `UniOHOS/core` is organized around cross-platform runtime boundaries, and current hardware testing has been conducted on **Xiaomi 15S Pro (`dijun` / Xiaomi `XRING O1`)**:
 
@@ -31,18 +34,24 @@ Maintaining these five runtime subsystems in one `Apache-2.0` repository keeps s
 
 ---
 
-## Build, Verification & Integration
-
-- **Documentation**: [`UniOHOS/docs`](https://github.com/UniOHOS/docs) (https://uniohos.github.io/docs/)
-- **Graphical Recovery**: [`UniOHOS/recovery`](https://github.com/UniOHOS/recovery)
-- **Reference Silicon Integration**: [`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp) and [`UniOHOS/devices`](https://github.com/UniOHOS/devices)
+## 3. Quick Start (30-Second Host Verification)
 
 ```bash
 python3 scripts/check_hygiene.py
 make -C device-parts/bootanimation/native-player test-cpu
 ```
 
-## License & Compliance
+---
+
+## 4. Upstream & Downstream Ecosystem
+
+- **Official Documentation Portal**: [Core Runtime Reference](https://uniohos.github.io/docs/tools/core) ([`UniOHOS/docs`](https://github.com/UniOHOS/docs))
+- **Graphical Recovery & Build Tooling**: [`UniOHOS/recovery`](https://github.com/UniOHOS/recovery) and [`UniOHOS/builder`](https://github.com/UniOHOS/builder)
+- **Reference Silicon Integration**: [`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp) and [`UniOHOS/devices`](https://github.com/UniOHOS/devices)
+
+---
+
+## 5. License & Compliance
 
 - Licensed under the [Apache License, Version 2.0](LICENSE); see [`CREDITS.md`](CREDITS.md) for upstream attributions.
 - **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`). See [`LEGAL.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.md).

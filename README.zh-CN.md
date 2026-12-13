@@ -2,13 +2,16 @@
 
 # UniOHOS/core
 
+[![CI 状态](https://github.com/UniOHOS/core/actions/workflows/ci.yml/badge.svg)](https://github.com/UniOHOS/core/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/UniOHOS/core?include_prereleases&label=Release)](https://github.com/UniOHOS/core/releases) [![开源许可证: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563eb)](LICENSE) [![官方文档站](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/zh/tools/core)
+
 **UniOHOS 核心运行态框架、`TPIDR_EL0` 双 TLS GPU 跳板、Sidecar 隔离加载器、安卓方案（安卓容器方案）引擎与系统配套组件（R3.5.2）**
 
+> **官方文档专题**：[Core 核心运行态文档 — UniOHOS 文档站](https://uniohos.github.io/docs/zh/tools/core)  
 > **开发阶段与合规说明**：UniOHOS 处于早期迭代阶段，接口与目录结构仍可能调整。公开仓库仅存放开源代码、构建配方与文档，不托管任何闭源固件或商业预编译镜像；完整合规与非官方关联说明见 [`LEGAL.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.zh-CN.md)。
 
 ---
 
-## 核心子目录
+## 1. 核心子目录
 
 将以下五个关联紧密的核心运行态子系统放在同一 `Apache-2.0` 仓库中，便于同步维护 IPC 协议与系统接口：
 
@@ -22,7 +25,7 @@
 
 ---
 
-## 实测范围与通用化现状
+## 2. 实测范围与通用化现状
 
 `UniOHOS/core` 按跨平台运行态边界组织架构，当前真机实测覆盖 **Xiaomi 15S Pro（`dijun` / 小米玄戒 `XRING O1`）**：
 
@@ -31,18 +34,24 @@
 
 ---
 
-## 构建校验与关联仓库
-
-- **文档站**：[`UniOHOS/docs`](https://github.com/UniOHOS/docs)（https://uniohos.github.io/docs/zh/）
-- **通用恢复模式**：[`UniOHOS/recovery`](https://github.com/UniOHOS/recovery)
-- **参考芯片对接**：[`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp) 与 [`UniOHOS/devices`](https://github.com/UniOHOS/devices)
+## 3. 快速上手（30 秒本地自检）
 
 ```bash
 python3 scripts/check_hygiene.py
 make -C device-parts/bootanimation/native-player test-cpu
 ```
 
-## 开源许可证与合规
+---
+
+## 4. 上下游协同与关联仓库
+
+- **官方文档站点**：[Core 核心运行态专题](https://uniohos.github.io/docs/zh/tools/core)（[`UniOHOS/docs`](https://github.com/UniOHOS/docs)）
+- **恢复核心与构建工具**：[`UniOHOS/recovery`](https://github.com/UniOHOS/recovery) 与 [`UniOHOS/builder`](https://github.com/UniOHOS/builder)
+- **参考芯片对接**：[`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp) 与 [`UniOHOS/devices`](https://github.com/UniOHOS/devices)
+
+---
+
+## 5. 开源许可证与合规
 
 - 采用 [Apache License, Version 2.0](LICENSE) 开源发布，上游致谢见 [`CREDITS.zh-CN.md`](CREDITS.zh-CN.md)。
 - **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），详见 [`LEGAL.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
