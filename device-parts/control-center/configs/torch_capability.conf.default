@@ -1,0 +1,5 @@
+# Board-level rear flashlight dual-CCT capability gate (ZERO FABRICATION)
+# Default 0: dual LEDs run matched 50%/50% current share; UI hides CCT slider.
+# Set to 1 ONLY after live CIT check (echo 1 1 vs echo 2 1) proves distinct cool/warm phosphors.
+torch_dual_cct_verified=0
+led_polarity=0

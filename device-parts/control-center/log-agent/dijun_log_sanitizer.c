@@ -1466,7 +1466,7 @@ int dijun_san_format_preview_txt(const dijun_san_stats_t *stats, char *out, size
     size_t pos = 0U;
     int w = snprintf(
         out + pos, cap - pos,
-        "# DijunControl 本地脱敏预览摘要 (100%% 纯本地强制脱敏，绝不含原始明文隐私)\n"
+        "# 设备增强服务 本地脱敏预览摘要 (100%% 纯本地强制脱敏，绝不含原始明文隐私)\n"
         "# 总脱敏命中条数: %llu\n"
         "# 说明: 以下样例均为脱敏处理后的安全文本片段，同时标注命中的规则类别。\n\n",
         (unsigned long long)stats->total_redactions);

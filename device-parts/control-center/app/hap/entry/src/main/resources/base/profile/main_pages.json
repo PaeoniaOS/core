@@ -3,6 +3,8 @@
     "pages/Index",
     "pages/FeedbackLogPage",
     "pages/QuickTile",
-    "pages/InstallSheet"
+    "pages/PowerDialog",
+    "pages/InstallSheet",
+    "pages/AnCoPlanBPage"
   ]
 }

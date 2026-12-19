@@ -10,6 +10,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
 #include <linux/sync_file.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 _Static_assert(sizeof(struct sync_file_info) == 56U, "struct sync_file_info must be 56B");
@@ -126,6 +128,10 @@ struct bionic_AHardwareBuffer {
     void        *oh_nb;
     void        *mapped_ptr;
     size_t       mapped_size;
+    int          mapped_writable;
+    int          mapped_dirty;
+    int          mapped_via_nb;
+    pthread_mutex_t map_lock;
     bionic_native_handle_t *nh;
     /* Keep backing storage sized >= 1 fd + metadata ints */
     uint8_t      nh_storage[sizeof(bionic_native_handle_t) + 20 * sizeof(int)];
@@ -329,6 +335,9 @@ const dijun_ohos_surface_ops_t *dijun_ohos_wsi_get_ops(void) {
 static int32_t normalize_legacy_ohos_fmt(int32_t ohos_fmt) {
     if (ohos_fmt == 1) return DIJUN_OHOS_FMT_RGBA_8888;
     if (ohos_fmt == 2) return DIJUN_OHOS_FMT_RGBX_8888;
+    if (ohos_fmt == 4) return DIJUN_OHOS_FMT_RGB_565;
+    if (ohos_fmt == 43) return DIJUN_OHOS_FMT_RGBA_1010102;
+    if (ohos_fmt == 54) return DIJUN_OHOS_FMT_YCBCR_P010;
     if (ohos_fmt == 0x32315659) return DIJUN_OHOS_FMT_YCRCB_420_P;
     return ohos_fmt;
 }
@@ -491,15 +500,126 @@ int dijun_dpu_d1p_is_mod_supported(int32_t ohos_fmt, uint64_t mod) {
     }
 }
 
-uint64_t dijun_ohos_sanitize_bh_drm_modifier(const dijun_ohos_buffer_handle_t *bh,
-                                             int *out_was_rejected) {
+#define DIJUN_DMTA_V4_MAGIC           0x444D5441U /* 'DMTA' */
+#define DIJUN_DMTA_V4_VERSION         4U
+#define DIJUN_DMTA_V4_FLAG_HAS_MOD_TRAILER (1U << 1)
+#define DIJUN_DMTA_V4_MAX_KEYS        32U
+#define DIJUN_DMTA_V4_ENTRY_ACTIVE    1U
+#define DIJUN_DMTA_V4_ARENA_OFFSET    (32U + DIJUN_DMTA_V4_MAX_KEYS * 12U) /* 416 B */
+#define DIJUN_DMTA_V4_ARENA_SIZE      (4096U - DIJUN_DMTA_V4_ARENA_OFFSET) /* 3680 B */
+#define DIJUN_DMTA_KEY_DIJUN_SLICE_H  0x444A5348U /* 'DJSH' */
+#define DIJUN_DMTA_MOD_TRAILER_MAGIC  0x444D544DU /* 'DMTM' */
+#define DIJUN_DMTA_MOD_TRAILER_VER    1U
+#define DIJUN_DMTA_MOD_TRAILER_SIZE   64U
+#define DIJUN_DMTA_MOD_TRAILER_OFFSET (4096U - DIJUN_DMTA_MOD_TRAILER_SIZE)
+
+static int bh_has_djmd_tag(const dijun_ohos_buffer_handle_t *bh) {
+    if (!bh || bh->reserveFds > 16U || bh->reserveInts < 3U || bh->reserveInts > 64U) {
+        return 0;
+    }
+    uint32_t magic = (uint32_t)bh->reserve[bh->reserveFds];
+    return (magic == DIJUN_BH_RESERVE_MOD_MAGIC || magic == DIJUN_BH_RESERVE_MOD_MAGIC_ALT) ? 1 : 0;
+}
+
+static uint64_t query_fd_byte_size(int fd) {
+    if (fd < 0) return 0ULL;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+        return (uint64_t)st.st_size;
+    }
+    return 0ULL;
+}
+
+static uint32_t dmta_read_le32(const uint8_t *p) {
+    return ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8U) |
+           ((uint32_t)p[2] << 16U) |
+           ((uint32_t)p[3] << 24U);
+}
+
+static uint32_t dmta_crc32_ieee(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint32_t)data[i];
+        for (unsigned b = 0; b < 8U; ++b) {
+            uint32_t mask = (crc & 1U) ? 0xEDB88320U : 0U;
+            crc = (crc >> 1U) ^ mask;
+        }
+    }
+    return ~crc;
+}
+
+static int probe_dmta_v4_modifier_trailer(const dijun_ohos_buffer_handle_t *bh,
+                                          uint64_t *out_mod,
+                                          int *out_corrupt) {
+    if (out_mod) *out_mod = DIJUN_DRM_FORMAT_MOD_LINEAR;
+    if (out_corrupt) *out_corrupt = 0;
+    if (!bh || bh->fd < 0 || bh->width <= 0 || bh->height <= 0 || bh->stride <= 0 || bh->size < 0) {
+        return 0;
+    }
+    uint64_t fd_bytes = query_fd_byte_size(bh->fd);
+    uint64_t raw_cap = (bh->size > 0) ? (uint64_t)(uint32_t)bh->size : fd_bytes;
+    if (raw_cap < 8192ULL || (raw_cap & 4095ULL) != 0ULL || fd_bytes < raw_cap) {
+        return 0;
+    }
+    uint64_t tail_off = raw_cap - 4096ULL;
+    if (tail_off > (uint64_t)INT64_MAX) {
+        return 0;
+    }
+    void *mp = mmap(NULL, 4096U, PROT_READ, MAP_SHARED, bh->fd, (off_t)tail_off);
+    if (mp == MAP_FAILED) {
+        return 0;
+    }
+    const uint32_t *u32 = (const uint32_t *)mp;
+    uint32_t magic = __atomic_load_n(&u32[0], __ATOMIC_ACQUIRE);
+    uint32_t ver = __atomic_load_n(&u32[1], __ATOMIC_ACQUIRE);
+    uint32_t res0 = __atomic_load_n(&u32[6], __ATOMIC_ACQUIRE);
+    if (magic != DIJUN_DMTA_V4_MAGIC || ver != DIJUN_DMTA_V4_VERSION ||
+        (res0 & DIJUN_DMTA_V4_FLAG_HAS_MOD_TRAILER) == 0U) {
+        (void)munmap(mp, 4096U);
+        return 0;
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    uint8_t raw[DIJUN_DMTA_MOD_TRAILER_SIZE];
+    const uint8_t *src = (const uint8_t *)mp + DIJUN_DMTA_MOD_TRAILER_OFFSET;
+    for (size_t i = 0; i < sizeof(raw); ++i) {
+        raw[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+    }
+    (void)munmap(mp, 4096U);
+
+    uint32_t t_magic = dmta_read_le32(raw + 0U);
+    uint32_t t_ver = dmta_read_le32(raw + 4U);
+    uint32_t t_crc = dmta_read_le32(raw + 60U);
+    uint32_t t_w = dmta_read_le32(raw + 20U);
+    uint32_t t_h = dmta_read_le32(raw + 24U);
+    uint32_t t_s = dmta_read_le32(raw + 28U);
+    int32_t t_fmt = (int32_t)dmta_read_le32(raw + 32U);
+    uint32_t t_sz = dmta_read_le32(raw + 36U);
+    uint64_t cand = ((uint64_t)dmta_read_le32(raw + 12U) << 32) | (uint64_t)dmta_read_le32(raw + 8U);
+    if (t_magic != DIJUN_DMTA_MOD_TRAILER_MAGIC || t_ver != DIJUN_DMTA_MOD_TRAILER_VER ||
+        dmta_crc32_ieee(raw, sizeof(raw) - 4U) != t_crc ||
+        t_w != (uint32_t)bh->width || t_h != (uint32_t)bh->height || t_s != (uint32_t)bh->stride ||
+        normalize_legacy_ohos_fmt(t_fmt) != normalize_legacy_ohos_fmt(bh->format) ||
+        (uint64_t)t_sz != raw_cap || cand == DIJUN_DRM_FORMAT_MOD_LINEAR) {
+        if (out_corrupt) *out_corrupt = 1;
+        return 0;
+    }
+    if (out_mod) *out_mod = cand;
+    return 1;
+}
+
+static uint64_t sanitize_bh_drm_modifier_ex(const dijun_ohos_buffer_handle_t *bh,
+                                            int *out_was_rejected,
+                                            int *out_dmta_fail) {
     if (out_was_rejected) *out_was_rejected = 0;
+    if (out_dmta_fail) *out_dmta_fail = 0;
     if (!bh || bh->reserveFds > 16U || bh->reserveInts > 64U) {
         return DIJUN_DRM_FORMAT_MOD_LINEAR;
     }
 
     const int32_t *rints = &bh->reserve[bh->reserveFds];
     int has_cand = 0;
+    int from_dmta = 0;
     uint64_t cand = DIJUN_DRM_FORMAT_MOD_LINEAR;
     if (bh->reserveInts >= 3U &&
         ((uint32_t)rints[0] == DIJUN_BH_RESERVE_MOD_MAGIC ||
@@ -517,6 +637,22 @@ uint64_t dijun_ohos_sanitize_bh_drm_modifier(const dijun_ohos_buffer_handle_t *b
             has_cand = 1;
         }
     }
+    if (!has_cand && !bh_has_djmd_tag(bh) && bh->fd >= 0) {
+        uint64_t dmta_mod = DIJUN_DRM_FORMAT_MOD_LINEAR;
+        int dmta_corrupt = 0;
+        if (probe_dmta_v4_modifier_trailer(bh, &dmta_mod, &dmta_corrupt)) {
+            cand = dmta_mod;
+            has_cand = 1;
+            from_dmta = 1;
+        } else if (dmta_corrupt) {
+            if (out_was_rejected) *out_was_rejected = 1;
+            if (out_dmta_fail) *out_dmta_fail = 1;
+            dijun_trace_logf("WSI_DMTA_MOD_REJECT", bh->format,
+                             "corrupt DMTA modifier trailer fd=%d %dx%d stride=%d fmt=%d",
+                             bh->fd, bh->width, bh->height, bh->stride, bh->format);
+            return DIJUN_DRM_FORMAT_MOD_LINEAR;
+        }
+    }
     if (!has_cand || cand == DIJUN_DRM_FORMAT_MOD_LINEAR) {
         return DIJUN_DRM_FORMAT_MOD_LINEAR;
     }
@@ -524,14 +660,16 @@ uint64_t dijun_ohos_sanitize_bh_drm_modifier(const dijun_ohos_buffer_handle_t *b
         return cand;
     }
     if (out_was_rejected) *out_was_rejected = 1;
+    if (from_dmta && out_dmta_fail) *out_dmta_fail = 1;
     dijun_trace_logf("WSI_MOD_REJECT", bh->format,
                      "rejected non-DPU-D1+ modifier=0x%llx fmt=%d -> fallback LINEAR",
                      (unsigned long long)cand, bh->format);
     return DIJUN_DRM_FORMAT_MOD_LINEAR;
 }
 
-static uint64_t extract_bh_drm_modifier(const dijun_ohos_buffer_handle_t *bh) {
-    return dijun_ohos_sanitize_bh_drm_modifier(bh, NULL);
+uint64_t dijun_ohos_sanitize_bh_drm_modifier(const dijun_ohos_buffer_handle_t *bh,
+                                             int *out_was_rejected) {
+    return sanitize_bh_drm_modifier_ex(bh, out_was_rejected, NULL);
 }
 
 static int is_yuv420_ohos_fmt(int32_t ohos_fmt) {
@@ -589,31 +727,6 @@ static uint32_t extract_explicit_bh_slice_height(const dijun_ohos_buffer_handle_
     return 0U;
 }
 
-static int bh_has_djmd_tag(const dijun_ohos_buffer_handle_t *bh) {
-    if (!bh || bh->reserveFds > 16U || bh->reserveInts < 3U || bh->reserveInts > 64U) {
-        return 0;
-    }
-    uint32_t magic = (uint32_t)bh->reserve[bh->reserveFds];
-    return (magic == DIJUN_BH_RESERVE_MOD_MAGIC || magic == DIJUN_BH_RESERVE_MOD_MAGIC_ALT) ? 1 : 0;
-}
-
-static uint64_t query_fd_byte_size(int fd) {
-    if (fd < 0) return 0ULL;
-    struct stat st;
-    if (fstat(fd, &st) == 0 && st.st_size > 0) {
-        return (uint64_t)st.st_size;
-    }
-    return 0ULL;
-}
-
-#define DIJUN_DMTA_V4_MAGIC           0x444D5441U /* 'DMTA' */
-#define DIJUN_DMTA_V4_VERSION         4U
-#define DIJUN_DMTA_V4_MAX_KEYS        32U
-#define DIJUN_DMTA_V4_ENTRY_ACTIVE    1U
-#define DIJUN_DMTA_V4_ARENA_OFFSET    (32U + DIJUN_DMTA_V4_MAX_KEYS * 12U) /* 416 B */
-#define DIJUN_DMTA_V4_ARENA_SIZE      (4096U - DIJUN_DMTA_V4_ARENA_OFFSET) /* 3680 B */
-#define DIJUN_DMTA_KEY_DIJUN_SLICE_H  0x444A5348U /* 'DJSH' */
-
 /* Zero-side-effect, SIGBUS-safe reader for dijun_buffer_vdi's trailing 4KB 'DMTA' v4 page.
  * Returns 1 if the trailing page carries valid ('DMTA', v4) magic/version (proving buffer
  * originated from dijun_buffer_vdi even when OHOS Surface/BufferQueue IPC strips reserveInts),
@@ -646,6 +759,10 @@ static int probe_dmta_v4_tail_page(int fd,
         return 0;
     }
 
+    uint32_t res0 = __atomic_load_n(&u32[6], __ATOMIC_ACQUIRE);
+    uint32_t eff_arena = (res0 & DIJUN_DMTA_V4_FLAG_HAS_MOD_TRAILER)
+        ? (DIJUN_DMTA_V4_ARENA_SIZE - DIJUN_DMTA_MOD_TRAILER_SIZE)
+        : DIJUN_DMTA_V4_ARENA_SIZE;
     uint32_t parsed_sh = 0U;
     for (int attempt = 0; attempt < 4; ++attempt) {
         uint32_t seq1 = __atomic_load_n(&u32[3], __ATOMIC_ACQUIRE);
@@ -665,7 +782,7 @@ static int probe_dmta_v4_tail_page(int fd,
                 if (e_flg != DIJUN_DMTA_V4_ENTRY_ACTIVE || e_len < 4U) {
                     continue;
                 }
-                if (e_off + e_len > DIJUN_DMTA_V4_ARENA_SIZE) {
+                if (e_off + e_len > eff_arena) {
                     continue;
                 }
                 if (e_key == DIJUN_DMTA_KEY_DIJUN_SLICE_H) {
@@ -732,7 +849,7 @@ static int resolve_yuv_slice_and_alloc_bounds(const dijun_ohos_buffer_handle_t *
         raw_cap = (fd_bytes >= def_sz) ? fd_bytes : def_sz;
     }
     if (raw_cap == 0ULL) {
-        raw_cap = def_sz;
+        raw_cap = (fd_bytes > 0ULL) ? fd_bytes : def_sz;
     }
 
     uint32_t slice_h = (norm_fmt == DIJUN_OHOS_FMT_BLOB) ? 1U : height;
@@ -853,15 +970,24 @@ bionic_AHardwareBuffer_t *dijun_ohos_wrap_native_buffer(void *oh_nb,
     if (!bh || bh->width <= 0 || bh->height <= 0) {
         return NULL;
     }
+    int dmta_fail = 0;
+    uint64_t drm_mod = sanitize_bh_drm_modifier_ex(bh, NULL, &dmta_fail);
+    if (dmta_fail) {
+        return NULL;
+    }
     struct bionic_AHardwareBuffer *ahb =
         (struct bionic_AHardwareBuffer *)calloc(1, sizeof(struct bionic_AHardwareBuffer));
     if (!ahb) return NULL;
+    if (pthread_mutex_init(&ahb->map_lock, NULL) != 0) {
+        free(ahb);
+        return NULL;
+    }
 
     __atomic_store_n(&ahb->refs, 1, __ATOMIC_RELAXED);
     ahb->width = (uint32_t)bh->width;
     ahb->height = (uint32_t)bh->height;
     ahb->layers = 1U;
-    ahb->drm_modifier = extract_bh_drm_modifier(bh);
+    ahb->drm_modifier = drm_mod;
     uint32_t bpp = bytes_per_pixel_ohos(bh->format);
     if (bpp == 0U) bpp = 1U;
 
@@ -902,6 +1028,7 @@ bionic_AHardwareBuffer_t *dijun_ohos_wrap_native_buffer(void *oh_nb,
     uint32_t resolved_alloc = 0U;
     if (resolve_yuv_slice_and_alloc_bounds(bh, stride_bytes, ahb->height, ahb->drm_modifier,
                                            &resolved_sh, &resolved_alloc) != 0) {
+        pthread_mutex_destroy(&ahb->map_lock);
         free(ahb);
         return NULL;
     }
@@ -980,17 +1107,12 @@ static void dijun_ahb_acquire(bionic_AHardwareBuffer_t *ahb) {
     __atomic_fetch_add(&ahb->refs, 1, __ATOMIC_RELAXED);
 }
 
+static int dijun_ahb_unlock(bionic_AHardwareBuffer_t *ahb, int32_t *fence);
+
 static void dijun_ahb_release(bionic_AHardwareBuffer_t *ahb) {
     if (!ahb) return;
     if (__atomic_fetch_sub(&ahb->refs, 1, __ATOMIC_ACQ_REL) == 1) {
-        if (ahb->mapped_ptr && ahb->mapped_ptr != MAP_FAILED) {
-            if (ahb->oh_nb && g_ops.nb_unmap) {
-                g_ops.nb_unmap(ahb->oh_nb);
-            } else {
-                munmap(ahb->mapped_ptr, ahb->mapped_size);
-            }
-            ahb->mapped_ptr = NULL;
-        }
+        (void)dijun_ahb_unlock(ahb, NULL);
         if (ahb->owns_fd && ahb->dmabuf_fd >= 0) {
             close(ahb->dmabuf_fd);
             ahb->dmabuf_fd = -1;
@@ -999,6 +1121,7 @@ static void dijun_ahb_release(bionic_AHardwareBuffer_t *ahb) {
             g_ops.nb_unref(ahb->oh_nb);
             ahb->oh_nb = NULL;
         }
+        pthread_mutex_destroy(&ahb->map_lock);
         free(ahb);
     }
 }
@@ -1091,6 +1214,11 @@ static int dijun_ahb_allocate(const bionic_AHardwareBuffer_Desc_t *desc,
         close(fd);
         return -ENOMEM;
     }
+    if (pthread_mutex_init(&ahb->map_lock, NULL) != 0) {
+        free(ahb);
+        close(fd);
+        return -ENOMEM;
+    }
     __atomic_store_n(&ahb->refs, 1, __ATOMIC_RELAXED);
     ahb->width = desc->width;
     ahb->height = desc->height;
@@ -1133,15 +1261,144 @@ static const bionic_native_handle_t *dijun_ahb_get_native_handle(const bionic_AH
     return ahb ? ahb->nh : NULL;
 }
 
+static int wsi_wait_and_close_acquire_fence(int32_t fence, int timeout_ms, const char *caller) {
+    if (fence < 0) return 0;
+    int ret = 0;
+    int rem_ms = (timeout_ms > 0) ? timeout_ms : 0;
+    struct timespec ts_end;
+    int have_deadline = (clock_gettime(CLOCK_MONOTONIC, &ts_end) == 0);
+    if (have_deadline) {
+        ts_end.tv_sec += rem_ms / 1000;
+        ts_end.tv_nsec += (long)(rem_ms % 1000) * 1000000L;
+        if (ts_end.tv_nsec >= 1000000000L) {
+            ts_end.tv_sec += 1;
+            ts_end.tv_nsec -= 1000000000L;
+        }
+    }
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = fence;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int rc = poll(&pfd, 1, rem_ms);
+        if (rc > 0) {
+            if ((pfd.revents & POLLIN) != 0) {
+                ret = 0;
+            } else {
+                int err = (pfd.revents & POLLNVAL) ? EBADF : EIO;
+                dijun_trace_logf("WSI_FENCE_ERR", err, "%s acquire_fence=%d revents=0x%x",
+                                 caller, fence, (unsigned)pfd.revents);
+                ret = -err;
+            }
+            break;
+        }
+        if (rc == 0) {
+            dijun_trace_logf("WSI_FENCE_TIMEOUT", ETIMEDOUT, "%s acquire_fence=%d timeout=%dms",
+                             caller, fence, timeout_ms);
+            ret = -ETIMEDOUT;
+            break;
+        }
+        if (errno == EINTR) {
+            if (have_deadline) {
+                struct timespec ts_now;
+                if (clock_gettime(CLOCK_MONOTONIC, &ts_now) != 0) {
+                    ret = -ETIMEDOUT;
+                    break;
+                }
+                int64_t diff_ms = ((int64_t)ts_end.tv_sec - (int64_t)ts_now.tv_sec) * 1000LL +
+                                  ((int64_t)ts_end.tv_nsec - (int64_t)ts_now.tv_nsec) / 1000000LL;
+                if (diff_ms <= 0) {
+                    dijun_trace_logf("WSI_FENCE_TIMEOUT", ETIMEDOUT, "%s acquire_fence=%d timeout=%dms",
+                                     caller, fence, timeout_ms);
+                    ret = -ETIMEDOUT;
+                    break;
+                }
+                rem_ms = (int)diff_ms;
+            }
+            continue;
+        }
+        int err = errno;
+        dijun_trace_logf("WSI_FENCE_ERR", err, "%s acquire_fence=%d poll_errno=%d",
+                         caller, fence, err);
+        ret = -err;
+        break;
+    }
+    if (ret != -EBADF) close(fence);
+    return ret;
+}
+
+static void wsi_dmabuf_sync(int fd, uint64_t flags) {
+#ifdef DMA_BUF_IOCTL_SYNC
+    if (fd < 0) return;
+    struct dma_buf_sync sync_arg = { .flags = flags };
+    for (int i = 0; i < 4; ++i) {
+        if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync_arg) == 0 || errno != EINTR) {
+            break;
+        }
+    }
+#else
+    (void)fd;
+    (void)flags;
+#endif
+}
+
 static int dijun_ahb_lock(bionic_AHardwareBuffer_t *ahb, uint64_t usage, int32_t fence,
                           const void *rect, void **out_vaddr) {
     (void)rect;
-    if (fence >= 0) {
-        close(fence);
+    if (!ahb || !out_vaddr) {
+        if (fence >= 0) close(fence);
+        return -EINVAL;
     }
-    if (!ahb || !out_vaddr) return -EINVAL;
+    int frc = wsi_wait_and_close_acquire_fence(fence, 3000, "dijun_ahb_lock");
+    if (frc == -ETIMEDOUT) {
+        return -ETIMEDOUT;
+    }
+    int want_write = (usage & BIONIC_AHB_USAGE_CPU_WRITE_MASK) ? 1 : 0;
+#ifdef DMA_BUF_IOCTL_SYNC
+    uint64_t sync_dir = want_write ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ;
+#else
+    uint64_t sync_dir = 0ULL;
+#endif
+    pthread_mutex_lock(&ahb->map_lock);
     if (ahb->mapped_ptr) {
+        if (!ahb->mapped_via_nb) {
+            int upgraded = 0;
+            if (want_write && !ahb->mapped_writable) {
+                if (ahb->dmabuf_fd < 0 || ahb->mapped_size == 0) {
+                    pthread_mutex_unlock(&ahb->map_lock);
+                    return -EINVAL;
+                }
+                void *nm = mmap(NULL, ahb->mapped_size, PROT_READ | PROT_WRITE, MAP_SHARED, ahb->dmabuf_fd, 0);
+                if (nm == MAP_FAILED) {
+                    int err = errno;
+                    pthread_mutex_unlock(&ahb->map_lock);
+                    return -err;
+                }
+#ifdef DMA_BUF_IOCTL_SYNC
+                wsi_dmabuf_sync(ahb->dmabuf_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+#endif
+                munmap(ahb->mapped_ptr, ahb->mapped_size);
+                ahb->mapped_ptr = nm;
+                ahb->mapped_writable = 1;
+                upgraded = 1;
+            }
+#ifdef DMA_BUF_IOCTL_SYNC
+            if (!upgraded && ahb->dmabuf_fd >= 0) {
+                wsi_dmabuf_sync(ahb->dmabuf_fd,
+                                DMA_BUF_SYNC_END | (ahb->mapped_dirty ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ));
+            }
+#else
+            (void)upgraded;
+#endif
+            if (want_write) ahb->mapped_dirty = 1;
+            if (ahb->dmabuf_fd >= 0) {
+#ifdef DMA_BUF_IOCTL_SYNC
+                wsi_dmabuf_sync(ahb->dmabuf_fd, DMA_BUF_SYNC_START | sync_dir);
+#endif
+            }
+        }
         *out_vaddr = ahb->mapped_ptr;
+        pthread_mutex_unlock(&ahb->map_lock);
         return 0;
     }
     if (ahb->oh_nb && g_ops.nb_map) {
@@ -1149,46 +1406,61 @@ static int dijun_ahb_lock(bionic_AHardwareBuffer_t *ahb, uint64_t usage, int32_t
         if (g_ops.nb_map(ahb->oh_nb, &p) == 0 && p) {
             ahb->mapped_ptr = p;
             ahb->mapped_size = ahb->alloc_size;
+            ahb->mapped_via_nb = 1;
+            ahb->mapped_writable = want_write;
+            ahb->mapped_dirty = want_write;
             *out_vaddr = p;
+            pthread_mutex_unlock(&ahb->map_lock);
             return 0;
         }
     }
-    if (ahb->dmabuf_fd < 0 || ahb->alloc_size == 0) return -EINVAL;
-    int prot = PROT_READ | ((usage & BIONIC_AHB_USAGE_CPU_WRITE_MASK) ? PROT_WRITE : 0);
+    if (ahb->dmabuf_fd < 0 || ahb->alloc_size == 0) {
+        pthread_mutex_unlock(&ahb->map_lock);
+        return -EINVAL;
+    }
+    int prot = PROT_READ | (want_write ? PROT_WRITE : 0);
     void *m = mmap(NULL, ahb->alloc_size, prot, MAP_SHARED, ahb->dmabuf_fd, 0);
     if (m == MAP_FAILED) {
-        return -errno;
+        int err = errno;
+        pthread_mutex_unlock(&ahb->map_lock);
+        return -err;
     }
 #ifdef DMA_BUF_IOCTL_SYNC
-    struct dma_buf_sync sync_arg = {
-        .flags = DMA_BUF_SYNC_START |
-                 ((usage & BIONIC_AHB_USAGE_CPU_WRITE_MASK) ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ)
-    };
-    (void)ioctl(ahb->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_arg);
+    wsi_dmabuf_sync(ahb->dmabuf_fd, DMA_BUF_SYNC_START | sync_dir);
+#else
+    (void)sync_dir;
 #endif
     ahb->mapped_ptr = m;
     ahb->mapped_size = ahb->alloc_size;
+    ahb->mapped_via_nb = 0;
+    ahb->mapped_writable = want_write;
+    ahb->mapped_dirty = want_write;
     *out_vaddr = m;
+    pthread_mutex_unlock(&ahb->map_lock);
     return 0;
 }
 
 static int dijun_ahb_unlock(bionic_AHardwareBuffer_t *ahb, int32_t *fence) {
     if (fence) *fence = -1;
     if (!ahb) return -EINVAL;
+    pthread_mutex_lock(&ahb->map_lock);
     if (ahb->mapped_ptr && ahb->mapped_ptr != MAP_FAILED) {
-        if (ahb->oh_nb && g_ops.nb_unmap) {
+        if (ahb->mapped_via_nb && ahb->oh_nb && g_ops.nb_unmap) {
             g_ops.nb_unmap(ahb->oh_nb);
         } else {
 #ifdef DMA_BUF_IOCTL_SYNC
-            if (ahb->dmabuf_fd >= 0) {
-                struct dma_buf_sync sync_arg = { .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW };
-                (void)ioctl(ahb->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_arg);
-            }
+            wsi_dmabuf_sync(ahb->dmabuf_fd,
+                            DMA_BUF_SYNC_END | (ahb->mapped_dirty ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ));
 #endif
             munmap(ahb->mapped_ptr, ahb->mapped_size);
         }
         ahb->mapped_ptr = NULL;
+        ahb->mapped_size = 0;
+        ahb->mapped_via_nb = 0;
+        ahb->mapped_writable = 0;
+        ahb->mapped_dirty = 0;
     }
+    pthread_mutex_unlock(&ahb->map_lock);
     return 0;
 }
 
@@ -1438,21 +1710,21 @@ static void sync_window_dims(bionic_ANativeWindow_t *w) {
     int32_t nw_w = 0, nw_h = 0;
     if (g_ops.nw_handle_opt(w->oh_nw, DIJUN_OHOS_GET_BUFFER_GEOMETRY, &nw_h, &nw_w) == 0 &&
         nw_w > 0 && nw_h > 0) {
-        w->cached_width = nw_w;
-        w->cached_height = nw_h;
+        __atomic_store_n(&w->cached_width, nw_w, __ATOMIC_RELAXED);
+        __atomic_store_n(&w->cached_height, nw_h, __ATOMIC_RELAXED);
     }
 }
 
 static int32_t dijun_anw_getWidth(bionic_ANativeWindow_t *w) {
     if (!w) return -EINVAL;
     sync_window_dims(w);
-    return w->cached_width;
+    return __atomic_load_n(&w->cached_width, __ATOMIC_RELAXED);
 }
 
 static int32_t dijun_anw_getHeight(bionic_ANativeWindow_t *w) {
     if (!w) return -EINVAL;
     sync_window_dims(w);
-    return w->cached_height;
+    return __atomic_load_n(&w->cached_height, __ATOMIC_RELAXED);
 }
 
 static int32_t dijun_anw_getFormat(bionic_ANativeWindow_t *w) {
@@ -1460,18 +1732,18 @@ static int32_t dijun_anw_getFormat(bionic_ANativeWindow_t *w) {
     if (w->oh_nw && g_ops.nw_handle_opt) {
         int32_t fmt = -1;
         if (g_ops.nw_handle_opt(w->oh_nw, DIJUN_OHOS_GET_FORMAT, &fmt) == 0 && fmt >= 0) {
-            w->cached_format = dijun_fmt_ohos_to_android(fmt);
+            __atomic_store_n(&w->cached_format, dijun_fmt_ohos_to_android(fmt), __ATOMIC_RELAXED);
         }
     }
-    return w->cached_format;
+    return __atomic_load_n(&w->cached_format, __ATOMIC_RELAXED);
 }
 
 static int32_t dijun_anw_setBuffersDimensions(bionic_ANativeWindow_t *w, int32_t width, int32_t height) {
     if (!w) return -EINVAL;
     if (width <= 0) width = 1;
     if (height <= 0) height = 1;
-    w->cached_width = width;
-    w->cached_height = height;
+    __atomic_store_n(&w->cached_width, width, __ATOMIC_RELAXED);
+    __atomic_store_n(&w->cached_height, height, __ATOMIC_RELAXED);
     if (w->oh_nw && g_ops.nw_handle_opt) {
         return g_ops.nw_handle_opt(w->oh_nw, DIJUN_OHOS_SET_BUFFER_GEOMETRY, width, height);
     }
@@ -1480,7 +1752,7 @@ static int32_t dijun_anw_setBuffersDimensions(bionic_ANativeWindow_t *w, int32_t
 
 static int32_t dijun_anw_setBuffersFormat(bionic_ANativeWindow_t *w, int32_t format) {
     if (!w) return -EINVAL;
-    if (format > 0) w->cached_format = format;
+    if (format > 0) __atomic_store_n(&w->cached_format, format, __ATOMIC_RELAXED);
     if (w->oh_nw && g_ops.nw_handle_opt && format > 0) {
         int32_t oh_fmt = dijun_fmt_android_to_ohos(format);
         return g_ops.nw_handle_opt(w->oh_nw, DIJUN_OHOS_SET_FORMAT, oh_fmt);
@@ -1643,13 +1915,20 @@ static int32_t dijun_anw_dequeueBuffer(bionic_ANativeWindow_t *w,
         }
     }
 
-    uint64_t bh_mod = extract_bh_drm_modifier(bh);
+    int dmta_fail = 0;
+    uint64_t bh_mod = sanitize_bh_drm_modifier_ex(bh, NULL, &dmta_fail);
+    if (dmta_fail) {
+        if (fence >= 0) close(fence);
+        if (g_ops.nw_abort_buffer) g_ops.nw_abort_buffer(w->oh_nw, oh_nwb);
+        return -EINVAL;
+    }
+    int32_t norm_bh_fmt = normalize_legacy_ohos_fmt(bh->format);
     pthread_mutex_lock(&w->slot_lock);
     for (size_t i = 0; i < DIJUN_ANW_MAX_SLOTS; ++i) {
         struct bionic_ANativeWindowBuffer *cached = w->slot_nwb[i];
         if (cached && w->slot_oh_nwb[i] == oh_nwb &&
             cached->width == bh->width && cached->height == bh->height &&
-            cached->ohos_format == bh->format && cached->ahb != NULL &&
+            cached->ohos_format == norm_bh_fmt && cached->ahb != NULL &&
             cached->ahb->drm_modifier == bh_mod &&
             (bh->size <= 0 || cached->alloc_size >= (uint32_t)bh->size) &&
             (bh->stride <= 0 || (uint32_t)bh->stride == cached->ahb->stride_bytes ||
@@ -1987,6 +2266,9 @@ typedef struct imported_nh {
     int                    data[32];
     dijun_shim_buffer_meta_t meta;
     void                  *mapped;
+    int                    mapped_writable;
+    int                    mapped_dirty;
+    pthread_mutex_t        map_lock;
 } imported_nh_t;
 
 int dijun_ohos_import_handle(const bionic_native_handle_t *raw_nh, void **out_imported) {
@@ -1995,6 +2277,10 @@ int dijun_ohos_import_handle(const bionic_native_handle_t *raw_nh, void **out_im
     if (total < 0 || total > 32) return -EINVAL;
     imported_nh_t *imp = (imported_nh_t *)calloc(1, sizeof(*imp));
     if (!imp) return -ENOMEM;
+    if (pthread_mutex_init(&imp->map_lock, NULL) != 0) {
+        free(imp);
+        return -ENOMEM;
+    }
     imp->nh_hdr = *raw_nh;
     for (int i = 0; i < total; ++i) {
         if (i < raw_nh->numFds && raw_nh->data[i] >= 0) {
@@ -2011,16 +2297,14 @@ int dijun_ohos_import_handle(const bionic_native_handle_t *raw_nh, void **out_im
 int dijun_ohos_free_handle(void *imported) {
     imported_nh_t *imp = (imported_nh_t *)imported;
     if (!imp) return -EINVAL;
-    if (imp->mapped && imp->mapped != MAP_FAILED && imp->meta.allocation_size > 0) {
-        munmap(imp->mapped, (size_t)imp->meta.allocation_size);
-        imp->mapped = NULL;
-    }
+    (void)dijun_ohos_unlock_handle(imp, NULL);
     for (int i = 0; i < imp->nh_hdr.numFds && i < 32; ++i) {
         if (imp->data[i] >= 0) {
             close(imp->data[i]);
             imp->data[i] = -1;
         }
     }
+    pthread_mutex_destroy(&imp->map_lock);
     free(imp);
     return 0;
 }
@@ -2029,21 +2313,78 @@ int dijun_ohos_lock_handle(void *imported, uint64_t cpu_usage,
                            int32_t left, int32_t top, int32_t right, int32_t bottom,
                            int32_t acquire_fence, void **out_vaddr) {
     (void)left; (void)top; (void)right; (void)bottom;
-    if (acquire_fence >= 0) close(acquire_fence);
     imported_nh_t *imp = (imported_nh_t *)imported;
-    if (!imp || !out_vaddr) return -EINVAL;
-    if (imp->mapped) {
-        *out_vaddr = imp->mapped;
-        return 0;
+    if (!imp || !out_vaddr) {
+        if (acquire_fence >= 0) close(acquire_fence);
+        return -EINVAL;
+    }
+    int frc = wsi_wait_and_close_acquire_fence(acquire_fence, 3000, "dijun_ohos_lock_handle");
+    if (frc == -ETIMEDOUT) {
+        return -ETIMEDOUT;
     }
     int fd = (imp->nh_hdr.numFds > 0) ? imp->data[0] : -1;
+    int want_write = (cpu_usage & BIONIC_AHB_USAGE_CPU_WRITE_MASK) ? 1 : 0;
+#ifdef DMA_BUF_IOCTL_SYNC
+    uint64_t sync_dir = want_write ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ;
+#endif
+    pthread_mutex_lock(&imp->map_lock);
+    if (imp->mapped) {
+        int upgraded = 0;
+        if (want_write && !imp->mapped_writable) {
+            size_t sz = (size_t)imp->meta.allocation_size;
+            if (fd < 0 || sz == 0) {
+                pthread_mutex_unlock(&imp->map_lock);
+                return -EINVAL;
+            }
+            void *np = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (np == MAP_FAILED) {
+                int err = errno;
+                pthread_mutex_unlock(&imp->map_lock);
+                return -err;
+            }
+#ifdef DMA_BUF_IOCTL_SYNC
+            wsi_dmabuf_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+#endif
+            munmap(imp->mapped, sz);
+            imp->mapped = np;
+            imp->mapped_writable = 1;
+            upgraded = 1;
+        }
+#ifdef DMA_BUF_IOCTL_SYNC
+        if (!upgraded && fd >= 0) {
+            wsi_dmabuf_sync(fd, DMA_BUF_SYNC_END | (imp->mapped_dirty ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ));
+        }
+#else
+        (void)upgraded;
+#endif
+        if (want_write) imp->mapped_dirty = 1;
+#ifdef DMA_BUF_IOCTL_SYNC
+        wsi_dmabuf_sync(fd, DMA_BUF_SYNC_START | sync_dir);
+#endif
+        *out_vaddr = imp->mapped;
+        pthread_mutex_unlock(&imp->map_lock);
+        return 0;
+    }
     size_t sz = (size_t)imp->meta.allocation_size;
-    if (fd < 0 || sz == 0) return -EINVAL;
-    int prot = PROT_READ | ((cpu_usage & BIONIC_AHB_USAGE_CPU_WRITE_MASK) ? PROT_WRITE : 0);
+    if (fd < 0 || sz == 0) {
+        pthread_mutex_unlock(&imp->map_lock);
+        return -EINVAL;
+    }
+    int prot = PROT_READ | (want_write ? PROT_WRITE : 0);
     void *p = mmap(NULL, sz, prot, MAP_SHARED, fd, 0);
-    if (p == MAP_FAILED) return -errno;
+    if (p == MAP_FAILED) {
+        int err = errno;
+        pthread_mutex_unlock(&imp->map_lock);
+        return -err;
+    }
+#ifdef DMA_BUF_IOCTL_SYNC
+    wsi_dmabuf_sync(fd, DMA_BUF_SYNC_START | sync_dir);
+#endif
     imp->mapped = p;
+    imp->mapped_writable = want_write;
+    imp->mapped_dirty = want_write;
     *out_vaddr = p;
+    pthread_mutex_unlock(&imp->map_lock);
     return 0;
 }
 
@@ -2051,10 +2392,18 @@ int dijun_ohos_unlock_handle(void *imported, int32_t *out_release_fence) {
     if (out_release_fence) *out_release_fence = -1;
     imported_nh_t *imp = (imported_nh_t *)imported;
     if (!imp) return -EINVAL;
+    pthread_mutex_lock(&imp->map_lock);
     if (imp->mapped && imp->mapped != MAP_FAILED && imp->meta.allocation_size > 0) {
+#ifdef DMA_BUF_IOCTL_SYNC
+        int fd = (imp->nh_hdr.numFds > 0) ? imp->data[0] : -1;
+        wsi_dmabuf_sync(fd, DMA_BUF_SYNC_END | (imp->mapped_dirty ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ));
+#endif
         munmap(imp->mapped, (size_t)imp->meta.allocation_size);
         imp->mapped = NULL;
+        imp->mapped_writable = 0;
+        imp->mapped_dirty = 0;
     }
+    pthread_mutex_unlock(&imp->map_lock);
     return 0;
 }
 

@@ -43,4 +43,15 @@ int cms_verify_detached_signed_data(const uint8_t *cms_der, size_t cms_len,
                                     const uint8_t *detached_content, size_t detached_len,
                                     const x509_cert_info_t *trusted_root);
 
+/* Verify DER CMS SignedData for commercial HAP/HSP pre-inspection:
+ * - P-256 leaf certs: full ECDSA P-256 signature verification (*out_crypto_verified = 1).
+ * - P-384 (secp384r1) leaf certs (e.g. Huawei system HSPs): strict DER CMS + X.509
+ *   SPKI curve check + SHA-256 signedAttrs messageDigest verification + DER ECDSA
+ *   signature syntax check (*out_crypto_verified = 0); caller must still verify the
+ *   full-archive HAP Merkle digest and rely on OHOS BMS/installs for root-CA trust.
+ */
+int cms_verify_commercial_signed_data(const uint8_t *cms_der, size_t cms_len,
+                                      int *out_crypto_verified,
+                                      uint8_t **content_out, size_t *content_len_out);
+
 #endif /* DIJUN_CMS_PKCS7_H */

@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 struct prop_area_hdr {
@@ -427,44 +429,111 @@ int dijun_prop_open_sockets(struct dijun_prop_ctx *ctx,
     return 0;
 }
 
-static int recv_exact(int fd, void *buf, size_t len) {
+#define DIJUN_PROP_CLIENT_TIMEOUT_MS 100ULL
+
+static uint64_t prop_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int recv_exact_bounded(int fd, void *buf, size_t len, uint64_t deadline_ms) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
     while (got < len) {
-        ssize_t n = recv(fd, p + got, len - got, 0);
-        if (n < 0) {
+        ssize_t n = recv(fd, p + got, len - got, MSG_DONTWAIT);
+        if (n > 0) {
+            got += (size_t)n;
+            continue;
+        }
+        if (n == 0) return -ECONNRESET;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            return -errno;
+        }
+        uint64_t now = prop_mono_ms();
+        if (now >= deadline_ms) {
+            return -ETIMEDOUT;
+        }
+        int rem_ms = (int)((deadline_ms - now > 1000ULL) ? 1000ULL : (deadline_ms - now));
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, rem_ms);
+        if (prc == 0) return -ETIMEDOUT;
+        if (prc < 0) {
             if (errno == EINTR) continue;
             return -errno;
         }
-        if (n == 0) return -ECONNRESET;
-        got += (size_t)n;
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+            return -EIO;
+        }
+        if ((pfd.revents & POLLHUP) != 0 && (pfd.revents & POLLIN) == 0) {
+            return -ECONNRESET;
+        }
     }
     return 0;
+}
+
+static void send_status_bounded(int fd, int32_t status, uint64_t deadline_ms) {
+    const uint8_t *p = (const uint8_t *)&status;
+    size_t sent = 0;
+    while (sent < sizeof(status)) {
+        ssize_t n = send(fd, p + sent, sizeof(status) - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            uint64_t now = prop_mono_ms();
+            if (now >= deadline_ms) break;
+            int rem_ms = (int)((deadline_ms - now > 20ULL) ? 20ULL : (deadline_ms - now));
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            if (poll(&pfd, 1, rem_ms) <= 0) break;
+            continue;
+        }
+        break;
+    }
 }
 
 int dijun_prop_handle_client(struct dijun_prop_ctx *ctx, int client_fd,
                              void (*on_change)(const char *key, const char *val, void *user),
                              void *user) {
+    if (!ctx || client_fd < 0) return -EINVAL;
+    int fl = fcntl(client_fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK) == 0) {
+        (void)fcntl(client_fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    uint64_t deadline_ms = prop_mono_ms() + DIJUN_PROP_CLIENT_TIMEOUT_MS;
+
     uint32_t cmd = 0;
-    int rc = recv_exact(client_fd, &cmd, sizeof(cmd));
+    int rc = recv_exact_bounded(client_fd, &cmd, sizeof(cmd), deadline_ms);
     if (rc != 0) return rc;
 
     if (cmd == DIJUN_PROP_MSG_SETPROP2) {
         uint32_t nlen = 0, vlen = 0;
-        if (recv_exact(client_fd, &nlen, sizeof(nlen)) != 0 || nlen == 0 || nlen > 512)
-            return -EPROTO;
+        rc = recv_exact_bounded(client_fd, &nlen, sizeof(nlen), deadline_ms);
+        if (rc != 0) return rc;
+        if (nlen == 0 || nlen > 512) return -EPROTO;
         char name[516];
-        if (recv_exact(client_fd, name, nlen) != 0) return -EPROTO;
+        rc = recv_exact_bounded(client_fd, name, nlen, deadline_ms);
+        if (rc != 0) return rc;
         name[nlen] = '\0';
 
-        if (recv_exact(client_fd, &vlen, sizeof(vlen)) != 0 || vlen > 1024)
-            return -EPROTO;
+        rc = recv_exact_bounded(client_fd, &vlen, sizeof(vlen), deadline_ms);
+        if (rc != 0) return rc;
+        if (vlen > 1024) return -EPROTO;
         char val[1028];
-        if (vlen > 0 && recv_exact(client_fd, val, vlen) != 0) return -EPROTO;
+        if (vlen > 0) {
+            rc = recv_exact_bounded(client_fd, val, vlen, deadline_ms);
+            if (rc != 0) return rc;
+        }
         val[vlen] = '\0';
 
         int32_t status = (dijun_prop_set(ctx, name, val) == 0) ? DIJUN_PROP_SUCCESS : 0x18;
-        (void)send(client_fd, &status, sizeof(status), MSG_NOSIGNAL);
+        send_status_bounded(client_fd, status, deadline_ms);
         if (status == DIJUN_PROP_SUCCESS && on_change) on_change(name, val, user);
         return 0;
     } else if (cmd == DIJUN_PROP_MSG_SETPROP) {
@@ -472,7 +541,8 @@ int dijun_prop_handle_client(struct dijun_prop_ctx *ctx, int client_fd,
             char name[32];
             char val[92];
         } legacy;
-        if (recv_exact(client_fd, &legacy, sizeof(legacy)) != 0) return -EPROTO;
+        rc = recv_exact_bounded(client_fd, &legacy, sizeof(legacy), deadline_ms);
+        if (rc != 0) return rc;
         legacy.name[31] = '\0';
         legacy.val[91] = '\0';
         if (dijun_prop_set(ctx, legacy.name, legacy.val) == 0 && on_change)

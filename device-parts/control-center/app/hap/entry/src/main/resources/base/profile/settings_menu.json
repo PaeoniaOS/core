@@ -1,30 +1,94 @@
 {
   "menus": [
     {
-      "key": "dijun_xring_advanced_settings",
-      "parentKey": "system_and_updates",
+      "key": "dijun_section_battery",
+      "parentKey": "battery",
+      "section": "battery",
       "menuType": "EntryMenu",
       "showCondition": "true",
-      "titleResource": "EntryAbility_label",
+      "titleResource": "SectionBattery_label",
       "iconResource": "app_icon",
-      "summaryResource": "EntryAbility_summary",
-      "stateDbKey": "",
-      "stateDefault": "",
-      "switchDbKey": "",
-      "switchDefault": ""
+      "summaryResource": "SectionBattery_summary"
+    },
+    {
+      "key": "dijun_section_audio_haptics",
+      "parentKey": "volume_settings",
+      "section": "audio_haptics",
+      "menuType": "EntryMenu",
+      "showCondition": "true",
+      "titleResource": "SectionAudioHaptics_label",
+      "iconResource": "app_icon",
+      "summaryResource": "SectionAudioHaptics_summary"
+    },
+    {
+      "key": "dijun_section_touch_assist",
+      "parentKey": "accessibility_feature",
+      "section": "touch_assist",
+      "menuType": "EntryMenu",
+      "showCondition": "true",
+      "titleResource": "SectionTouchAssist_label",
+      "iconResource": "app_icon",
+      "summaryResource": "SectionTouchAssist_summary"
+    },
+    {
+      "key": "dijun_section_privacy_purify",
+      "parentKey": "privacy_settings",
+      "section": "privacy_purify",
+      "menuType": "EntryMenu",
+      "showCondition": "true",
+      "titleResource": "SectionPrivacyPurify_label",
+      "iconResource": "app_icon",
+      "summaryResource": "SectionPrivacyPurify_summary"
+    },
+    {
+      "key": "dijun_section_android_compat",
+      "parentKey": "application_and_service_settings",
+      "section": "android_compat",
+      "menuType": "EntryMenu",
+      "showCondition": "true",
+      "titleResource": "SectionAndroidCompat_label",
+      "iconResource": "app_icon",
+      "summaryResource": "SectionAndroidCompat_summary"
+    },
+    {
+      "key": "uniohos_device_services_system_tools",
+      "parentKey": "system_and_updates",
+      "section": "system_tools",
+      "menuType": "EntryMenu",
+      "showCondition": "true",
+      "titleResource": "SectionSystemTools_label",
+      "iconResource": "app_icon",
+      "summaryResource": "SectionSystemTools_summary"
+    },
+    {
+      "key": "dijun_dev_advanced_reboot",
+      "parentKey": "developer_options_settings",
+      "section": "system_tools",
+      "menuType": "EntryMenu",
+      "showCondition": "true",
+      "titleResource": "PowerDialog_label",
+      "iconResource": "app_icon",
+      "summaryResource": "PowerDialog_desc"
     },
     {
       "key": "dijun_feedback_and_logs",
-      "parentKey": "dijun_xring_advanced_settings",
+      "parentKey": "system_and_updates",
+      "section": "system_tools",
       "menuType": "EntryMenu",
       "showCondition": "true",
       "titleResource": "FeedbackLog_label",
       "iconResource": "app_icon",
-      "summaryResource": "FeedbackLog_summary",
-      "stateDbKey": "",
-      "stateDefault": "",
-      "switchDbKey": "",
-      "switchDefault": ""
+      "summaryResource": "FeedbackLog_summary"
+    },
+    {
+      "key": "dijun_anco_planb",
+      "parentKey": "application_and_service_settings",
+      "section": "android_compat",
+      "menuType": "EntryMenu",
+      "showCondition": "true",
+      "titleResource": "AnCoPlanB_label",
+      "iconResource": "app_icon",
+      "summaryResource": "AnCoPlanB_summary"
     }
   ]
 }

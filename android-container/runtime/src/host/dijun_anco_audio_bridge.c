@@ -827,7 +827,23 @@ int main(int argc, char **argv, char **envp) {
             int mfd = -1, efd = -1;
             if (w45_audio_recv_ctrl(cfd, &msg, &mfd, &efd) != ANCO_OK) {
                 if (cslot == ring_owner_slot) {
+                    /* Prev-3 P1-09: stop callbacks & immediately release renderer, capturer, ring mmap, shm_fd & evt_fd */
                     ohaudio_capturer_close(&ohaud);
+                    ohaudio_renderer_close_only(&ohaud);
+                    ohaud.ring = NULL;
+                    if (shm_ring) {
+                        munmap(shm_ring, sizeof(*shm_ring));
+                        shm_ring = NULL;
+                    }
+                    if (shm_fd >= 0) {
+                        close(shm_fd);
+                        shm_fd = -1;
+                    }
+                    if (evt_fd >= 0) {
+                        close(evt_fd);
+                        evt_fd = -1;
+                    }
+                    evt_idx = -1;
                     ring_owner_slot = -1;
                     (void)w45_write_file_atomic(state_path, "0\n", 2, 0644);
                 }
@@ -848,9 +864,11 @@ int main(int argc, char **argv, char **envp) {
             if (msg.cmd == W45_AUDIO_CMD_REGISTER_RING && mfd >= 0 && efd >= 0) {
                 ohaudio_capturer_close(&ohaud);
                 ohaudio_renderer_close_only(&ohaud);
+                ohaud.ring = NULL;
                 if (shm_ring) { munmap(shm_ring, sizeof(*shm_ring)); shm_ring = NULL; }
-                if (shm_fd >= 0) close(shm_fd);
-                if (evt_fd >= 0) close(evt_fd);
+                if (shm_fd >= 0) { close(shm_fd); shm_fd = -1; }
+                if (evt_fd >= 0) { close(evt_fd); evt_fd = -1; }
+                evt_idx = -1;
                 shm_fd = mfd;
                 evt_fd = efd;
                 ring_owner_slot = cslot;
@@ -862,6 +880,10 @@ int main(int argc, char **argv, char **envp) {
                                       ((msg.stream_usage > 0u) ? msg.stream_usage : 1u);
                     (void)ohaudio_try_open(&ohaud, shm_ring, open_u, ime_sock_path);
                     (void)w45_write_file_atomic(state_path, "1\n", 2, 0644);
+                } else {
+                    close(shm_fd); shm_fd = -1;
+                    close(evt_fd); evt_fd = -1;
+                    ring_owner_slot = -1;
                 }
             } else {
                 if (mfd >= 0) close(mfd);

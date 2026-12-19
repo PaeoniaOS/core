@@ -757,12 +757,16 @@ const char *dijun_router_engine_name(dijun_gpu_engine_t eng) {
 }
 
 /* =========================================================================
- * VkSemaphore 1024-slot open-addressing + 16-bucket fine-grained state ledger
- * Prevents hangs when OHOS apps export an unsubmitted binary semaphore fd.
+ * VkSemaphore zero-eviction growing open-addressing + 64-bucket state ledger
+ * Inline 64 * 64 = 4096 baseline slots (zero heap allocation for typical
+ * workloads); dynamically doubles per bucket on load >= 70% (rehashes in
+ * place when dominated by tombstones). Never evicts live entries and never
+ * synthesizes eventfd(1) for untracked or non-exportable semaphores.
  * ========================================================================= */
 
-#define SEM_LEDGER_BUCKETS 16U
-#define SEM_BUCKET_SLOTS   64U /* 16 * 64 = 1024 total slots */
+#define SEM_LEDGER_BUCKETS      64U
+#define SEM_BUCKET_INLINE_SLOTS 64U /* 64 * 64 = 4096 inline baseline slots */
+#define SEM_BUCKET_MAX_SLOTS    (1U << 20)
 
 enum sem_slot_tag {
     SEM_SLOT_EMPTY     = 0,
@@ -778,20 +782,21 @@ typedef struct sem_ledger_slot {
 } sem_ledger_slot_t;
 
 typedef struct sem_ledger_bucket {
-    pthread_mutex_t   lock;
-    sem_ledger_slot_t slots[SEM_BUCKET_SLOTS];
+    pthread_mutex_t    lock;
+    sem_ledger_slot_t *slots; /* NULL -> use inline_slots */
+    uint32_t           cap;   /* 0 -> SEM_BUCKET_INLINE_SLOTS */
+    uint32_t           live;
+    uint32_t           tombstones;
+    sem_ledger_slot_t  inline_slots[SEM_BUCKET_INLINE_SLOTS];
 } sem_ledger_bucket_t;
 
+#define SEM_B1 { PTHREAD_MUTEX_INITIALIZER, NULL, 0U, 0U, 0U, {{0}} }
+#define SEM_B8 SEM_B1, SEM_B1, SEM_B1, SEM_B1, SEM_B1, SEM_B1, SEM_B1, SEM_B1
 static sem_ledger_bucket_t g_sem_buckets[SEM_LEDGER_BUCKETS] = {
-    { PTHREAD_MUTEX_INITIALIZER, {{0}} }, { PTHREAD_MUTEX_INITIALIZER, {{0}} },
-    { PTHREAD_MUTEX_INITIALIZER, {{0}} }, { PTHREAD_MUTEX_INITIALIZER, {{0}} },
-    { PTHREAD_MUTEX_INITIALIZER, {{0}} }, { PTHREAD_MUTEX_INITIALIZER, {{0}} },
-    { PTHREAD_MUTEX_INITIALIZER, {{0}} }, { PTHREAD_MUTEX_INITIALIZER, {{0}} },
-    { PTHREAD_MUTEX_INITIALIZER, {{0}} }, { PTHREAD_MUTEX_INITIALIZER, {{0}} },
-    { PTHREAD_MUTEX_INITIALIZER, {{0}} }, { PTHREAD_MUTEX_INITIALIZER, {{0}} },
-    { PTHREAD_MUTEX_INITIALIZER, {{0}} }, { PTHREAD_MUTEX_INITIALIZER, {{0}} },
-    { PTHREAD_MUTEX_INITIALIZER, {{0}} }, { PTHREAD_MUTEX_INITIALIZER, {{0}} },
+    SEM_B8, SEM_B8, SEM_B8, SEM_B8, SEM_B8, SEM_B8, SEM_B8, SEM_B8,
 };
+#undef SEM_B8
+#undef SEM_B1
 
 static inline uint64_t sem_mix64(uint64_t h) {
     h ^= h >> 33;
@@ -800,24 +805,96 @@ static inline uint64_t sem_mix64(uint64_t h) {
     return h;
 }
 
-static sem_ledger_slot_t *bucket_find_unlocked(sem_ledger_bucket_t *b, uint64_t h, uint32_t start) {
-    for (uint32_t step = 0; step < SEM_BUCKET_SLOTS; ++step) {
-        uint32_t idx = (start + step) & (SEM_BUCKET_SLOTS - 1U);
-        uint8_t tag = b->slots[idx].tag;
+static inline sem_ledger_slot_t *bucket_storage(sem_ledger_bucket_t *b, uint32_t *out_cap) {
+    if (b->slots != NULL && b->cap >= SEM_BUCKET_INLINE_SLOTS) {
+        *out_cap = b->cap;
+        return b->slots;
+    }
+    *out_cap = SEM_BUCKET_INLINE_SLOTS;
+    return b->inline_slots;
+}
+
+static sem_ledger_slot_t *bucket_find_unlocked(sem_ledger_bucket_t *b, uint64_t h, uint64_t hv) {
+    uint32_t cap = 0U;
+    sem_ledger_slot_t *arr = bucket_storage(b, &cap);
+    uint32_t start = (uint32_t)((hv >> 6) & (cap - 1U));
+    for (uint32_t step = 0; step < cap; ++step) {
+        uint32_t idx = (start + step) & (cap - 1U);
+        uint8_t tag = arr[idx].tag;
         if (tag == SEM_SLOT_EMPTY) {
             return NULL;
         }
-        if (tag == SEM_SLOT_OCCUPIED && b->slots[idx].handle == h) {
-            return &b->slots[idx];
+        if (tag == SEM_SLOT_OCCUPIED && arr[idx].handle == h) {
+            return &arr[idx];
         }
     }
     return NULL;
 }
 
+static int bucket_rehash_unlocked(sem_ledger_bucket_t *b) {
+    uint32_t old_cap = 0U;
+    sem_ledger_slot_t *old_arr = bucket_storage(b, &old_cap);
+    uint32_t new_cap = (b->live * 10U < old_cap * 4U) ? old_cap : (old_cap * 2U);
+    if (new_cap < SEM_BUCKET_INLINE_SLOTS) new_cap = SEM_BUCKET_INLINE_SLOTS;
+    if (new_cap > SEM_BUCKET_MAX_SLOTS) new_cap = SEM_BUCKET_MAX_SLOTS;
+    if (new_cap == old_cap && b->tombstones == 0U) {
+        return 0;
+    }
+
+    if (new_cap == SEM_BUCKET_INLINE_SLOTS && b->slots == NULL) {
+        sem_ledger_slot_t tmp[SEM_BUCKET_INLINE_SLOTS];
+        memcpy(tmp, b->inline_slots, sizeof(tmp));
+        memset(b->inline_slots, 0, sizeof(b->inline_slots));
+        for (uint32_t i = 0; i < SEM_BUCKET_INLINE_SLOTS; ++i) {
+            if (tmp[i].tag != SEM_SLOT_OCCUPIED) continue;
+            uint32_t start = (uint32_t)((sem_mix64(tmp[i].handle) >> 6) & (SEM_BUCKET_INLINE_SLOTS - 1U));
+            for (uint32_t step = 0; step < SEM_BUCKET_INLINE_SLOTS; ++step) {
+                uint32_t idx = (start + step) & (SEM_BUCKET_INLINE_SLOTS - 1U);
+                if (b->inline_slots[idx].tag == SEM_SLOT_EMPTY) {
+                    b->inline_slots[idx] = tmp[i];
+                    break;
+                }
+            }
+        }
+        b->tombstones = 0U;
+        return 0;
+    }
+
+    sem_ledger_slot_t *new_arr = (sem_ledger_slot_t *)calloc(new_cap, sizeof(sem_ledger_slot_t));
+    if (!new_arr) {
+        return -ENOMEM;
+    }
+    for (uint32_t i = 0; i < old_cap; ++i) {
+        if (old_arr[i].tag != SEM_SLOT_OCCUPIED) continue;
+        uint32_t start = (uint32_t)((sem_mix64(old_arr[i].handle) >> 6) & (new_cap - 1U));
+        for (uint32_t step = 0; step < new_cap; ++step) {
+            uint32_t idx = (start + step) & (new_cap - 1U);
+            if (new_arr[idx].tag == SEM_SLOT_EMPTY) {
+                new_arr[idx] = old_arr[i];
+                break;
+            }
+        }
+    }
+    if (b->slots != NULL) {
+        free(b->slots);
+    }
+    b->slots = new_arr;
+    b->cap = new_cap;
+    b->tombstones = 0U;
+    return 0;
+}
+
 void dijun_sem_ledger_reset_all(void) {
     for (size_t i = 0; i < SEM_LEDGER_BUCKETS; ++i) {
         pthread_mutex_lock(&g_sem_buckets[i].lock);
-        memset(g_sem_buckets[i].slots, 0, sizeof(g_sem_buckets[i].slots));
+        if (g_sem_buckets[i].slots != NULL) {
+            free(g_sem_buckets[i].slots);
+            g_sem_buckets[i].slots = NULL;
+        }
+        g_sem_buckets[i].cap = 0U;
+        g_sem_buckets[i].live = 0U;
+        g_sem_buckets[i].tombstones = 0U;
+        memset(g_sem_buckets[i].inline_slots, 0, sizeof(g_sem_buckets[i].inline_slots));
         pthread_mutex_unlock(&g_sem_buckets[i].lock);
     }
 }
@@ -825,50 +902,66 @@ void dijun_sem_ledger_reset_all(void) {
 void dijun_sem_ledger_track_create(uint64_t sem_handle, int exportable_sync_fd) {
     if (sem_handle == 0ULL) return;
     uint64_t hv = sem_mix64(sem_handle);
-    uint32_t bidx = (uint32_t)(hv & (SEM_LEDGER_BUCKETS - 1U));
-    uint32_t start = (uint32_t)((hv >> 4) & (SEM_BUCKET_SLOTS - 1U));
-    sem_ledger_bucket_t *b = &g_sem_buckets[bidx];
+    sem_ledger_bucket_t *b = &g_sem_buckets[(uint32_t)(hv & (SEM_LEDGER_BUCKETS - 1U))];
 
     pthread_mutex_lock(&b->lock);
-    int free_idx = -1;
-    for (uint32_t step = 0; step < SEM_BUCKET_SLOTS; ++step) {
-        uint32_t idx = (start + step) & (SEM_BUCKET_SLOTS - 1U);
-        uint8_t tag = b->slots[idx].tag;
-        if (tag == SEM_SLOT_OCCUPIED && b->slots[idx].handle == sem_handle) {
-            b->slots[idx].state = DIJUN_SEM_RESET;
-            b->slots[idx].exportable = exportable_sync_fd ? 1 : 0;
+    sem_ledger_slot_t *existing = bucket_find_unlocked(b, sem_handle, hv);
+    if (existing) {
+        existing->state = DIJUN_SEM_RESET;
+        existing->exportable = exportable_sync_fd ? 1 : 0;
+        pthread_mutex_unlock(&b->lock);
+        return;
+    }
+
+    uint32_t cap = 0U;
+    (void)bucket_storage(b, &cap);
+    if ((uint64_t)(b->live + b->tombstones + 1U) * 10ULL >= (uint64_t)cap * 7ULL) {
+        if (bucket_rehash_unlocked(b) != 0) {
+            dijun_trace_logf("SEM_LEDGER_OOM", -ENOMEM,
+                             "bucket grow failed cap=%u live=%u; zero-eviction guard active",
+                             cap, b->live);
+        }
+    }
+
+    sem_ledger_slot_t *arr = bucket_storage(b, &cap);
+    uint32_t start = (uint32_t)((hv >> 6) & (cap - 1U));
+    for (uint32_t step = 0; step < cap; ++step) {
+        uint32_t idx = (start + step) & (cap - 1U);
+        uint8_t tag = arr[idx].tag;
+        if (tag != SEM_SLOT_OCCUPIED) {
+            if (tag == SEM_SLOT_TOMBSTONE && b->tombstones > 0U) {
+                b->tombstones--;
+            }
+            arr[idx].handle = sem_handle;
+            arr[idx].state = DIJUN_SEM_RESET;
+            arr[idx].exportable = exportable_sync_fd ? 1 : 0;
+            arr[idx].tag = SEM_SLOT_OCCUPIED;
+            b->live++;
             pthread_mutex_unlock(&b->lock);
             return;
         }
-        if (tag != SEM_SLOT_OCCUPIED && free_idx < 0) {
-            free_idx = (int)idx;
-            if (tag == SEM_SLOT_EMPTY) {
-                break;
-            }
-        }
     }
-    uint32_t dst = (free_idx >= 0) ? (uint32_t)free_idx : start;
-    b->slots[dst].handle = sem_handle;
-    b->slots[dst].state = DIJUN_SEM_RESET;
-    b->slots[dst].exportable = exportable_sync_fd ? 1 : 0;
-    b->slots[dst].tag = SEM_SLOT_OCCUPIED;
+    /* Never evict a live entry; untracked handle will forward safely to driver. */
+    dijun_trace_logf("SEM_LEDGER_FULL", -ENOMEM,
+                     "bucket full cap=%u live=%u sem=%llu not inserted (no eviction)",
+                     cap, b->live, (unsigned long long)sem_handle);
     pthread_mutex_unlock(&b->lock);
 }
 
 void dijun_sem_ledger_track_destroy(uint64_t sem_handle) {
     if (sem_handle == 0ULL) return;
     uint64_t hv = sem_mix64(sem_handle);
-    uint32_t bidx = (uint32_t)(hv & (SEM_LEDGER_BUCKETS - 1U));
-    uint32_t start = (uint32_t)((hv >> 4) & (SEM_BUCKET_SLOTS - 1U));
-    sem_ledger_bucket_t *b = &g_sem_buckets[bidx];
+    sem_ledger_bucket_t *b = &g_sem_buckets[(uint32_t)(hv & (SEM_LEDGER_BUCKETS - 1U))];
 
     pthread_mutex_lock(&b->lock);
-    sem_ledger_slot_t *s = bucket_find_unlocked(b, sem_handle, start);
+    sem_ledger_slot_t *s = bucket_find_unlocked(b, sem_handle, hv);
     if (s) {
         s->handle = 0ULL;
         s->state = DIJUN_SEM_RESET;
         s->exportable = 0;
         s->tag = SEM_SLOT_TOMBSTONE;
+        if (b->live > 0U) b->live--;
+        b->tombstones++;
     }
     pthread_mutex_unlock(&b->lock);
 }
@@ -876,14 +969,31 @@ void dijun_sem_ledger_track_destroy(uint64_t sem_handle) {
 static void sem_ledger_set_state(uint64_t sem_handle, dijun_sem_state_t st) {
     if (sem_handle == 0ULL) return;
     uint64_t hv = sem_mix64(sem_handle);
-    uint32_t bidx = (uint32_t)(hv & (SEM_LEDGER_BUCKETS - 1U));
-    uint32_t start = (uint32_t)((hv >> 4) & (SEM_BUCKET_SLOTS - 1U));
-    sem_ledger_bucket_t *b = &g_sem_buckets[bidx];
+    sem_ledger_bucket_t *b = &g_sem_buckets[(uint32_t)(hv & (SEM_LEDGER_BUCKETS - 1U))];
 
     pthread_mutex_lock(&b->lock);
-    sem_ledger_slot_t *s = bucket_find_unlocked(b, sem_handle, start);
+    sem_ledger_slot_t *s = bucket_find_unlocked(b, sem_handle, hv);
     if (s) {
         s->state = st;
+    }
+    pthread_mutex_unlock(&b->lock);
+}
+
+static void sem_ledger_lookup(uint64_t sem_handle, int *out_found, int *out_exportable,
+                              dijun_sem_state_t *out_state) {
+    if (out_found) *out_found = 0;
+    if (out_exportable) *out_exportable = 0;
+    if (out_state) *out_state = DIJUN_SEM_RESET;
+    if (sem_handle == 0ULL) return;
+    uint64_t hv = sem_mix64(sem_handle);
+    sem_ledger_bucket_t *b = &g_sem_buckets[(uint32_t)(hv & (SEM_LEDGER_BUCKETS - 1U))];
+
+    pthread_mutex_lock(&b->lock);
+    sem_ledger_slot_t *s = bucket_find_unlocked(b, sem_handle, hv);
+    if (s) {
+        if (out_found) *out_found = 1;
+        if (out_exportable) *out_exportable = s->exportable;
+        if (out_state) *out_state = s->state;
     }
     pthread_mutex_unlock(&b->lock);
 }
@@ -899,21 +1009,8 @@ void dijun_sem_ledger_on_submit(const uint64_t *wait_sems, uint32_t wait_count,
 }
 
 dijun_sem_state_t dijun_sem_ledger_query(uint64_t sem_handle, int *out_exportable) {
-    if (out_exportable) *out_exportable = 0;
-    if (sem_handle == 0ULL) return DIJUN_SEM_RESET;
-    uint64_t hv = sem_mix64(sem_handle);
-    uint32_t bidx = (uint32_t)(hv & (SEM_LEDGER_BUCKETS - 1U));
-    uint32_t start = (uint32_t)((hv >> 4) & (SEM_BUCKET_SLOTS - 1U));
-    sem_ledger_bucket_t *b = &g_sem_buckets[bidx];
-
-    pthread_mutex_lock(&b->lock);
-    sem_ledger_slot_t *s = bucket_find_unlocked(b, sem_handle, start);
     dijun_sem_state_t st = DIJUN_SEM_RESET;
-    if (s) {
-        st = s->state;
-        if (out_exportable) *out_exportable = s->exportable;
-    }
-    pthread_mutex_unlock(&b->lock);
+    sem_ledger_lookup(sem_handle, NULL, out_exportable, &st);
     return st;
 }
 
@@ -926,25 +1023,38 @@ int dijun_sem_ledger_export_or_synth_fd(uint64_t sem_handle,
     *out_fd = -1;
     if (out_was_synthesized) *out_was_synthesized = 0;
 
+    int found = 0;
     int exp = 0;
-    dijun_sem_state_t st = dijun_sem_ledger_query(sem_handle, &exp);
-    if (st == DIJUN_SEM_RESET) {
+    dijun_sem_state_t st = DIJUN_SEM_RESET;
+    sem_ledger_lookup(sem_handle, &found, &exp, &st);
+    if (found && exp && st == DIJUN_SEM_RESET) {
         int sfd = eventfd(1U, EFD_CLOEXEC | EFD_NONBLOCK);
         if (sfd < 0) {
             return -errno;
         }
         *out_fd = sfd;
         if (out_was_synthesized) *out_was_synthesized = 1;
-        dijun_trace_logf("SEM_LEDGER", 0, "RESET sem=%llu -> synth ready fd=%d",
+        dijun_trace_logf("SEM_LEDGER", 0, "RESET exportable sem=%llu -> synth ready fd=%d",
                          (unsigned long long)sem_handle, sfd);
         return 0;
     }
+    if (!found) {
+        dijun_trace_logf("SEM_LEDGER_MISS", -ENOENT,
+                         "untracked sem=%llu; refuse eventfd(1) forge, forward to driver",
+                         (unsigned long long)sem_handle);
+    } else if (!exp) {
+        dijun_trace_logf("SEM_LEDGER_NONEXP", -EINVAL,
+                         "non-exportable sem=%llu; refuse eventfd(1) forge, forward to driver",
+                         (unsigned long long)sem_handle);
+    }
 
     int fd = -1;
-    int rc = driver_get_fd ? driver_get_fd(sem_handle, &fd, ctx) : -ENOSYS;
+    int rc = driver_get_fd ? driver_get_fd(sem_handle, &fd, ctx) : (found ? -ENOSYS : -ENOENT);
     if (rc == 0) {
         *out_fd = fd;
-        sem_ledger_set_state(sem_handle, DIJUN_SEM_RESET);
+        if (found) {
+            sem_ledger_set_state(sem_handle, DIJUN_SEM_RESET);
+        }
         return 0;
     }
     return rc;

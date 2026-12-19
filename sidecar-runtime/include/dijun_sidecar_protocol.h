@@ -9,6 +9,15 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#if defined(__has_include)
+#  if __has_include("dijun_r4p10_contracts.h")
+#    include "dijun_r4p10_contracts.h"
+#  else
+#    include "../../include/dijun_r4p10_contracts.h"
+#  endif
+#else
+#  include "dijun_r4p10_contracts.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -115,6 +124,10 @@ enum dijun_audio_opcode {
     DIJUN_AUDIO_OP_GET_AUDIO_PROFILE        = 0x0041,
     DIJUN_AUDIO_OP_PRE_ROUTE_MUTE           = 0x0042,
     DIJUN_AUDIO_OP_GET_USB_DAC_STATE        = 0x0043,
+
+    /* R4P10-W6: Cross-process BT Spatializer (libswspatializeraidl.so) <-> DAX3 acoustic mutex */
+    DIJUN_AUDIO_OP_SET_SPATIAL_MUTEX        = 0x0044,
+    DIJUN_AUDIO_OP_GET_SPATIAL_MUTEX        = 0x0045,
 };
 
 enum dijun_audio_route_id {
@@ -158,6 +171,10 @@ enum dijun_audio_stream_flags {
     DIJUN_AUDIO_FLAG_BRIDGE_SINGLE_DSP = (1u << 13), /* Single-stage DSP owned cleanly by Sidecar bridge */
     DIJUN_AUDIO_FLAG_VOICE_COMM       = (1u << 14), /* Voice communication uplink mic (captureId 4097 / VOIP) */
     DIJUN_AUDIO_FLAG_MULTICHANNEL     = (1u << 15), /* pcmC0D2p XR_media2 deepbuffer concurrent playback */
+    DIJUN_AUDIO_FLAG_USB_NATIVE_DSD   = (1u << 16), /* Explicit Native DSD_U32_BE stream (NEVER auto-selected for PCM) */
+    DIJUN_AUDIO_FLAG_POP_GUARD_REOPEN = (1u << 17), /* R3.5.7-C: one-shot OPEN_RENDER flag set by VDI Ring 3 recovery
+                                                     * reopen; sidecar resets SpatialDap + arms zero pre-roll + fade-in
+                                                     * and never echoes this bit in stream_flags. */
 };
 
 enum dijun_sound_effect_mode {
@@ -257,7 +274,7 @@ struct dijun_audio_profile_cfg {
     uint32_t active_t_dig_vol;    /* read-only: effective Top Digital PCM Vol (393/409) */
     uint32_t calr_valid;          /* read-only: 1 iff CS35L43 CAL_R verified in [6500..14000] */
     uint32_t lr_swapped_active;   /* read-only: 1 iff landscape 270-deg L/R swap active */
-    uint32_t reserved;
+    uint32_t spatial_dap_dax3_profile;  /* Contract B: 0=OFF, 1=DYNAMIC(dsp0), 2=MOVIE(dsp1), 3=MUSIC(dsp2), 4=VOICE(dsp3) */
 } __attribute__((packed));
 
 struct dijun_audio_preroute_mute_req {
@@ -282,10 +299,24 @@ struct dijun_usb_dac_state_resp {
     char     usb_id[16];          /* VID:PID string */
 } __attribute__((packed));
 
+#define DIJUN_SPAT_MUTEX_FLAG_FORCE_CLEAR (1u << 0)
+
+struct dijun_audio_spatial_mutex_cfg {
+    uint32_t dax3_spatial_bypass; /* 1=BT spatializer active -> bypass DAX3 to avoid double virtualization */
+    uint32_t spatial_active;      /* 1=isolated dijun_spatializer_worker rendering active */
+    uint32_t head_tracking_active;/* 1=dynamic head tracking active */
+    uint32_t bt_codec_type;       /* enum dijun_bt_offload_codec_type (LDAC/LHDC_V5/AAC/SBC) */
+    uint32_t owner_pid;           /* isolated worker PID or VDI PID (0=auto from SO_PEERCRED) */
+    uint32_t mutex_transitions;   /* read-only: monotonic count of DAX3 bypass state transitions */
+    uint32_t active_out_route;    /* read-only: current active output route */
+    uint32_t flags;               /* bit0=1: force_clear on unplug/teardown */
+} __attribute__((packed));
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct dijun_audio_profile_cfg) == 64, "audio profile cfg must be 64B");
 _Static_assert(sizeof(struct dijun_audio_preroute_mute_req) == 16, "preroute mute req must be 16B");
 _Static_assert(sizeof(struct dijun_usb_dac_state_resp) == 104, "usb dac state resp must be 104B");
+_Static_assert(sizeof(struct dijun_audio_spatial_mutex_cfg) == 32, "spatial mutex cfg must be 32B");
 #endif
 
 /* ---------------- W47 BT Audio Offload v2/v3 Contract (A2DP + HFP-SWB/LC3 + ASHA + LEA + LHDC V5) ---------------- */

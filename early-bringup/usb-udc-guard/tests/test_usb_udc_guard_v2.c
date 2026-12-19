@@ -175,11 +175,21 @@ static struct guard_ops make_fake_ops(struct fake_env_ctx *fctx)
     return ops;
 }
 
+static const char *udc_test_tmpdir(void)
+{
+    const char *d = getenv("DIJUN_TEST_TMPDIR");
+    if (d && d[0]) return d;
+    d = getenv("TMPDIR");
+    if (d && d[0]) return d;
+    return ".build_tmp";
+}
+
 static void setup_sysroot_base(char *root, size_t cap, bool use_live_names)
 {
-    char tmpl[] = "/tmp/udc_v3_test_XXXXXX";
+    char tmpl[512];
+    snprintf(tmpl, sizeof(tmpl), "%s/udc_v3_test_XXXXXX", udc_test_tmpdir());
     char *d = mkdtemp(tmpl);
-    snprintf(root, cap, "%s", d ? d : "/tmp/udc_v3_fail");
+    snprintf(root, cap, "%s", d ? d : ".build_tmp/udc_v3_fail");
 
     (void)write_mock(root, "/sys/class/udc/e1ac0000.dwc3/state", "configured\n");
     (void)write_mock(root, "/sys/class/power_supply/usb/online", "1\n");
@@ -347,7 +357,8 @@ static int test_acm_only_reappear_without_ep1_and_wedged_fallback(void)
 
 static int test_singleton_flock_concurrent(void)
 {
-    char tmpl[] = "/tmp/udc_v3_singleton_XXXXXX";
+    char tmpl[512];
+    snprintf(tmpl, sizeof(tmpl), "%s/udc_v3_singleton_XXXXXX", udc_test_tmpdir());
     char *root = mkdtemp(tmpl);
     CHECK_T(root != NULL, "mkdtemp singleton root");
 
@@ -609,7 +620,8 @@ static int test_w48_ohos_param_ws_and_zero_proc_scan_steady_state(void)
  * ensures zero snap-back when Developer Options toggles USB Debugging ON/OFF! */
 static int test_00c_g1_ffs_hdc_and_public_persist_toggle(void)
 {
-    char tmpl[] = "/tmp/udc_00c_g1_XXXXXX";
+    char tmpl[512];
+    snprintf(tmpl, sizeof(tmpl), "%s/udc_00c_g1_XXXXXX", udc_test_tmpdir());
     char *root = mkdtemp(tmpl);
     CHECK_T(root != NULL, "mkdtemp g1 root");
 

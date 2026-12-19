@@ -36,9 +36,21 @@
 #include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <linux/netlink.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Frozen Linux UAPI netlink ABI (avoids OHOS SDK linux/socket.h sockaddr_storage collision) */
+#ifndef AF_NETLINK
+#define AF_NETLINK 16
+#endif
+#define DIJUN_UDC_NETLINK_KOBJECT_UEVENT 15
+struct dijun_udc_sockaddr_nl {
+    sa_family_t nl_family;
+    unsigned short nl_pad;
+    uint32_t nl_pid;
+    uint32_t nl_groups;
+};
+_Static_assert(sizeof(struct dijun_udc_sockaddr_nl) == 12U, "Linux sockaddr_nl ABI must be 12 bytes");
 
 #define DIJUN_USB_GUARD_TAG                  "mod10-b1-usb-udc-guard-v5-20261205"
 #define DIJUN_USB_GUARD_DIAG_MAX             (128u * 1024u)
@@ -545,18 +557,28 @@ static int default_read_usb_func_mode(void *ctx, const char *root)
         return parse_usb_func_mode_str(val);
     }
     if (read_ohos_param_ws_file(root,
-            "/dev/__parameters__/u:object_r:musl_param:s0",
-            "sys.usb.config", val, sizeof(val))) {
+            "/dev/__parameters__/u:object_r:sys_usb_param:s0",
+            "sys.usb.config", val, sizeof(val)) && val[0] != '\0') {
+        return parse_usb_func_mode_str(val);
+    }
+    if (read_ohos_param_ws_file(root,
+            "/dev/__parameters__/u:object_r:sys_usb_param:s0",
+            "persist.sys.usb.config", val, sizeof(val)) && val[0] != '\0') {
         return parse_usb_func_mode_str(val);
     }
     if (read_ohos_param_ws_file(root,
             "/dev/__parameters__/u:object_r:devinfo_public_param:s0",
-            "sys.usb.config", val, sizeof(val))) {
+            "sys.usb.config", val, sizeof(val)) && val[0] != '\0') {
+        return parse_usb_func_mode_str(val);
+    }
+    if (read_text_kv_file(root,
+            "/data/service/el1/startup/parameters/public_persist_parameters",
+            "persist.sys.usb.config", val, sizeof(val)) && val[0] != '\0') {
         return parse_usb_func_mode_str(val);
     }
     if (read_text_kv_file(root,
             "/data/service/el1/startup/parameters/persist_parameters",
-            "persist.sys.usb.config", val, sizeof(val))) {
+            "persist.sys.usb.config", val, sizeof(val)) && val[0] != '\0') {
         return parse_usb_func_mode_str(val);
     }
     return USB_FUNC_NONE;
@@ -818,6 +840,13 @@ struct guard_state {
     bool     ncm_fallback_rndis;
     uint64_t usb_func_switch_count;
     bool     pure_charger_logged;
+    bool     last_attached;
+    bool     last_pure_charger;
+    bool     last_ep1_ready;
+    bool     ohos_usb_mode_synced;
+    int      last_ohos_usb_mode; /* 0=device, 1=host */
+    uint64_t ohos_usb_mode_writes;
+    char     last_host_reason[48];
 };
 
 static bool udc_dir_present(const char *root, const char *udc_name)
@@ -964,19 +993,61 @@ static bool extcon_state_indicates_host_only(const char *text)
     return (host_on && !dev_on);
 }
 
-/* BUG-USB-2B strict contract:
+static bool dir_has_xhci_bound_device(const char *root)
+{
+    char path[448];
+    join_path(path, sizeof(path), root, "/sys/bus/platform/drivers/xring-xhci-hcd");
+    DIR *d = opendir(path);
+    if (!d) return false;
+    bool found = false;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "xhci-hcd", 8u) == 0) {
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static bool dir_has_external_usb_host_device(const char *root)
+{
+    char path[448];
+    join_path(path, sizeof(path), root, "/sys/bus/usb/devices");
+    DIR *d = opendir(path);
+    if (!d) return false;
+    bool found = false;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *n = de->d_name;
+        if (n[0] == '.' || strncmp(n, "usb", 3u) == 0) continue;
+        if (isdigit((unsigned char)n[0]) && strchr(n, '-') != NULL && strchr(n, ':') == NULL) {
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+/* BUG-USB-2B + R3P3-B strict contract:
  *   - NEVER write to /sys/class/typec/port0/data_role (zero PD DR_Swap!).
- *   - Follow extcon1/extcon0 (USB-HOST=1 vs USB=1) and port0/data_role ([host])
- *     strictly read-only so Type-C docks and 2-in-1 PD+Audio adapters stay in
- *     Host mode even when VBUS=1 and 80% bypass charging are active. */
-__attribute__((unused)) static bool is_typec_host_mode_active(const char *root)
+ *   - Read-only multi-source Host / OTG / Analog-Audio-Accessory classifier. */
+static bool is_typec_host_mode_active_ex(const char *root, char *reason_out, size_t reason_cap)
 {
     char path[448], buf[512];
+    if (reason_out && reason_cap > 0u) reason_out[0] = '\0';
+
     join_path(path, sizeof(path), root, "/sys/class/typec/port0/data_role");
-    if (read_sysfs_bounded(path, buf, sizeof(buf)) > 0) {
-        if (strstr(buf, "[host]") != NULL) {
-            return true;
-        }
+    if (read_sysfs_bounded(path, buf, sizeof(buf)) > 0 && strstr(buf, "[host]") != NULL) {
+        if (reason_out && reason_cap > 0u) snprintf(reason_out, reason_cap, "port0_data_host");
+        return true;
+    }
+    join_path(path, sizeof(path), root, "/sys/class/typec/port0/power_role");
+    if (read_sysfs_bounded(path, buf, sizeof(buf)) > 0 && strstr(buf, "[source]") != NULL) {
+        if (reason_out && reason_cap > 0u) snprintf(reason_out, reason_cap, "port0_power_source");
+        return true;
     }
     static const char *const kExtcons[2] = {
         "/sys/class/extcon/extcon1/state",
@@ -986,10 +1057,98 @@ __attribute__((unused)) static bool is_typec_host_mode_active(const char *root)
         join_path(path, sizeof(path), root, kExtcons[i]);
         if (read_sysfs_bounded(path, buf, sizeof(buf)) > 0 &&
             extcon_state_indicates_host_only(buf)) {
+            if (reason_out && reason_cap > 0u) snprintf(reason_out, reason_cap, "extcon_usb_host");
             return true;
         }
     }
+    join_path(path, sizeof(path), root, "/sys/class/xm_power/typec/typec_mode");
+    if (read_trimmed_line(path, buf, sizeof(buf)) == 0 && buf[0] != '\0') {
+        char *ep = NULL;
+        long tm = strtol(buf, &ep, 10);
+        if (ep != buf && *ep == '\0' && (tm == 5L || tm == 6L || tm == 8L)) {
+            if (reason_out && reason_cap > 0u) snprintf(reason_out, reason_cap, "xm_typec_mode_%ld", tm);
+            return true;
+        }
+    }
+    join_path(path, sizeof(path), root, "/sys/class/xm_power/typec/typec_accessory_mode");
+    if (read_trimmed_line(path, buf, sizeof(buf)) == 0 && strcmp(buf, "1") == 0) {
+        if (reason_out && reason_cap > 0u) snprintf(reason_out, reason_cap, "xm_typec_audio_acc");
+        return true;
+    }
+    static const char *const kAccPaths[2] = {
+        "/sys/class/typec/port0-partner/accessory_mode",
+        "/sys/class/typec/port0/port0-partner/accessory_mode",
+    };
+    for (size_t i = 0; i < 2u; ++i) {
+        join_path(path, sizeof(path), root, kAccPaths[i]);
+        if (read_sysfs_bounded(path, buf, sizeof(buf)) > 0 && strstr(buf, "audio") != NULL) {
+            if (reason_out && reason_cap > 0u) snprintf(reason_out, reason_cap, "typec_partner_audio");
+            return true;
+        }
+    }
+    join_path(path, sizeof(path), root, "/sys/bus/i2c/devices/0-0042/audio_sw_switch_mode");
+    if (read_sysfs_bounded(path, buf, sizeof(buf)) > 0 &&
+        (strstr(buf, "HEADSET_MODE") != NULL || strstr(buf, ": 3") != NULL || strcmp(buf, "3") == 0)) {
+        if (reason_out && reason_cap > 0u) snprintf(reason_out, reason_cap, "fsa4480_headset");
+        return true;
+    }
+    if (dir_has_xhci_bound_device(root)) {
+        if (reason_out && reason_cap > 0u) snprintf(reason_out, reason_cap, "xhci_bound");
+        return true;
+    }
+    if (dir_has_external_usb_host_device(root)) {
+        if (reason_out && reason_cap > 0u) snprintf(reason_out, reason_cap, "usb_host_child");
+        return true;
+    }
     return false;
+}
+
+__attribute__((unused))
+__attribute__((unused)) static bool is_typec_host_mode_active(const char *root)
+{
+    return is_typec_host_mode_active_ex(root, NULL, 0u);
+}
+
+/* R3P3-B Layer D: Mirror live Type-C role into /data/service/el1/public/usb/mode
+ * for OHOS libusb_port_interface_service_2.0.z.so UsbdPort::QueryPdPort.
+ * Exact binary contract: "host" (4B) or "device" (6B) with NO trailing newline. */
+static void sync_ohos_usb_mode_mirror(const char *root, bool is_host, bool dry_run, struct guard_state *gs)
+{
+    if (dry_run || !gs) return;
+    int want = is_host ? 1 : 0;
+    if (gs->ohos_usb_mode_synced && gs->last_ohos_usb_mode == want) {
+        return;
+    }
+    char dirp[448], final_p[480], tmp_p[512];
+    join_path(dirp, sizeof(dirp), root, "/data/service/el1/public/usb");
+    if (!is_canonical_safe_path(dirp)) return;
+    struct stat dst;
+    if (lstat(dirp, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        return;
+    }
+    snprintf(final_p, sizeof(final_p), "%s/mode", dirp);
+    snprintf(tmp_p, sizeof(tmp_p), "%s/.mode.dijun.tmp", dirp);
+    struct stat fst;
+    if (lstat(final_p, &fst) == 0 && !S_ISREG(fst.st_mode)) {
+        return;
+    }
+    const char *payload = is_host ? "host" : "device";
+    size_t plen = is_host ? 4u : 6u;
+    int fd = open(tmp_p, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    ssize_t w = write(fd, payload, plen);
+    close(fd);
+    if (w != (ssize_t)plen) {
+        (void)unlink(tmp_p);
+        return;
+    }
+    if (rename(tmp_p, final_p) != 0) {
+        (void)unlink(tmp_p);
+        return;
+    }
+    gs->ohos_usb_mode_synced = true;
+    gs->last_ohos_usb_mode = want;
+    gs->ohos_usb_mode_writes++;
 }
 
 static const char *resolve_ffs_func_name(const char *gadget_dir)
@@ -1418,13 +1577,22 @@ static int guard_poll_once_ex(const char *root,
      *    DFP Host mode (dock / 2-in-1 PD+DAC adapter with VBUS=1), strictly NOOP
      *    without touching gadget/UDC or port0/data_role. */
     bool udc_present = udc_dir_present(root, udc_name);
-    bool host_mode = is_typec_host_mode_active(root);
+    char host_reason[48];
+    bool host_mode = is_typec_host_mode_active_ex(root, host_reason, sizeof(host_reason));
+    sync_ohos_usb_mode_mirror(root, host_mode, dry_run, gs);
     if (!udc_present || host_mode) {
-        if (!gs->udc_was_absent) {
-            char msg[192];
-            snprintf(msg, sizeof(msg),
-                     host_mode ? "typec_host_mode_noop udc=%s" : "udc_absent_noop udc=%s",
-                     udc_name);
+        if (!gs->udc_was_absent ||
+            (host_mode && strcmp(gs->last_host_reason, host_reason) != 0)) {
+            char msg[256];
+            if (host_mode) {
+                snprintf(msg, sizeof(msg),
+                         "typec_host_mode_noop udc=%s reason=%s udc_present=%d",
+                         udc_name, host_reason[0] ? host_reason : "host", udc_present ? 1 : 0);
+                snprintf(gs->last_host_reason, sizeof(gs->last_host_reason), "%s", host_reason);
+            } else {
+                snprintf(msg, sizeof(msg), "udc_absent_noop udc=%s", udc_name);
+                gs->last_host_reason[0] = '\0';
+            }
             diag_log(diag_path, msg);
         }
         gs->last_rebind_ms = 0ULL;
@@ -1435,11 +1603,15 @@ static int guard_poll_once_ex(const char *root,
         gs->instant_rebind_armed = true;
         gs->initialized = true;
         gs->last_vbus = read_usb_vbus_online(root);
+        gs->last_attached = false;
+        gs->last_pure_charger = false;
+        gs->last_ep1_ready = false;
         return 0;
     }
 
     if (gs->udc_was_absent) {
         gs->udc_was_absent = false;
+        gs->last_host_reason[0] = '\0';
         gs->instant_rebind_armed = true;
         gs->last_rebind_ms = 0ULL;
         gs->retries_in_episode = 0;
@@ -1456,15 +1628,9 @@ static int guard_poll_once_ex(const char *root,
     const char *want_extra_name = resolve_extra_func_name(gadget_dir, want_extra_func, &want_rndis_fb);
     bool extra_matches = extra_func_links_match(gadget_dir, want_extra_func, &want_rndis_fb);
 
-    if (gs->initialized &&
-        (hdc_enabled != gs->last_hdc_enabled || want_extra_func != gs->last_want_extra_func)) {
-        gs->retries_in_episode = 0;
-        gs->unconf_streak = 0;
-        gs->last_rebind_ms = 0ULL;
-        if (hdc_enabled != gs->last_hdc_enabled) {
-            gs->ffs_missing_since_ms = 0ULL;
-        }
-    }
+    bool prev_hdc_enabled = gs->last_hdc_enabled;
+    int  prev_want_extra  = gs->last_want_extra_func;
+    bool was_initialized  = gs->initialized;
     gs->last_hdc_enabled = hdc_enabled;
     gs->last_want_extra_func = want_extra_func;
 
@@ -1490,7 +1656,50 @@ static int guard_poll_once_ex(const char *root,
         bound_udc[0] = '\0';
     }
     int vbus = read_usb_vbus_online(root);
+    bool ep1_ready = path_exists(ep1_path);
+    bool cur_attached = (strcmp(state, "configured") == 0) || is_state_attached_unconfigured(state);
+    bool cur_pure_charger = (vbus == 1) && is_pure_charger_connected(root);
+
+    if (was_initialized) {
+        bool hdc_changed  = (hdc_enabled != prev_hdc_enabled);
+        bool func_changed = (want_extra_func != prev_want_extra);
+        bool host_vbus_rise = (gs->last_vbus != 1 && vbus == 1 && !cur_pure_charger);
+        bool host_attach_rise = (!gs->last_attached && cur_attached && vbus != 0 && !cur_pure_charger);
+        bool left_pure_charger = (gs->last_pure_charger && !cur_pure_charger && vbus == 1);
+        bool ep1_ready_rise = (hdc_enabled && !gs->last_ep1_ready && ep1_ready && !cur_pure_charger);
+        bool unplugged_edge = (vbus == 0 && !cur_attached) &&
+                              (gs->last_vbus == 1 || gs->last_attached);
+
+        if (hdc_changed || func_changed) {
+            gs->retries_in_episode = 0;
+            gs->unconf_streak = 0;
+            gs->last_rebind_ms = 0ULL;
+            if (hdc_changed) {
+                gs->ffs_missing_since_ms = 0ULL;
+                if (hdc_enabled) {
+                    gs->instant_rebind_armed = true;
+                }
+            }
+            if (func_changed && want_extra_func != USB_FUNC_NONE && !cur_pure_charger) {
+                gs->instant_rebind_armed = true;
+            }
+        }
+        if (host_vbus_rise || host_attach_rise || left_pure_charger || ep1_ready_rise) {
+            gs->retries_in_episode = 0;
+            gs->unconf_streak = 0;
+            gs->last_rebind_ms = 0ULL;
+            gs->ffs_missing_since_ms = 0ULL;
+            if (hdc_enabled) {
+                gs->instant_rebind_armed = true;
+            }
+        } else if (unplugged_edge && gs->retries_in_episode > 0) {
+            gs->retries_in_episode = 0;
+        }
+    }
     gs->last_vbus = vbus;
+    gs->last_attached = cur_attached;
+    gs->last_pure_charger = cur_pure_charger;
+    gs->last_ep1_ready = ep1_ready;
     gs->initialized = true;
 
     /* ---------------- Branch A: persist.hdc.mode.usb != enable (OFF) ---------------- */
@@ -1617,7 +1826,6 @@ static int guard_poll_once_ex(const char *root,
     }
 
     /* ---------------- Branch B: persist.hdc.mode.usb == enable (ON) ---------------- */
-    bool ep1_ready = path_exists(ep1_path);
     bool acm_ready = has_acm || (!gs->serial_retracted && path_exists(fn_acm));
     bool ffs_missing_while_ready = (ep1_ready && !has_ffs);
     bool healthy_active = (strcmp(state, "configured") == 0 &&
@@ -1686,7 +1894,7 @@ static int guard_poll_once_ex(const char *root,
     if (!extra_matches) {
         trigger_reason = "usb_func_mode_sync";
         bypass_cooldown = true;
-    } else if (bound_udc[0] == '\0' && gs->instant_rebind_armed &&
+    } else if (bound_udc[0] == '\0' && gs->instant_rebind_armed && !ffs_missing_while_ready &&
         (ep1_ready || acm_ready || vbus == 1 || is_state_attached_unconfigured(state))) {
         trigger_reason = "udc_reappeared_instant";
         bypass_cooldown = true;
@@ -1848,11 +2056,11 @@ __attribute__((unused)) static uint32_t usb_guard_compute_sleep_ms(const char *r
 #ifndef DIJUN_USB_GUARD_UNIT_TEST
 static int usb_guard_open_uevent_fd(void)
 {
-    int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, DIJUN_UDC_NETLINK_KOBJECT_UEVENT);
     if (fd < 0) return -1;
     int rcvbuf = 256 * 1024;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-    struct sockaddr_nl nl;
+    struct dijun_udc_sockaddr_nl nl;
     memset(&nl, 0, sizeof(nl));
     nl.nl_family = AF_NETLINK;
     nl.nl_groups = 1u;
@@ -1865,11 +2073,15 @@ static int usb_guard_open_uevent_fd(void)
 
 static bool usb_guard_uevent_relevant(const char *buf, ssize_t len)
 {
-    if (!buf || len <= 0) return false;
-    ssize_t off = 0;
-    while (off < len) {
+    /* R4P10 P2-01: strictly bounded NUL-delimited netlink parsing; reject truncated packets */
+    if (!buf || len <= 0 || buf[len - 1] != '\0') return false;
+    size_t ulen = (size_t)len;
+    size_t off = 0U;
+    while (off < ulen) {
         const char *s = buf + off;
-        size_t slen = strnlen(s, (size_t)(len - off));
+        const char *nul = (const char *)memchr(s, '\0', ulen - off);
+        if (!nul) return false;
+        size_t slen = (size_t)(nul - s);
         if (strstr(s, "SUBSYSTEM=udc") != NULL ||
             strstr(s, "SUBSYSTEM=usb") != NULL ||
             strstr(s, "SUBSYSTEM=typec") != NULL ||
@@ -1878,7 +2090,7 @@ static bool usb_guard_uevent_relevant(const char *buf, ssize_t len)
             strstr(s, "dwc3") != NULL) {
             return true;
         }
-        off += (ssize_t)slen + 1;
+        off += slen + 1U;
     }
     return false;
 }

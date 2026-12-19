@@ -1,0 +1,60 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R8-r10 Stage 1E (R10-P0-4): Dedicated minimal SELinux CIL delta for DDGR
+;; PersistentCache & PipelineCache zero-failure initialization.
+;;
+;; Required vendor_file_contexts entry:
+;;   /vendor/bin/dijun_ddgr_cache_seed    u:object_r:dijun_ddgr_seed_exec:s0
+;;
+;; Security invariants:
+;;   - Dedicated unprivileged oneshot domain dijun_ddgr_seed (uid=graphics, gid=graphics).
+;;   - STRICTLY NO sh_exec_40, NO data_file write, NO CAP_CHOWN / CAP_DAC_OVERRIDE.
+;;   - Read-only least-privilege grant for sceneboard_hap_40 (com.ohos.sceneboard and its
+;;     "common" extension) to read seeded/runtime DDGR cache files in data_service_el0_file_40.
+;;   - render_service_40 already has RW on data_service_el0_file_40 and RO on chip_prod_file_40;
+;;     sceneboard_hap_40 (in system_basic_hap_attr) already has RO on chip_prod_file_40.
+;;   - Zero retail/developer neverallow delta (delta_na == 0, delta_nx == 0, delta_allow_hits == 0).
+
+(type dijun_ddgr_seed)
+(type dijun_ddgr_seed_exec)
+(roletype r dijun_ddgr_seed)
+(roletype object_r dijun_ddgr_seed_exec)
+(typeattributeset file_attr (dijun_ddgr_seed_exec))
+(typeattributeset vendor_file_attr (dijun_ddgr_seed_exec))
+(typeattributeset exec_attr (dijun_ddgr_seed_exec))
+(allow dijun_ddgr_seed_exec labeledfs_40 (filesystem (associate)))
+(allow init_40 dijun_ddgr_seed_exec (file (execute getattr map open read)))
+(allow init_40 dijun_ddgr_seed (process (rlimitinh siginh sigkill signal signull sigstop transition)))
+(typetransition init_40 dijun_ddgr_seed_exec process dijun_ddgr_seed)
+(allow dijun_ddgr_seed dijun_ddgr_seed_exec (file (entrypoint execute getattr map open read)))
+(allow dijun_ddgr_seed init_40 (fd (use)))
+(allow dijun_ddgr_seed init_40 (process (sigchld)))
+(allow dijun_ddgr_seed kernel_40 (fd (use)))
+(allow dijun_ddgr_seed self (fd (use)))
+(allow dijun_ddgr_seed rootfs_40 (dir (getattr search)))
+(allow dijun_ddgr_seed dev_file_40 (dir (getattr search)))
+(allow dijun_ddgr_seed dev_null_file_40 (chr_file (getattr ioctl open read write)))
+;; P1-5: Minimal read-only /dev/__parameters__ & musl_param access for non-domain OHOS musl PIE
+(allow dijun_ddgr_seed dev_parameters_file_40 (dir (getattr search)))
+(allow dijun_ddgr_seed dev_parameters_file_40 (file (getattr map open read)))
+(allow dijun_ddgr_seed musl_param_40 (file (getattr map open read)))
+(allow dijun_ddgr_seed system_file_40 (dir (getattr search)))
+(allow dijun_ddgr_seed lib_file_40 (lnk_file (getattr read)))
+(allow dijun_ddgr_seed system_lib_file_40 (dir (getattr search)))
+(allow dijun_ddgr_seed system_lib_file_40 (file (execute getattr map open read)))
+(allow dijun_ddgr_seed system_lib_file_40 (lnk_file (getattr read)))
+(allow dijun_ddgr_seed vendor_file_40 (dir (getattr search)))
+(allow dijun_ddgr_seed vendor_lib_file_40 (dir (getattr search)))
+(allow dijun_ddgr_seed vendor_lib_file_40 (file (execute getattr map open read)))
+(allow dijun_ddgr_seed etc_file_40 (lnk_file (getattr read)))
+(allow dijun_ddgr_seed system_etc_file_40 (dir (getattr search)))
+(allow dijun_ddgr_seed system_etc_musl_file_40 (file (getattr map open read)))
+(allow dijun_ddgr_seed chip_prod_file_40 (dir (getattr open read search)))
+(allow dijun_ddgr_seed chip_prod_file_40 (file (getattr open read)))
+(allow dijun_ddgr_seed data_file_40 (dir (getattr search)))
+(allow dijun_ddgr_seed data_service_file_40 (dir (getattr search)))
+(allow dijun_ddgr_seed data_service_el0_file_40 (dir (add_name create getattr open read remove_name search setattr write)))
+(allow dijun_ddgr_seed data_service_el0_file_40 (file (create getattr open read rename setattr unlink write)))
+
+;; Read-only DDGR cache access for sceneboard_hap_40 (com.ohos.sceneboard + common extension)
+(allow sceneboard_hap_40 data_service_el0_file_40 (dir (getattr search)))
+(allow sceneboard_hap_40 data_service_el0_file_40 (file (getattr map open read)))

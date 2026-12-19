@@ -1,0 +1,2 @@
+# Default power menu policy: 0 = transparent proxy to stock SceneBoard (KEEP_STOCK_SCENEBOARD=1)
+power_menu_advanced=0

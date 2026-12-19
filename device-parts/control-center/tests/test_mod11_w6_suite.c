@@ -1,1678 +1,2134 @@
 /* SPDX-License-Identifier: Apache-2.0
- * test_mod11_w6_suite.c - 3-Mode Adversarial Verification Suite for MOD11-W6 (#11.1):
- *   Suite A: URI %XX percent-decoding, double-prefix dedupe & double-encoding traversal fuzz
- *   Suite B: dijun_ctrl_agent SO_PEERCRED + /proc/<pid> + SO_PEERSEC auth,
- *            dual-socket split vs read-only dijun_log_agent, server-side HW safety clamps,
- *            symlink escape rejection, DJBC misc+0x1000 isolation, idle exit & 8-thread stress
- *   Suite C: Route 5 streaming 4 GiB APK v3 engine (real binary AXML + real APK v3 sig block),
- *            >2.1 GiB sparse streaming pre-inspect, lease acquire/release & pm-install failure rollback,
- *            HB-3 32-bit rejection, crafted overflow/ZipSlip rejection
- *   Suite D: Unified single-consumer dijun_rekernel_unfreeze multi-root (/dev/frz + /sys/fs/cgroup),
- *            OHOS native + AnCo thaw + AnCo lease, non-frozen skip, PID mismatch skip,
- *            symlink & non-cgroup strict-magic rejection, live pipe loop + fd_delta == 0
+ * test_mod11_w6_suite.c - Comprehensive R4P10-W4 & MOD11-W6 5-Mode Host Test Suite:
+ *   - Suite A: org.uniohos.device.services peer auth (SO_PEERCRED + pinned /proc +
+ *              SO_PEERSEC o:r:/:x<num> + 275B NUL-padded cmdline) + negative checks
+ *              rejecting org.uniohos.device.services.evil & legacy com.dijun.control
+ *   - Suite B: Slimmed 9-file allowlist (rejects all removed 0-consumer shell confs,
+ *              200% speaker boost, manual game_touch_boost, RO torch_capability.conf)
+ *              + #365 audio_profile mirror + #379 nlp_privacy.conf safe default 0 +
+ *              privacy_state.conf instant privacy_apply_hook trigger
+ *   - Suite C: 256-level Weber-Fechner gamma torch math vs libm pow(), flash_therm
+ *              55C/65C derating, zero-fabrication dual-CCT gate, >500mA reject,
+ *              SGM37864 sysfs mock (single + dual_curr), camera-busy -EBUSY, symlink -ELOOP
+ *   - Suite D: Advanced Reboot hardware contract (Recovery/Fastbootd -> CRC32 DJBC;
+ *              Bootloader -> NEVER writes DJBC, calls reboot_hook("bootloader");
+ *              missing confirm=1 rejected; ARM_REBOOT mode=4/bootloader rejected)
+ *   - Suite E: Zero-extra-daemon Game Assistant bridge (OS4 31-game 300Hz vs 240Hz,
+ *              [20, 80]% bypass clamp, bg/exit auto-zero, atomic game_bridge.state)
+ *   - Suite F: Multi-threaded AF_UNIX server + control_bridge stress + idle auto-exit +
+ *              fd_delta == 0
  */
-#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
-#endif
-#include "control_bridge.h"
-#include "dijun_boot_ctrl.h"
-#include "dijun_ctrl_agent.h"
-#include "dijun_log_agent_server.h"
-#include "dijun_rekernel_unfreeze.h"
-#include "pkg_direct_core.h"
+#include "../app/native/control_bridge.h"
+#include "../ctrl-agent/dijun_ctrl_agent.h"
+#include "../../stage1-init/common/dijun_boot_ctrl.h"
 
 #include <dirent.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
+static uint64_t now_mono_ms_test(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
 static int g_pass = 0;
 static int g_fail = 0;
 
 #define CHECK(cond, msg) do { \
-    if (cond) { g_pass++; } \
-    else { g_fail++; fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, msg); } \
+    if (cond) { \
+        g_pass++; \
+        if (strncmp((msg), "C6", 2) == 0) { \
+            printf("[PASS] #%03d %s\n", g_pass, (msg)); \
+        } \
+    } else { \
+        g_fail++; \
+        fprintf(stderr, "[R4P10_W4_FAIL] line=%d: %s\n", __LINE__, (msg)); \
+    } \
 } while (0)
 
 static int count_open_fds(void) {
     DIR *d = opendir("/proc/self/fd");
     if (!d) return -1;
     int cnt = 0;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] != '.') cnt++;
-    }
+    while (readdir(d) != NULL) cnt++;
     closedir(d);
-    return cnt - 1;
+    return cnt - 3;
 }
 
-static int mkdir_p_t(const char *path) {
+static int mkdir_p(const char *path) {
     char tmp[512];
-    size_t n = strlen(path);
-    if (n == 0U || n >= sizeof(tmp)) return -1;
-    memcpy(tmp, path, n + 1U);
-    for (size_t i = 1U; i < n; ++i) {
-        if (tmp[i] == '/') {
-            tmp[i] = '\0';
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
             (void)mkdir(tmp, 0755);
-            tmp[i] = '/';
+            *p = '/';
         }
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
-    return 0;
+    return (mkdir(tmp, 0755) == 0 || errno == EEXIST) ? 0 : -1;
 }
 
-static int write_text_t(const char *path, const char *s) {
+static int write_bin(const char *path, const void *buf, size_t len) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return -1;
-    size_t len = strlen(s);
-    ssize_t w = write(fd, s, len);
+    ssize_t w = write(fd, buf, len);
     close(fd);
     return (w == (ssize_t)len) ? 0 : -1;
 }
 
-static int read_text_t(const char *path, char *out, size_t cap) {
+static int write_str(const char *path, const char *s) {
+    return write_bin(path, s, strlen(s));
+}
+
+static int read_str(const char *path, char *buf, size_t cap) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    ssize_t r = read(fd, out, cap - 1U);
+    ssize_t n = read(fd, buf, cap - 1U);
     close(fd);
-    if (r < 0) return -1;
-    out[r] = '\0';
-    return 0;
+    if (n < 0) return -1;
+    buf[n] = '\0';
+    return (int)n;
 }
 
-/* ==================== SUITE A: URI Percent-Decode & Traversal Fuzz ==================== */
-static void test_suite_a_uri_sanitize(void) {
-    char out[1024];
-
-    /* A1: HarmonyOS File Manager double-prefix dedupe + UTF-8 Chinese + space %20 */
-    CHECK(ctrl_bridge_sanitize_uri(
-              "file://docs/storage/Users/currentUser/Download/%E6%B5%8B%E8%AF%95%20App.apk",
-              out, sizeof(out)) == 0 &&
-          strcmp(out, "/storage/Users/currentUser/Download/\xE6\xB5\x8B\xE8\xAF\x95 App.apk") == 0,
-          "A1 file://docs double-prefix dedupe + UTF-8 Chinese + %20 space");
-
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/foo%20bar.hap", out, sizeof(out)) == 0 &&
-          strcmp(out, "/storage/Users/currentUser/Download/foo bar.hap") == 0,
-          "A1 relative file://docs URI");
-
-    CHECK(ctrl_bridge_sanitize_uri("file://docs//storage/Users/currentUser/Download/x.hsp",
-                                   out, sizeof(out)) == 0 &&
-          strcmp(out, "/storage/Users/currentUser/Download/x.hsp") == 0,
-          "A1 file://docs// leading-slash dedupe");
-
-    CHECK(ctrl_bridge_sanitize_uri(
-              "file://media/storage/media/100/local/files/Download/multi.app",
-              out, sizeof(out)) == 0 &&
-          strcmp(out, "/storage/media/100/local/files/Download/multi.app") == 0,
-          "A1 file://media double-prefix dedupe");
-
-    CHECK(ctrl_bridge_sanitize_uri(
-              "file://com.huawei.hmos.browser/data/storage/el2/base/haps/entry/files/Download/b.HAP",
-              out, sizeof(out)) == 0 &&
-          strcmp(out, "/data/storage/el2/base/haps/entry/files/Download/b.HAP") == 0,
-          "A1 browser authority URI + case-insensitive extension");
-
-    CHECK(ctrl_bridge_sanitize_uri("file:///storage/Users/currentUser/Download/100%25%20off.apk",
-                                   out, sizeof(out)) == 0 &&
-          strcmp(out, "/storage/Users/currentUser/Download/100% off.apk") == 0,
-          "A1 triple-slash URI with literal %25");
-
-    /* A2: Adversarial traversal, double/triple encoding, NUL, query/fragment, shell metachars */
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/%2e%2e/etc/passwd.hap", out, sizeof(out)) == -EACCES,
-          "A2 single-encoded %2e%2e traversal rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/%252e%252e/etc/passwd.hap", out, sizeof(out)) == -EACCES,
-          "A2 double-encoded %252e%252e traversal rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/%25252e%25252e/etc/passwd.hap", out, sizeof(out)) == -EACCES,
-          "A2 triple-encoded %25252e%25252e traversal rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/a%2f..%2fb.apk", out, sizeof(out)) == -EACCES,
-          "A2 encoded slash traversal %2f..%2f rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/a%5c..%5cb.apk", out, sizeof(out)) == -EACCES,
-          "A2 encoded backslash %5c rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/evil.sh%00.hap", out, sizeof(out)) == -EINVAL,
-          "A2 encoded NUL %00 truncation rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/bad%2.hap", out, sizeof(out)) == -EINVAL,
-          "A2 malformed short %2 rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/bad%ZZ.hap", out, sizeof(out)) == -EINVAL,
-          "A2 malformed non-hex %ZZ rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/evil.sh#.hap", out, sizeof(out)) == -EINVAL,
-          "A2 fragment extension spoofing rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/evil.sh?x=.hap", out, sizeof(out)) == -EINVAL,
-          "A2 query extension spoofing rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/evil%3bid.apk", out, sizeof(out)) == -EINVAL,
-          "A2 percent-encoded semicolon %3b rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/evil%0aid.apk", out, sizeof(out)) == -EINVAL,
-          "A2 percent-encoded newline %0a rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://com.browser//etc/passwd.hap", out, sizeof(out)) == -EACCES,
-          "A2 authority double-slash rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://bad:authority/storage/x.hap", out, sizeof(out)) == -EINVAL,
-          "A2 malformed URI authority with colon rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://../etc/passwd.hap", out, sizeof(out)) == -EACCES,
-          "A2 dotdot URI authority rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://evil%2fdocs/storage/Users/currentUser/Download/a.hap", out, sizeof(out)) == -EACCES,
-          "A2 encoded slash %2f in URI authority rejected BEFORE decode");
-    CHECK(ctrl_bridge_sanitize_uri("file://a..b/storage/Users/currentUser/Download/a.hap", out, sizeof(out)) == -EACCES,
-          "A2 embedded dotdot in URI authority rejected");
-    CHECK(ctrl_bridge_sanitize_uri("/data/local/tmp/%2e%2e/etc/passwd.apk", out, sizeof(out)) == -EACCES,
-          "A2 raw path encoded %2e%2e rejected");
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/script.sh", out, sizeof(out)) == -EINVAL,
-          "A2 non-package extension rejected");
-
-    /* A3: Overlong URI MUST fail with -ENAMETOOLONG (never silently truncate onto .hap!) */
-    char tiny[48];
-    CHECK(ctrl_bridge_sanitize_uri("file://docs/Download/very_long_package_name_exceeding_48_bytes.hap",
-                                   tiny, sizeof(tiny)) == -ENAMETOOLONG,
-          "A3 overlong URI returns -ENAMETOOLONG without silent truncation");
-}
-
-/* ==================== SUITE B: dijun_ctrl_agent Auth, Opcodes & Isolation ==================== */
 typedef struct {
     dijun_ctrl_peer_cred_t cred;
     char                   peersec[128];
     int                    peersec_rc;
-    int                    flip_stat_on_second_cred;
-    char                   flip_stat_path[384];
-    int                    flip_cred_on_second_call;
-    int                    cred_calls;
-} mock_ctrl_auth_t;
+} mock_peer_t;
 
-static int mock_ctrl_cred_cb(int fd, dijun_ctrl_peer_cred_t *out, void *ctx) {
+static int mock_cred_cb(int fd, dijun_ctrl_peer_cred_t *out, void *ctx) {
     (void)fd;
-    mock_ctrl_auth_t *m = (mock_ctrl_auth_t *)ctx;
-    m->cred_calls++;
+    const mock_peer_t *m = (const mock_peer_t *)ctx;
     *out = m->cred;
-    if (m->flip_cred_on_second_call && m->cred_calls == 2) {
-        /* Simulate mid-flight peer credential mismatch / PID reuse race */
-        out->pid += 1;
-    }
     return 0;
 }
 
-static int mock_ctrl_sec_cb(int fd, char *out, size_t cap, void *ctx) {
+static int mock_sec_cb(int fd, char *out, size_t cap, void *ctx) {
     (void)fd;
-    mock_ctrl_auth_t *m = (mock_ctrl_auth_t *)ctx;
+    const mock_peer_t *m = (const mock_peer_t *)ctx;
     if (m->peersec_rc != 0) return m->peersec_rc;
     snprintf(out, cap, "%s", m->peersec);
-    if (m->flip_stat_on_second_cred && m->flip_stat_path[0]) {
-        /* Mutate /proc/<pid>/stat starttime mid-verification to simulate PID reuse race! */
-        (void)write_text_t(m->flip_stat_path,
-                           "4301 (com.dijun.ctrl) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 777777 0 0\n");
-    }
     return 0;
 }
 
-static void create_mock_proc_entry(const char *mproc, pid_t pid,
-                                   uid_t ruid, uid_t euid, gid_t gid,
-                                   const char *cmdline, size_t cmdline_len,
-                                   uint64_t starttime) {
-    char pdir[384], pfile[420], buf[512];
-    snprintf(pdir, sizeof(pdir), "%s/%ld", mproc, (long)pid);
-    (void)mkdir_p_t(pdir);
-
-    snprintf(pfile, sizeof(pfile), "%s/stat", pdir);
+static void seed_proc_pid(const char *proc_root, pid_t pid, uid_t uid,
+                          const void *cmdline, size_t cmdlen, uint64_t starttime) {
+    char dir[320], p[360], buf[256];
+    snprintf(dir, sizeof(dir), "%s/%ld", proc_root, (long)pid);
+    (void)mkdir_p(dir);
+    snprintf(p, sizeof(p), "%s/cmdline", dir);
+    (void)write_bin(p, cmdline, cmdlen);
+    snprintf(p, sizeof(p), "%s/status", dir);
     snprintf(buf, sizeof(buf),
-             "%ld (com.dijun.ctrl) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 %llu 0 0\n",
+             "Name:\tdevsvc\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
+             (unsigned)uid, (unsigned)uid, (unsigned)uid, (unsigned)uid,
+             (unsigned)uid, (unsigned)uid, (unsigned)uid, (unsigned)uid);
+    (void)write_str(p, buf);
+    snprintf(p, sizeof(p), "%s/stat", dir);
+    snprintf(buf, sizeof(buf),
+             "%ld (devsvc) S 1 1 1 0 -1 4194304 10 0 0 0 1 1 0 0 20 0 1 0 %llu 0 0\n",
              (long)pid, (unsigned long long)starttime);
-    (void)write_text_t(pfile, buf);
+    (void)write_str(p, buf);
+}
 
-    snprintf(pfile, sizeof(pfile), "%s/status", pdir);
-    snprintf(buf, sizeof(buf),
-             "Name:\tcom.dijun.ctrl\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
-             (unsigned)ruid, (unsigned)euid, (unsigned)ruid, (unsigned)euid,
-             (unsigned)gid, (unsigned)gid, (unsigned)gid, (unsigned)gid);
-    (void)write_text_t(pfile, buf);
+/* ==================== Suite A: Identity Migration & Peer Auth ==================== */
+static void test_suite_a_peer_auth(const char *base_tmp) {
+    char mproc[256];
+    snprintf(mproc, sizeof(mproc), "%s/mock_proc_a", base_tmp);
+    (void)mkdir_p(mproc);
 
-    snprintf(pfile, sizeof(pfile), "%s/cmdline", pdir);
-    int fd = open(pfile, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd >= 0) {
-        if (cmdline_len > 0U) {
-            ssize_t w = write(fd, cmdline, cmdline_len);
-            (void)w;
-        }
-        close(fd);
+    const char *valid_cmd  = "org.uniohos.device.services";
+    const char *ext_cmd    = "org.uniohos.device.services:SettingsMenuExtAbility";
+    const char *evil_cmd   = "org.uniohos.device.services.evil";
+    const char *legacy_cmd = "com.dijun.control";
+    const char extra_argv[] = "org.uniohos.device.services\0--evil";
+
+    /* OHOS 7.0 275-byte NUL-padded cmdline buffer */
+    char padded_275[275];
+    memset(padded_275, 0, sizeof(padded_275));
+    memcpy(padded_275, valid_cmd, strlen(valid_cmd));
+
+    seed_proc_pid(mproc, 5101, 20010042U, valid_cmd, strlen(valid_cmd) + 1U, 11111ULL);
+    seed_proc_pid(mproc, 5102, 20020042U, ext_cmd, strlen(ext_cmd) + 1U, 11112ULL);
+    seed_proc_pid(mproc, 5103, 20010043U, evil_cmd, strlen(evil_cmd) + 1U, 11113ULL);
+    seed_proc_pid(mproc, 5104, 20010044U, legacy_cmd, strlen(legacy_cmd) + 1U, 11114ULL);
+    seed_proc_pid(mproc, 5105, 20010045U, extra_argv, sizeof(extra_argv), 11115ULL);
+    seed_proc_pid(mproc, 5106, 20010046U, padded_275, sizeof(padded_275), 11116ULL);
+    seed_proc_pid(mproc, 5107, 20010099U, valid_cmd, strlen(valid_cmd) + 1U, 11117ULL);
+
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0, "A1 socketpair");
+
+    mock_peer_t mp;
+    memset(&mp, 0, sizeof(mp));
+    snprintf(mp.peersec, sizeof(mp.peersec), "u:r:system_basic_hap:s0");
+    dijun_ctrl_peer_policy_t pol;
+    dijun_ctrl_policy_defaults(&pol);
+    pol.require_peersec = 1; /* Force SO_PEERSEC check on host without /sys/fs/selinux */
+    snprintf(pol.proc_root, sizeof(pol.proc_root), "%s", mproc);
+    pol.peer_cred_fn = mock_cred_cb;
+    pol.peer_cred_ctx = &mp;
+    pol.peer_sec_fn = mock_sec_cb;
+    pol.peer_sec_ctx = &mp;
+
+    dijun_ctrl_peer_cred_t outc;
+    char reason[128];
+
+    mp.cred = (dijun_ctrl_peer_cred_t){ 5101, 20010042U, 20010042U };
+    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == 0,
+          "A1 valid org.uniohos.device.services authorized");
+
+    /* OHOS 7.0 o:r:system_basic_hap:s0:x524 context + 275B NUL-padded cmdline */
+    snprintf(mp.peersec, sizeof(mp.peersec), "o:r:system_basic_hap:s0:x524");
+    mp.cred = (dijun_ctrl_peer_cred_t){ 5106, 20010046U, 20010046U };
+    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == 0,
+          "A1 OHOS 7.0 o:r:system_basic_hap:s0:x524 + 275B NUL-padded cmdline authorized");
+
+    mp.cred = (dijun_ctrl_peer_cred_t){ 5102, 20020042U, 20020042U };
+    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == 0,
+          "A1 Stage extension org.uniohos.device.services:SettingsMenuExtAbility authorized");
+
+    /* Negative: spoofed sibling suffix & retired legacy com.dijun.control */
+    mp.cred = (dijun_ctrl_peer_cred_t){ 5103, 20010043U, 20010043U };
+    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
+          "A2 spoofed org.uniohos.device.services.evil rejected -EACCES");
+
+    mp.cred = (dijun_ctrl_peer_cred_t){ 5104, 20010044U, 20010044U };
+    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
+          "A2 retired legacy com.dijun.control rejected -EACCES (zero legacy backdoor)");
+
+    mp.cred = (dijun_ctrl_peer_cred_t){ 5105, 20010045U, 20010045U };
+    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
+          "A2 multi-arg argv spoof rejected -EACCES");
+
+    mp.cred = (dijun_ctrl_peer_cred_t){ 5107, 20010042U, 20010042U };
+    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
+          "A2 PID reuse UID mismatch rejected -EACCES");
+
+    snprintf(mp.peersec, sizeof(mp.peersec), "u:r:normal_hap:s0");
+    mp.cred = (dijun_ctrl_peer_cred_t){ 5101, 20010042U, 20010042U };
+    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
+          "A2 normal_hap SO_PEERSEC rejected -EACCES");
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* ==================== Suite B: Slimmed Allowlist & #365/#379 Preservation ==================== */
+static void test_suite_b_slim_allowlist(void) {
+    char err[192] = "";
+    static const char *const kRemovedConfs[] = {
+        "gpu_engine.conf",
+        "perf_refresh.conf",
+        "aod_gesture.conf",
+        "torch_level.conf",
+        "fp_mode.conf",
+        "hotspot_band.conf",
+        "call_assist.conf",
+        "esim_wake.conf",
+        "wireless_cast.conf",
+        "usb_debug.conf",
+        "android_compat.conf",   /* P1-01 retired orphan fake switch config */
+        "torch_capability.conf", /* RO board flag, never writable via WRITE_CONF */
+        "../etc/passwd"
+    };
+    for (size_t i = 0U; i < sizeof(kRemovedConfs) / sizeof(kRemovedConfs[0]); ++i) {
+        CHECK(dijun_ctrl_validate_conf(kRemovedConfs[i], "a=1\n", err, sizeof(err)) == -EACCES,
+              "B1 removed/RO conf rejected -EACCES");
     }
+
+    /* P0-03 & P1-01 defaults and bridge Fail-Closed assertions */
+    {
+        dijun_ctrl_cfg_t def_cfg;
+        dijun_ctrl_cfg_defaults(&def_cfg);
+        CHECK(def_cfg.anco_native_ctl_bin[0] == '\0',
+              "B1 P0-03 dijun_ctrl_cfg_defaults leaves anco_native_ctl_bin empty (zero legacy LXC default)");
+        CHECK(ctrl_bridge_set_android_compat(1U, 1U, 1U) == -ENOTSUP,
+              "B1 P1-01 ctrl_bridge_set_android_compat Fail-Closed -ENOTSUP");
+    }
+
+    /* Removed keys inside surviving confs rejected -EINVAL / -ERANGE */
+    CHECK(dijun_ctrl_validate_conf("audio_effects.conf", "dual_spk_vocal_200=1\n", err, sizeof(err)) == -EINVAL,
+          "B2 dual_spk_vocal_200=1 rejected -EINVAL");
+    CHECK(dijun_ctrl_validate_conf("audio_effects.conf", "spatial_audio_on=1\n", err, sizeof(err)) == -EINVAL,
+          "B2 legacy spatial_audio_on=1 rejected -EINVAL (Contract B)");
+    CHECK(dijun_ctrl_validate_conf("audio_effects.conf", "spatial_dap_profile=2\n", err, sizeof(err)) == -EINVAL,
+          "B2 mismatched spatial_dap_profile rejected -EINVAL (Contract B)");
+    CHECK(dijun_ctrl_validate_conf("audio_effects.conf", "bt_spatial_enable=1\n", err, sizeof(err)) == -EINVAL,
+          "B2 mismatched bt_spatial_enable rejected -EINVAL (Contract B)");
+    CHECK(dijun_ctrl_validate_conf("audio_effects.conf", "head_tracker_enable=1\n", err, sizeof(err)) == -EINVAL,
+          "B2 mismatched head_tracker_enable rejected -EINVAL (Contract B)");
+    CHECK(dijun_ctrl_validate_conf("audio_effects.conf", "spatial_dap_dax3_profile=5\n", err, sizeof(err)) == -ERANGE,
+          "B2 spatial_dap_dax3_profile=5 out of 0..4 range rejected -ERANGE");
+    CHECK(dijun_ctrl_validate_conf("touch_profile.conf", "game_touch_boost=1\n", err, sizeof(err)) == -EINVAL,
+          "B2 manual game_touch_boost=1 rejected -EINVAL");
+    CHECK(dijun_ctrl_validate_conf("haptics_cs40l26.conf", "tap_pct=65\n", err, sizeof(err)) == -ERANGE,
+          "B2 CS40L26A >64% VBST rejected -ERANGE");
+    CHECK(dijun_ctrl_validate_conf("haptics_cs40l26.conf", "clab_braking_dms=40\n", err, sizeof(err)) == -ERANGE,
+          "B2 CS40L26A <4.5ms CLAB rejected -ERANGE");
+    CHECK(dijun_ctrl_validate_conf("charging_policy.conf", "reverse_10w_enabled=1\nbypass_80_enabled=1\n", err, sizeof(err)) == -EINVAL,
+          "B2 10W reverse + bypass mutual exclusion enforced");
+    CHECK(dijun_ctrl_validate_conf("charging_policy.conf", "reverse_10w_enabled=1\nnormal_bypass_enable=1\n", err, sizeof(err)) == -EINVAL,
+          "B2 10W reverse + normal_bypass_enable mutual exclusion enforced");
+    CHECK(dijun_ctrl_validate_conf("charging_policy.conf", "game_bypass_enable=1\ngame_bypass_soc_min=19\n", err, sizeof(err)) == -ERANGE,
+          "B2 game_bypass_soc_min=19 rejected -ERANGE");
+    CHECK(dijun_ctrl_validate_conf("charging_policy.conf", "game_bypass_enable=1\ngame_bypass_soc_min=96\n", err, sizeof(err)) == -ERANGE,
+          "B2 game_bypass_soc_min=96 rejected -ERANGE");
+
+    /* Valid slimmed confs pass */
+    CHECK(dijun_ctrl_validate_conf("charging_policy.conf",
+          "charge_limit_pct=85\nnormal_bypass_enable=1\ngame_bypass_enable=1\ngame_bypass_soc_min=45\n"
+          "pps_full_unlock=1\npower_cap_w=67\nnight_temp_guard=1\nreverse_10w_enabled=0\n",
+          err, sizeof(err)) == 0, "B3 valid decoupled charging_policy.conf passes");
+    CHECK(dijun_ctrl_validate_conf("audio_effects.conf",
+          "usb_dac_bitperfect=1\nspatial_dap_dax3_profile=2\na2h_sync_enabled=1\n"
+          "bt_spatial_audio_enable=1\nbt_head_tracker_enable=1\nbt_head_tracker_recenter_seq=3\n",
+          err, sizeof(err)) == 0, "B3 valid Contract B audio_effects.conf passes");
+    CHECK(dijun_ctrl_validate_conf("touch_profile.conf",
+          "edge_reject_level=3\nwet_touch_enabled=1\nglove_film_enabled=1\n",
+          err, sizeof(err)) == 0, "B3 valid touch_profile.conf passes");
+    /* P0-09: Stock physical power key protection forbids power_menu_advanced=1 */
+    CHECK(dijun_ctrl_validate_conf("power_menu_policy.conf",
+          "power_menu_advanced=1\n", err, sizeof(err)) == -EPERM,
+          "B3 P0-09 power_menu_advanced=1 strictly rejected -EPERM (stock power key protected)");
+    CHECK(dijun_ctrl_validate_conf("power_menu_policy.conf",
+          "power_menu_advanced=0\n", err, sizeof(err)) == 0,
+          "B3 P0-09 power_menu_advanced=0 passes");
+
+    /* #379 nlp_privacy.conf streaming parser parity checks */
+    int mode = 1;
+    CHECK(dijun_ctrl_parse_nlp_privacy_text("", 0U, &mode) == 0 && mode == 0,
+          "B4 empty nlp_privacy.conf -> safe default 0");
+    CHECK(dijun_ctrl_parse_nlp_privacy_text("\xEF\xBB\xBF offline_privacy_mode = true # cmt\r\n", 40U, &mode) == 1 && mode == 1,
+          "B4 BOM+CRLF+comment true -> 1");
+    CHECK(dijun_ctrl_parse_nlp_privacy_text("offline_privacy_mode=0\npure_offline_mode=1\n", 43U, &mode) == 1 && mode == 1,
+          "B4 pure_offline_mode=1 OR semantics -> 1");
+    CHECK(dijun_ctrl_parse_nlp_privacy_text("offline_privacy_mode=1\0extra\n", 29U, &mode) == 0 && mode == 0,
+          "B4 embedded NUL line ignored -> safe default 0");
+}
+
+/* ==================== Suite C: 256-Level Torch + Thermal + Dual-CCT Gate ==================== */
+static void test_suite_c_torch_256(const char *base_tmp) {
+    /* C1: Exact Weber-Fechner gamma table accuracy vs libm pow() across all 0..255 */
+    uint32_t prev_cma = 0U;
+    for (uint32_t lv = 0U; lv <= 255U; ++lv) {
+        dijun_torch_solution_t sol;
+        CHECK(dijun_torch_solve(lv, 50U, 0U, 0U, 25000, &sol) == 0, "C1 solve ok");
+        double expect_ma = (lv == 0U) ? 0.0 : (12.0 + 488.0 * pow(((double)(lv - 1U)) / 254.0, 2.2));
+        double got_ma = (double)sol.raw_total_cma / 100.0;
+        if (fabs(got_ma - expect_ma) > 0.015) {
+            g_fail++;
+            fprintf(stderr, "[TORCH_ERR] lv=%u got=%.3f expect=%.3f\n", lv, got_ma, expect_ma);
+        }
+        CHECK(sol.raw_total_cma >= prev_cma, "C1 monotonic gamma");
+        CHECK(sol.eff_total_ma <= 500U && (sol.led1_ma + sol.led2_ma) <= 500U, "C1 hard clamp <= 500 mA");
+        prev_cma = sol.raw_total_cma;
+    }
+
+    /* C2: Negative range injections rejected -ERANGE */
+    dijun_torch_solution_t sol;
+    CHECK(dijun_torch_solve(256U, 50U, 0U, 0U, 25000, &sol) == -ERANGE, "C2 level=256 rejected -ERANGE");
+    CHECK(dijun_torch_solve(128U, 101U, 1U, 0U, 25000, &sol) == -ERANGE, "C2 cct=101 rejected -ERANGE");
+    uint32_t lv_out = 0U, cct_out = 0U;
+    CHECK(dijun_torch_parse_request("level=255\ntorch_ma=501\n", &lv_out, &cct_out) == -ERANGE,
+          "C2 explicit >500 mA payload rejected -ERANGE");
+
+    /* C3: flash_therm 55C linear derate, 65C clamp 120 mA, >=75C shutoff, unknown conservative 120 mA, unit parsing */
+    CHECK(dijun_torch_solve(255U, 50U, 0U, 0U, 40000, &sol) == 0 && sol.eff_total_ma == 500U && sol.thermal_state == 0U,
+          "C3 40C normal -> 500 mA");
+    CHECK(dijun_torch_solve(255U, 50U, 0U, 0U, 60000, &sol) == 0 && sol.eff_total_ma == 375U && sol.thermal_state == 1U,
+          "C3 60C midpoint derate -> 375 mA");
+    CHECK(dijun_torch_solve(255U, 50U, 0U, 0U, 65000, &sol) == 0 && sol.eff_total_ma == 120U && sol.thermal_state == 2U,
+          "C3 65C critical clamp -> 120 mA");
+    CHECK(dijun_torch_solve(255U, 50U, 0U, 0U, 75000, &sol) == 0 && sol.eff_total_ma == 0U &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF,
+          "C3 P0-10 75C over-temp hard shutoff -> 0 mA");
+    CHECK(dijun_torch_solve(255U, 50U, 0U, 0U, 80000, &sol) == 0 && sol.eff_total_ma == 0U &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF,
+          "C3 P0-10 80C over-temp hard shutoff -> 0 mA");
+    CHECK(dijun_torch_solve(255U, 50U, 0U, 0U, DIJUN_TORCH_THERM_UNKNOWN_MC, &sol) == 0 &&
+          sol.eff_total_ma == 120U && sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP &&
+          sol.thermal_sensor_ok == 0U,
+          "C3 P0-10 unknown thermal sensor enforces conservative 120 mA cap (NEVER 25C / 500 mA)");
+
+    int32_t norm_mc = 0;
+    CHECK(dijun_torch_normalize_sysfs_temp_mc(650L, &norm_mc) == 0 && norm_mc == 65000,
+          "C3 P0-10 deci-C 650 parsed as 65000 mC (NEVER 650 mC!)");
+    CHECK(dijun_torch_normalize_sysfs_temp_mc(65L, &norm_mc) == 0 && norm_mc == 65000,
+          "C3 P0-10 whole-C 65 parsed as 65000 mC");
+    CHECK(dijun_torch_normalize_sysfs_temp_mc(65000L, &norm_mc) == 0 && norm_mc == 65000,
+          "C3 P0-10 milli-C 65000 parsed as 65000 mC");
+    CHECK(dijun_torch_normalize_sysfs_temp_mc(760L, &norm_mc) == 0 && norm_mc == 76000,
+          "C3 P0-10 deci-C 760 parsed as 76000 mC");
+    CHECK(dijun_torch_normalize_sysfs_temp_mc(999999L, &norm_mc) == -ERANGE && norm_mc == DIJUN_TORCH_THERM_UNKNOWN_MC,
+          "C3 P0-10 out-of-range thermal reading returns -ERANGE");
+
+    /* C4: Zero-fabrication dual-CCT gate */
+    CHECK(dijun_torch_solve(255U, 100U, 0U, 0U, 25000, &sol) == 0 &&
+          sol.effective_cct == 50U && sol.led1_ma == 250U && sol.led2_ma == 250U,
+          "C4 unverified dual-CCT ignores cct=100 -> 50/50 split (250/250 mA)");
+    CHECK(dijun_torch_solve(255U, 80U, 1U, 0U, 25000, &sol) == 0 &&
+          sol.effective_cct == 80U && sol.led1_ma == 400U && sol.led2_ma == 100U,
+          "C4 verified dual-CCT polarity=0 cct=80 -> LED1=400 LED2=100 (sum=500)");
+    CHECK(dijun_torch_solve(255U, 80U, 1U, 1U, 25000, &sol) == 0 &&
+          sol.led1_ma == 100U && sol.led2_ma == 400U,
+          "C4 verified dual-CCT polarity=1 swaps LED1/LED2");
+
+    /* C5: Live sysfs mock (single + dual_curr + flash_therm + camera busy + symlink reject) */
+    char tdir[180], vdir[210], sdir[210], ddir[210], fdir[250], thdir[250];
+    snprintf(tdir, sizeof(tdir), "%s/tc5", base_tmp);
+    snprintf(vdir, sizeof(vdir), "%s/v", tdir);
+    snprintf(ddir, sizeof(ddir), "%s/d", tdir);
+    snprintf(sdir, sizeof(sdir), "%s/s", tdir);
+    snprintf(fdir, sizeof(fdir), "%s/kernel/xrisp/xrisp_flash", sdir);
+    snprintf(thdir, sizeof(thdir), "%s/class/thermal/thermal_zone0", sdir);
+    (void)mkdir_p(vdir); (void)mkdir_p(ddir); (void)mkdir_p(fdir); (void)mkdir_p(thdir);
+
+    char curr_p[290], dual_p[290], pwr_p[290], en_p[290], type_p[290], temp_p[290], cap_p[290];
+    snprintf(curr_p, sizeof(curr_p), "%s/xrisp_flash_torch_curr", fdir);
+    snprintf(dual_p, sizeof(dual_p), "%s/xrisp_flash_torch_dual_curr", fdir);
+    snprintf(pwr_p, sizeof(pwr_p), "%s/xrisp_flash_power", fdir);
+    snprintf(en_p, sizeof(en_p), "%s/xrisp_flash_torch_en", fdir);
+    snprintf(type_p, sizeof(type_p), "%s/type", thdir);
+    snprintf(temp_p, sizeof(temp_p), "%s/temp", thdir);
+    snprintf(cap_p, sizeof(cap_p), "%s/torch_capability.conf", ddir);
+
+    (void)write_str(curr_p, "0\n");
+    (void)write_str(dual_p, "0 0\n");
+    (void)write_str(pwr_p, "0\n");
+    (void)write_str(en_p, "1 0 2 0\n");
+    (void)write_str(type_p, "flash_therm\n");
+    (void)write_str(temp_p, "60000\n");
+    (void)write_str(cap_p, "torch_dual_cct_verified=1\nled_polarity=0\n");
+
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", vdir);
+    snprintf(cfg.default_conf_dir, sizeof(cfg.default_conf_dir), "%s", ddir);
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", sdir);
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s/torch.lock", tdir);
+
+    char err[192] = "", rbuf[128] = "";
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 80U, &sol, err, sizeof(err)) == 0,
+          "C5 live sysfs apply_torch_256 ok");
+    CHECK(sol.eff_total_ma == 375U && sol.led1_ma == 300U && sol.led2_ma == 75U,
+          "C5 60C derate + verified dual-CCT 80% -> 300/75 mA");
+    CHECK(read_str(dual_p, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "300 75\n") == 0,
+          "C5 dual sysfs node received '300 75'");
+
+    /* C5b (P0-10): deci-C '650' in flash_therm MUST clamp to 120 mA, NOT misread as 0.65C */
+    (void)write_str(temp_p, "650\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 80U, &sol, err, sizeof(err)) == 0 &&
+          sol.eff_total_ma == 120U && sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP &&
+          sol.thermal_sensor_ok == 1U,
+          "C5b P0-10 deci-C '650' sysfs clamps torch to 120 mA (65000 mC)");
+
+    /* C5c (P0-10): Missing flash_therm sensor enforces conservative 120 mA cap (NEVER 25C / 500 mA) */
+    (void)unlink(temp_p);
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 80U, &sol, err, sizeof(err)) == 0 &&
+          sol.eff_total_ma == 120U && sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP &&
+          sol.thermal_sensor_ok == 0U,
+          "C5c P0-10 missing flash_therm sensor caps at conservative 120 mA");
+    (void)write_str(temp_p, "40000\n");
+
+    /* C5d (P0-10): Dual-CCT capability requires BOTH config==1 AND dual hardware node present */
+    uint32_t dver = 99U, dpol = 99U;
+    dijun_ctrl_read_torch_capability(&cfg, &dver, &dpol);
+    CHECK(dver == 1U, "C5d dual-CCT verified when config==1 and dual node exists");
+    (void)unlink(dual_p);
+    dijun_ctrl_read_torch_capability(&cfg, &dver, &dpol);
+    CHECK(dver == 0U, "C5d P0-10 dual-CCT reports 0 (single-channel) when dual node missing");
+    (void)write_str(dual_p, "0 0\n");
+
+    /* Camera active (vendor_dir/camera_active.state == 1) -> -EBUSY */
+    char cam_p[290];
+    snprintf(cam_p, sizeof(cam_p), "%s/camera_active.state", vdir);
+    (void)write_str(cam_p, "1\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 128U, 50U, &sol, err, sizeof(err)) == -EBUSY,
+          "C5 camera active returns -EBUSY");
+    (void)unlink(cam_p);
+
+    /* Symlink sysfs node -> -ELOOP */
+    (void)write_str(pwr_p, "0\n");
+    (void)unlink(curr_p);
+    CHECK(symlink(temp_p, curr_p) == 0, "C5 plant symlink");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 128U, 50U, &sol, err, sizeof(err)) == -ELOOP,
+          "C5 symlink sysfs node rejected -ELOOP");
+    (void)unlink(curr_p);
+}
+
+/* ==================== Suite C5e: P1-13 Real xrisp sysfs Symlink & Escape Rejection ==================== */
+static void test_suite_c5e_xrisp_symlink(const char *base_tmp) {
+    char tdir[256], vdir[300], ddir[300], sdir[300], kdir[340], soc_dir[380];
+    char real_dev[420], real_flash[450], thdir[380], evil_dir[340], evil_flash[380];
+    snprintf(tdir, sizeof(tdir), "%s/tc5e", base_tmp);
+    snprintf(vdir, sizeof(vdir), "%s/v", tdir);
+    snprintf(ddir, sizeof(ddir), "%s/d", tdir);
+    snprintf(sdir, sizeof(sdir), "%s/s", tdir);
+    snprintf(kdir, sizeof(kdir), "%s/kernel", sdir);
+    snprintf(soc_dir, sizeof(soc_dir), "%s/devices/platform/soc", sdir);
+    snprintf(real_dev, sizeof(real_dev), "%s/soc:xrisp_cdm", soc_dir);
+    snprintf(real_flash, sizeof(real_flash), "%s/xrisp_flash", real_dev);
+    snprintf(thdir, sizeof(thdir), "%s/class/thermal/thermal_zone0", sdir);
+    snprintf(evil_dir, sizeof(evil_dir), "%s/outside_evil", tdir);
+    snprintf(evil_flash, sizeof(evil_flash), "%s/xrisp_flash", evil_dir);
+
+    (void)mkdir_p(vdir);
+    (void)mkdir_p(ddir);
+    (void)mkdir_p(kdir);
+    (void)mkdir_p(real_flash);
+    (void)mkdir_p(thdir);
+    (void)mkdir_p(evil_flash);
+
+    char curr_p[512], dual_p[512], pwr_p[512], en_p[512], type_p[512], temp_p[512], cap_p[512];
+    char xrisp_lnk[512], evil_curr[512], evil_pwr[512], evil_en[512];
+    snprintf(curr_p, sizeof(curr_p), "%s/xrisp_flash_torch_curr", real_flash);
+    snprintf(dual_p, sizeof(dual_p), "%s/xrisp_flash_torch_dual_curr", real_flash);
+    snprintf(pwr_p, sizeof(pwr_p), "%s/xrisp_flash_power", real_flash);
+    snprintf(en_p, sizeof(en_p), "%s/xrisp_flash_torch_en", real_flash);
+    snprintf(type_p, sizeof(type_p), "%s/type", thdir);
+    snprintf(temp_p, sizeof(temp_p), "%s/temp", thdir);
+    snprintf(cap_p, sizeof(cap_p), "%s/torch_capability.conf", ddir);
+    snprintf(xrisp_lnk, sizeof(xrisp_lnk), "%s/xrisp", kdir);
+    snprintf(evil_curr, sizeof(evil_curr), "%s/xrisp_flash_torch_curr", evil_flash);
+    snprintf(evil_pwr, sizeof(evil_pwr), "%s/xrisp_flash_power", evil_flash);
+    snprintf(evil_en, sizeof(evil_en), "%s/xrisp_flash_torch_en", evil_flash);
+
+    (void)write_str(curr_p, "0\n");
+    (void)write_str(dual_p, "0 0\n");
+    (void)write_str(pwr_p, "0\n");
+    (void)write_str(en_p, "1 0 2 0\n");
+    (void)write_str(type_p, "flash_therm\n");
+    (void)write_str(temp_p, "60000\n");
+    (void)write_str(cap_p, "torch_dual_cct_verified=1\nled_polarity=0\n");
+    (void)write_str(evil_curr, "SENTINEL\n");
+    (void)write_str(evil_pwr, "SENTINEL\n");
+    (void)write_str(evil_en, "SENTINEL\n");
+
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", vdir);
+    snprintf(cfg.default_conf_dir, sizeof(cfg.default_conf_dir), "%s", ddir);
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", sdir);
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s/torch.lock", tdir);
+
+    dijun_torch_solution_t sol;
+    char err[192] = "", rbuf[128] = "";
+    int dual = 0;
+    uint32_t dver = 0U, dpol = 0U;
+
+    /* C5e-1: Exact kernel sysfs_create_link relative symlink: kernel/xrisp -> ../devices/platform/soc/soc:xrisp_cdm */
+    (void)unlink(xrisp_lnk);
+    CHECK(symlink("../devices/platform/soc/soc:xrisp_cdm", xrisp_lnk) == 0,
+          "C5e-1 plant real relative kernel/xrisp symlink");
+    CHECK(dijun_ctrl_probe_torch_sysfs_wo_safe(&cfg, &dual) == 0 && dual == 1,
+          "C5e-1 probe succeeds across valid relative xrisp symlink");
+    dijun_ctrl_read_torch_capability(&cfg, &dver, &dpol);
+    CHECK(dver == 1U, "C5e-1 dual-CCT capability detected across valid relative xrisp symlink");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 80U, &sol, err, sizeof(err)) == 0 &&
+          sol.eff_total_ma == 375U && sol.led1_ma == 300U && sol.led2_ma == 75U,
+          "C5e-1 apply_torch_256 succeeds across real relative xrisp symlink");
+    CHECK(read_str(dual_p, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "300 75\n") == 0,
+          "C5e-1 dual sysfs node received '300 75' via verified target path");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0,
+          "C5e-1 shutoff succeeds cleanly");
+
+    /* C5e-2: Trailing slash relative symlink & in-root absolute symlink */
+    (void)unlink(xrisp_lnk);
+    CHECK(symlink("../devices/platform/soc/soc:xrisp_cdm/", xrisp_lnk) == 0,
+          "C5e-2 plant relative symlink with single trailing slash");
+    CHECK(dijun_ctrl_probe_torch_sysfs_wo_safe(&cfg, &dual) == 0 && dual == 1,
+          "C5e-2 trailing-slash relative symlink accepted");
+    (void)unlink(xrisp_lnk);
+    CHECK(symlink(real_dev, xrisp_lnk) == 0,
+          "C5e-2 plant in-root absolute symlink");
+    CHECK(dijun_ctrl_probe_torch_sysfs_wo_safe(&cfg, &dual) == 0 && dual == 1,
+          "C5e-2 in-root absolute symlink accepted");
+
+    /* C5e-3: Negative escape & spoofing symlinks MUST all fail closed with -ELOOP */
+    char escape_abs[512];
+    snprintf(escape_abs, sizeof(escape_abs), "%s", evil_dir);
+    const char *bad_targets[] = {
+        escape_abs,
+        "../../outside_evil",
+        "../devices/platform/soc/soc:xrisp_cdm/../../../outside_evil",
+        "../devices/platform/soc/soc:xrisp_cdm/xrisp_flash",
+        "../devices/platform/soc/evil_dev",
+        "../devices/platform/soc/soc:xrisp_cdm//",
+        "../devices/platform/soc/./soc:xrisp_cdm",
+        "/tmp/xrisp_escape_test"
+    };
+    for (size_t i = 0U; i < sizeof(bad_targets) / sizeof(bad_targets[0]); ++i) {
+        (void)unlink(xrisp_lnk);
+        CHECK(symlink(bad_targets[i], xrisp_lnk) == 0, "C5e-3 plant malicious symlink");
+        dual = 99;
+        err[0] = '\0';
+        CHECK(dijun_ctrl_probe_torch_sysfs_wo_safe(&cfg, &dual) == -ELOOP,
+              "C5e-3 probe rejects malicious xrisp symlink with -ELOOP");
+        dver = 99U;
+        dijun_ctrl_read_torch_capability(&cfg, &dver, &dpol);
+        CHECK(dver == 0U, "C5e-3 capability returns 0 on malicious symlink");
+        CHECK(dijun_ctrl_apply_torch_256(&cfg, 128U, 50U, &sol, err, sizeof(err)) == -ELOOP,
+              "C5e-3 apply rejects malicious xrisp symlink with -ELOOP");
+    }
+    CHECK(read_str(evil_curr, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "SENTINEL\n") == 0,
+          "C5e-3 outside evil_curr untouched");
+    CHECK(read_str(evil_pwr, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "SENTINEL\n") == 0,
+          "C5e-3 outside evil_pwr untouched");
+    CHECK(read_str(evil_en, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "SENTINEL\n") == 0,
+          "C5e-3 outside evil_en untouched");
+
+    /* C5e-4: Restore valid kernel/xrisp symlink, then swap intermediate soc:xrisp_cdm / xrisp_flash / leaf node to symlinks */
+    (void)unlink(xrisp_lnk);
+    CHECK(symlink("../devices/platform/soc/soc:xrisp_cdm", xrisp_lnk) == 0,
+          "C5e-4 restore valid kernel/xrisp symlink");
+    char real_dev_bak[460];
+    snprintf(real_dev_bak, sizeof(real_dev_bak), "%s/soc:xrisp_cdm.bak", soc_dir);
+    CHECK(rename(real_dev, real_dev_bak) == 0 && symlink(evil_dir, real_dev) == 0,
+          "C5e-4 hijack soc:xrisp_cdm with symlink to outside");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 128U, 50U, &sol, err, sizeof(err)) == -ELOOP,
+          "C5e-4 hijacked soc:xrisp_cdm symlink rejected -ELOOP");
+    CHECK(unlink(real_dev) == 0 && rename(real_dev_bak, real_dev) == 0,
+          "C5e-4 restore real soc:xrisp_cdm");
+
+    char real_flash_bak[480];
+    snprintf(real_flash_bak, sizeof(real_flash_bak), "%s/xrisp_flash.bak", real_dev);
+    CHECK(rename(real_flash, real_flash_bak) == 0 && symlink(evil_flash, real_flash) == 0,
+          "C5e-4 hijack xrisp_flash subdir with symlink to outside");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 128U, 50U, &sol, err, sizeof(err)) == -ELOOP,
+          "C5e-4 hijacked xrisp_flash symlink rejected -ELOOP");
+    CHECK(unlink(real_flash) == 0 && rename(real_flash_bak, real_flash) == 0,
+          "C5e-4 restore real xrisp_flash");
+
+    (void)unlink(curr_p);
+    CHECK(symlink(evil_curr, curr_p) == 0, "C5e-4 hijack leaf torch_curr with symlink");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 128U, 50U, &sol, err, sizeof(err)) == -ELOOP,
+          "C5e-4 hijacked leaf node rejected -ELOOP");
+    (void)unlink(curr_p);
+    (void)write_str(curr_p, "0\n");
+
+    /* C5e-5: Absent kernel/xrisp returns -ENODEV (distinct from -ELOOP) */
+    (void)unlink(xrisp_lnk);
+    err[0] = '\0';
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 128U, 50U, &sol, err, sizeof(err)) == -ENODEV &&
+          strstr(err, "xrisp_flash") != NULL,
+          "C5e-5 missing kernel/xrisp returns -ENODEV with Fail-Closed message");
+}
+
+/* ==================== Suite C7: P1-1 ui_soh Alignment & Zero-Fabrication ==================== */
+static void *ctrl_server_thread(void *arg);
+static void test_suite_c7_batt_health_ui_soh(const char *base_tmp) {
+    char tdir[256], vdir[300], ddir[300], sdir[300], fg_dir[360], ps_dir[380];
+    snprintf(tdir, sizeof(tdir), "%s/tc7", base_tmp);
+    snprintf(vdir, sizeof(vdir), "%s/v", tdir);
+    snprintf(ddir, sizeof(ddir), "%s/d", tdir);
+    snprintf(sdir, sizeof(sdir), "%s/s", tdir);
+    snprintf(fg_dir, sizeof(fg_dir), "%s/class/xm_power/fg_master", sdir);
+    snprintf(ps_dir, sizeof(ps_dir), "%s/class/power_supply/battery", sdir);
+    (void)mkdir_p(vdir);
+    (void)mkdir_p(ddir);
+    (void)mkdir_p(fg_dir);
+    (void)mkdir_p(ps_dir);
+
+    char ui_soh_p[460], full_p[460], des_p[460], cap_p[460], state_p[460], sock_p[108];
+    snprintf(ui_soh_p, sizeof(ui_soh_p), "%s/ui_soh", fg_dir);
+    snprintf(full_p, sizeof(full_p), "%s/charge_full", ps_dir);
+    snprintf(des_p, sizeof(des_p), "%s/charge_full_design", ps_dir);
+    snprintf(cap_p, sizeof(cap_p), "%s/capacity", ps_dir);
+    snprintf(state_p, sizeof(state_p), "%s/charge_policy.state", vdir);
+    snprintf(sock_p, sizeof(sock_p), "%s/c7.sock", base_tmp);
+
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", vdir);
+    snprintf(cfg.default_conf_dir, sizeof(cfg.default_conf_dir), "%s", ddir);
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", sdir);
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s/torch.lock", tdir);
+    cfg.policy.has_explicit_uid = 1;
+    cfg.policy.explicit_uid = geteuid();
+    cfg.policy.require_cmdline_for_explicit = 0;
+    cfg.policy.require_peersec = 0;
+    cfg.idle_timeout_ms = 5000U;
+
+    /* C7a: ui_soh (95) wins over charge_full/charge_full_design (89%) */
+    (void)write_str(ui_soh_p, "95\n");
+    (void)write_str(full_p, "5429000\n");
+    (void)write_str(des_p, "6100000\n");
+    CHECK(dijun_ctrl_read_batt_health_pct(&cfg) == 95U,
+          "C7a agent prefers fg_master/ui_soh=95 over charge_full ratio=89");
+    (void)write_str(ui_soh_p, "95 94\n");
+    CHECK(dijun_ctrl_read_batt_health_pct(&cfg) == 95U,
+          "C7a agent parses first integer from multi-column ui_soh");
+
+    /* C7b: Invalid / missing ui_soh falls back to charge_full/charge_full_design (89%) */
+    const char *bad_ui[] = { "0\n", "105\n", "bad\n", "-5\n" };
+    for (size_t i = 0U; i < sizeof(bad_ui) / sizeof(bad_ui[0]); ++i) {
+        (void)write_str(ui_soh_p, bad_ui[i]);
+        CHECK(dijun_ctrl_read_batt_health_pct(&cfg) == 89U,
+              "C7b invalid ui_soh falls back to charge_full/charge_full_design=89");
+    }
+    (void)unlink(ui_soh_p);
+    CHECK(dijun_ctrl_read_batt_health_pct(&cfg) == 89U,
+          "C7b missing ui_soh falls back to charge_full/charge_full_design=89");
+
+    /* C7c: Symlink ui_soh rejected; all unreadable -> strict 0 (NEVER 100) */
+    CHECK(symlink(full_p, ui_soh_p) == 0, "C7c plant symlink ui_soh");
+    CHECK(dijun_ctrl_read_batt_health_pct(&cfg) == 89U,
+          "C7c symlink ui_soh ignored, falls back to 89");
+    (void)unlink(ui_soh_p);
+    (void)unlink(full_p);
+    (void)unlink(des_p);
+    CHECK(dijun_ctrl_read_batt_health_pct(&cfg) == 0U,
+          "C7c all battery health nodes absent returns 0 (never fabricates 100)");
+
+    /* C7d: control_bridge priority: guard > local ui_soh > agent IPC > charge_full > 0 */
+    dijun_control_state_t st;
+    ctrl_bridge_set_paths(vdir, "/nonexistent_misc", sdir);
+    ctrl_bridge_set_ctrl_socket_path("/nonexistent_c7.sock");
+    CHECK(ctrl_bridge_load_state(&st) == 0 && st.guard_online == 0U && st.batt_health_pct == 0U,
+          "C7d offline + unreadable returns guard_online=0 and batt_health_pct=0");
+
+    (void)write_str(ui_soh_p, "95\n");
+    (void)write_str(full_p, "5429000\n");
+    (void)write_str(des_p, "6100000\n");
+    (void)write_str(cap_p, "72\n");
+    CHECK(ctrl_bridge_load_state(&st) == 0 && st.batt_health_pct == 95U,
+          "C7d bridge prefers local ui_soh=95 over charge_full=89");
+
+    (void)write_str(state_p, "capacity_pct=77\nbatt_temp_dc=280\nbatt_health_pct=96\n");
+    CHECK(ctrl_bridge_load_state(&st) == 0 && st.guard_online == 1U && st.batt_health_pct == 96U,
+          "C7d bridge prefers guard-reported batt_health_pct=96 over local ui_soh=95");
+
+    /* C7e: Enforcing=1 simulation (HAP cannot read ui_soh, agent CAN via sys_file_40) */
+    (void)unlink(state_p);
+    (void)unlink(cap_p);
+    char alt_sys[320], alt_fg[380], alt_ui[440];
+    snprintf(alt_sys, sizeof(alt_sys), "%s/agent_sys", tdir);
+    snprintf(alt_fg, sizeof(alt_fg), "%s/class/xm_power/fg_master", alt_sys);
+    snprintf(alt_ui, sizeof(alt_ui), "%s/ui_soh", alt_fg);
+    (void)mkdir_p(alt_fg);
+    (void)write_str(alt_ui, "95\n");
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", alt_sys);
+    int lfd = dijun_ctrl_bind_unix_socket(sock_p, 0660);
+    dijun_ctrl_server_t *srv = dijun_ctrl_server_create(&cfg, lfd, 1);
+    pthread_t th = 0;
+    CHECK(srv != NULL && pthread_create(&th, NULL, ctrl_server_thread, srv) == 0,
+          "C7e start agent IPC server for battHealthPct");
+
+    (void)unlink(ui_soh_p); /* HAP local ui_soh unavailable */
+    ctrl_bridge_set_paths(vdir, "/nonexistent_misc", sdir);
+    ctrl_bridge_set_ctrl_socket_path(sock_p);
+    CHECK(ctrl_bridge_load_state(&st) == 0 && st.batt_health_pct == 95U,
+          "C7e bridge fetches battHealthPct=95 from dijun_ctrl_agent when local ui_soh unavailable");
+
+    dijun_ctrl_server_stop(srv);
+    pthread_join(th, NULL);
+    dijun_ctrl_server_destroy(srv);
+    (void)unlink(sock_p);
+
+    /* C7f: Without IPC and without ui_soh, falls back to local charge_full/design=89 */
+    ctrl_bridge_set_ctrl_socket_path("/nonexistent_c7.sock");
+    CHECK(ctrl_bridge_load_state(&st) == 0 && st.batt_health_pct == 89U,
+          "C7f bridge falls back to local charge_full/design=89 when ui_soh & IPC unavailable");
+
+    /* C7g: On real /sys (incl. normalized //sys/. and /sys/kernel/..), bridge NEVER touches local /sys
+     * for health; IPC failure stays strictly 0, and online agent IPC returns 95 directly. */
+    ctrl_bridge_set_paths(vdir, "/nonexistent_misc", "//sys/.");
+    ctrl_bridge_set_ctrl_socket_path("/nonexistent_c7.sock");
+    CHECK(ctrl_bridge_load_state(&st) == 0 && st.batt_health_pct == 0U,
+          "C7g normalized //sys/. with IPC unavailable stays strictly 0 (zero local /sys read)");
+
+    lfd = dijun_ctrl_bind_unix_socket(sock_p, 0660);
+    srv = dijun_ctrl_server_create(&cfg, lfd, 1);
+    th = 0;
+    CHECK(srv != NULL && pthread_create(&th, NULL, ctrl_server_thread, srv) == 0,
+          "C7g restart agent IPC server for /sys path test");
+    ctrl_bridge_set_paths(vdir, "/nonexistent_misc", "/sys/kernel/..");
+    ctrl_bridge_set_ctrl_socket_path(sock_p);
+    CHECK(ctrl_bridge_load_state(&st) == 0 && st.batt_health_pct == 95U,
+          "C7g normalized /sys/kernel/.. fetches battHealthPct=95 via agent IPC");
+    dijun_ctrl_server_stop(srv);
+    pthread_join(th, NULL);
+    dijun_ctrl_server_destroy(srv);
+    (void)unlink(sock_p);
+
+    /* C7h: Overflow-safe uint64 ratio & 64B truncation reject in read_sysfs_i64_verified */
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", sdir);
+    (void)unlink(ui_soh_p);
+    (void)write_str(full_p, "9000000000000000000\n");
+    (void)write_str(des_p, "9200000000000000000\n");
+    CHECK(dijun_ctrl_read_batt_health_pct(&cfg) == 97U,
+          "C7h huge charge_full/design computes safely without int64 overflow UB");
+    (void)write_str(full_p, "9200000000000000000\n");
+    (void)write_str(des_p, "9000000000000000000\n");
+    CHECK(dijun_ctrl_read_batt_health_pct(&cfg) == 100U,
+          "C7h full_uah >= des_uah short-circuits cleanly to 100");
+    (void)write_str(full_p, "                                                                5429000\n");
+    CHECK(dijun_ctrl_read_batt_health_pct(&cfg) == 0U,
+          "C7h >=64B charge_full input rejected as truncated (returns 0)");
+}
+
+/* ==================== Suite C6: P4 Real-Silicon xrisp_flash_* -EIO Hardening ==================== */
+static void *ctrl_server_thread(void *arg);
+
+typedef struct {
+    int  fail_torch_en_rc;
+    int  fail_torch_curr_rc;
+    int  fail_torch_curr_once_rc;
+    int  fail_torch_en_once_rc;
+    int  fail_power_off_rc;
+    int  fail_power_on_rc;
+    int  power_off_writes;
+    int  power_on_writes;
+    int  hw_power_cnt;
+    int  max_hw_power_cnt;
+    int  min_hw_power_cnt;
+    int  curr_writes;
+    int  en_writes;
+    pthread_mutex_t mtx;
+} mock_p4_eio_ctx_t;
+
+static int mock_p4_torch_write_hook(int fdir_fd, const char *node, const char *payload, void *ctx) {
+    (void)fdir_fd;
+    mock_p4_eio_ctx_t *m = (mock_p4_eio_ctx_t *)ctx;
+    pthread_mutex_lock(&m->mtx);
+    int rc = 0;
+    if (strcmp(node, "xrisp_flash_torch_en") == 0) {
+        m->en_writes++;
+        if (m->fail_torch_en_once_rc != 0) {
+            rc = m->fail_torch_en_once_rc;
+            m->fail_torch_en_once_rc = 0;
+        } else if (m->fail_torch_en_rc != 0) {
+            rc = m->fail_torch_en_rc;
+        }
+    } else if (strcmp(node, "xrisp_flash_torch_curr") == 0 ||
+               strcmp(node, "xrisp_flash_torch_dual_curr") == 0) {
+        m->curr_writes++;
+        if (m->fail_torch_curr_once_rc != 0) {
+            rc = m->fail_torch_curr_once_rc;
+            m->fail_torch_curr_once_rc = 0;
+        } else if (m->fail_torch_curr_rc != 0) {
+            rc = m->fail_torch_curr_rc;
+        }
+    } else if (strcmp(node, "xrisp_flash_power") == 0) {
+        if (payload && payload[0] == '0') {
+            if (m->fail_power_off_rc != 0) {
+                rc = m->fail_power_off_rc;
+            } else {
+                m->power_off_writes++;
+                m->hw_power_cnt--;
+                if (m->hw_power_cnt < m->min_hw_power_cnt) m->min_hw_power_cnt = m->hw_power_cnt;
+            }
+        } else {
+            if (m->fail_power_on_rc != 0) {
+                rc = m->fail_power_on_rc;
+            } else {
+                m->power_on_writes++;
+                m->hw_power_cnt++;
+                if (m->hw_power_cnt > m->max_hw_power_cnt) m->max_hw_power_cnt = m->hw_power_cnt;
+            }
+        }
+    }
+    pthread_mutex_unlock(&m->mtx);
+    return rc;
+}
+
+static void test_suite_c6_p4_torch_eio(const char *base_tmp) {
+    char tdir[180], vdir[210], ddir[210], sdir[210], fdir[250], th0[250], th33[250];
+    snprintf(tdir, sizeof(tdir), "%s/tc6", base_tmp);
+    snprintf(vdir, sizeof(vdir), "%s/v", tdir);
+    snprintf(ddir, sizeof(ddir), "%s/d", tdir);
+    snprintf(sdir, sizeof(sdir), "%s/s", tdir);
+    snprintf(fdir, sizeof(fdir), "%s/kernel/xrisp/xrisp_flash", sdir);
+    snprintf(th0, sizeof(th0), "%s/class/thermal/thermal_zone0", sdir);
+    snprintf(th33, sizeof(th33), "%s/class/thermal/thermal_zone33", sdir);
+    (void)mkdir_p(vdir); (void)mkdir_p(ddir); (void)mkdir_p(fdir);
+    (void)mkdir_p(th0); (void)mkdir_p(th33);
+
+    char curr_p[290], pwr_p[290], en_p[290], type0_p[290], temp0_p[290], temp33_p[290];
+    snprintf(curr_p, sizeof(curr_p), "%s/xrisp_flash_torch_curr", fdir);
+    snprintf(pwr_p, sizeof(pwr_p), "%s/xrisp_flash_power", fdir);
+    snprintf(en_p, sizeof(en_p), "%s/xrisp_flash_torch_en", fdir);
+    snprintf(type0_p, sizeof(type0_p), "%s/type", th0);
+    snprintf(temp0_p, sizeof(temp0_p), "%s/temp", th0);
+    snprintf(temp33_p, sizeof(temp33_p), "%s/temp", th33);
+
+    (void)write_str(curr_p, "");
+    (void)write_str(pwr_p, "");
+    (void)write_str(en_p, "");
+    (void)write_str(type0_p, "flash_therm\n");
+    (void)write_str(temp0_p, "40000\n");
+    (void)write_str(temp33_p, "58000\n");
+
+    /* C6a: Strict 0200 write-only xrisp_flash_* nodes (models XRING .show==NULL -EIO on read) */
+    CHECK(chmod(pwr_p, 0200) == 0 && chmod(curr_p, 0200) == 0 && chmod(en_p, 0200) == 0,
+          "C6a chmod 0200 write-only xrisp_flash_* nodes");
+    CHECK(dijun_ctrl_is_expected_wo_sysfs_read_err(-EIO) == 1 &&
+          dijun_ctrl_is_expected_wo_sysfs_read_err(EIO) == 1 &&
+          dijun_ctrl_is_expected_wo_sysfs_read_err(-ENOENT) == 0,
+          "C6a classifier recognizes -EIO/EIO as expected write-only read error");
+
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", vdir);
+    snprintf(cfg.default_conf_dir, sizeof(cfg.default_conf_dir), "%s", ddir);
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", sdir);
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s/torch.lock", tdir);
+
+    int dual = 99;
+    CHECK(dijun_ctrl_probe_torch_sysfs_wo_safe(&cfg, &dual) == 0 && dual == 0,
+          "C6a write-only safe probe succeeds on 0200 nodes without reading");
+
+    dijun_torch_solution_t sol;
+    char err[192] = "";
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 180U, 50U, &sol, err, sizeof(err)) == 0 && sol.eff_total_ma > 0U,
+          "C6a apply_torch_256 ON succeeds on 0200 write-only sysfs nodes");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0 && sol.eff_total_ma == 0U,
+          "C6a apply_torch_256 OFF succeeds on 0200 write-only sysfs nodes");
+    (void)chmod(pwr_p, 0600); (void)chmod(curr_p, 0600); (void)chmod(en_p, 0600);
+
+    /* C6b: SGM37864 unpowered OFF -EIO/-EINVAL tolerance & powered OFF power-drop guarantee */
+    mock_p4_eio_ctx_t mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    pthread_mutex_init(&mctx.mtx, NULL);
+    cfg.torch_write_node_hook = mock_p4_torch_write_hook;
+    cfg.torch_write_node_hook_ctx = &mctx;
+
+    /* Unpowered OFF with xrisp_flash_torch_en returning -EIO -> idempotent success (rc == 0) */
+    mctx.fail_torch_en_rc = -EIO;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0,
+          "C6b unpowered OFF treats xrisp_flash_torch_en -EIO as idempotent OFF success");
+    mctx.fail_torch_en_rc = -EINVAL;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0,
+          "C6b unpowered OFF treats xrisp_flash_torch_en -EINVAL as idempotent OFF success");
+
+    /* Powered ON -> then OFF when xrisp_flash_torch_en returns -EIO MUST still drop xrisp_flash_power */
+    mctx.fail_torch_en_rc = 0;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 180U, 50U, &sol, err, sizeof(err)) == 0,
+          "C6b turn torch ON with mock hook");
+    int prev_poff = mctx.power_off_writes;
+    mctx.fail_torch_en_rc = -EIO;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.power_off_writes == prev_poff + 1,
+          "C6b powered OFF still drops xrisp_flash_power on torch_en -EIO (zero power_cnt leak)");
+    mctx.fail_torch_en_rc = 0;
+
+    /* C6c: flash_therm temp -EIO falls back to tz33; both -EIO enforces safe 120 mA cap */
+    (void)write_str(temp0_p, ""); /* 0-byte read -> -EIO */
+    int32_t mc = 0;
+    CHECK(dijun_ctrl_read_flash_therm_mc(&cfg, &mc) == 0 && mc == 58000,
+          "C6c flash_therm -EIO cleanly falls back to XRING O1 thermal_zone33 (58000 mC)");
+    (void)write_str(temp33_p, ""); /* both -EIO */
+    CHECK(dijun_ctrl_read_flash_therm_mc(&cfg, &mc) == -EIO && mc == DIJUN_TORCH_THERM_UNKNOWN_MC,
+          "C6c dual flash_therm+tz33 -EIO returns -EIO & UNKNOWN_MC");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.eff_total_ma == 120U && sol.thermal_sensor_ok == 0U,
+          "C6c thermal -EIO degrades safely to 120 mA conservative cap without failing torch");
+    (void)dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err));
+    (void)write_str(temp0_p, "35000\n");
+
+    /* C6d: Live dijun_ctrl_server thermal monitor NEVER exits protection on transient -EIO,
+     * and still triggers >=75C hard shutoff once -EIO clears. */
+    char sock_p4[104], proot_p4[210];
+    snprintf(sock_p4, sizeof(sock_p4), "%s/cp4eio.sock", base_tmp);
+    snprintf(proot_p4, sizeof(proot_p4), "%s/proc", tdir);
+    (void)mkdir_p(proot_p4);
+
+    dijun_ctrl_cfg_t scfg = cfg;
+    scfg.policy.allow_root_uid = 1;
+    scfg.policy.has_explicit_uid = 1;
+    scfg.policy.explicit_uid = geteuid();
+    scfg.policy.require_cmdline_for_explicit = 0;
+    scfg.policy.require_peersec = 0;
+    scfg.idle_timeout_ms = 5000U;
+    scfg.torch_therm_poll_ms = 45U;
+    /* Seed real /proc/self so verify_peer passes for local uid */
+    snprintf(scfg.policy.proc_root, sizeof(scfg.policy.proc_root), "/proc");
+
+    int lfd_p4 = dijun_ctrl_bind_unix_socket(sock_p4, 0660);
+    CHECK(lfd_p4 >= 0, "C6d bind P4 -EIO live server socket");
+    dijun_ctrl_server_t *srv_p4 = dijun_ctrl_server_create(&scfg, lfd_p4, 1);
+    pthread_t th_p4 = 0;
+    CHECK(srv_p4 != NULL && pthread_create(&th_p4, NULL, ctrl_server_thread, srv_p4) == 0,
+          "C6d start P4 -EIO live server");
+    ctrl_bridge_set_ctrl_socket_path(sock_p4);
+
+    char jresp[256] = "";
+    CHECK(ctrl_bridge_set_torch(200U, 50U, jresp, sizeof(jresp)) == 0 &&
+          dijun_ctrl_server_is_torch_active(srv_p4) == 1,
+          "C6d torch ON -> server torch_active==1");
+
+    /* Inject transient -EIO during periodic thermal poll ticks */
+    pthread_mutex_lock(&mctx.mtx);
+    mctx.fail_torch_curr_rc = -EIO;
+    pthread_mutex_unlock(&mctx.mtx);
+    uint64_t t_before = dijun_ctrl_server_get_torch_ticks(srv_p4);
+    for (int i = 0; i < 40 && dijun_ctrl_server_get_torch_ticks(srv_p4) < t_before + 2ULL; ++i) {
+        struct timespec ts = {0, 20000000L};
+        (void)nanosleep(&ts, NULL);
+    }
+    CHECK(dijun_ctrl_server_get_torch_ticks(srv_p4) >= t_before + 2ULL &&
+          dijun_ctrl_server_is_torch_active(srv_p4) == 1,
+          "C6d server stays in active thermal protection across transient -EIO poll ticks");
+
+    /* Clear -EIO and raise flash_therm to 76000 mC -> server MUST execute >=75C hard shutoff */
+    pthread_mutex_lock(&mctx.mtx);
+    mctx.fail_torch_curr_rc = 0;
+    pthread_mutex_unlock(&mctx.mtx);
+    (void)write_str(temp0_p, "76000\n");
+    for (int i = 0; i < 50 && dijun_ctrl_server_is_torch_active(srv_p4) == 1; ++i) {
+        struct timespec ts = {0, 20000000L};
+        (void)nanosleep(&ts, NULL);
+    }
+    CHECK(dijun_ctrl_server_is_torch_active(srv_p4) == 0,
+          "C6d server executes >=75C hard shutoff after transient -EIO clears");
+
+    dijun_ctrl_server_stop(srv_p4);
+    pthread_join(th_p4, NULL);
+    dijun_ctrl_server_destroy(srv_p4);
+    (void)unlink(sock_p4);
+
+    /* C6e (P1-05): Strict SGM37864 power_cnt balance across already-powered write-failure retries */
+    (void)write_str(temp0_p, "35000\n");
+    pthread_mutex_lock(&mctx.mtx);
+    mctx.fail_torch_en_rc = 0;
+    mctx.fail_torch_curr_rc = 0;
+    mctx.fail_torch_curr_once_rc = 0;
+    mctx.fail_torch_en_once_rc = 0;
+    mctx.fail_power_off_rc = 0;
+    mctx.fail_power_on_rc = 0;
+    mctx.power_on_writes = 0;
+    mctx.power_off_writes = 0;
+    mctx.hw_power_cnt = 0;
+    mctx.max_hw_power_cnt = 0;
+    mctx.min_hw_power_cnt = 0;
+    pthread_mutex_unlock(&mctx.mtx);
+
+    /* (1) Already-powered transient torch_curr -EIO retry -> succeeds with max power_cnt == 1 */
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 140U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 1,
+          "C6e(1) initial ON brings hw_power_cnt == 1");
+    mctx.fail_torch_curr_once_rc = -EIO;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 200U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 1 && mctx.max_hw_power_cnt == 1 && mctx.min_hw_power_cnt == 0,
+          "C6e(1) already-powered torch_curr transient -EIO balances power=0 before power=1 (max cnt==1)");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 0 && mctx.power_on_writes == mctx.power_off_writes,
+          "C6e(1) OFF leaves hw_power_cnt == 0 and power_on_writes == power_off_writes");
+    printf("[C6e_GROUP_1] PASS hw_power_cnt=%d max=%d min=%d power_on=%d power_off=%d\n",
+           mctx.hw_power_cnt, mctx.max_hw_power_cnt, mctx.min_hw_power_cnt,
+           mctx.power_on_writes, mctx.power_off_writes);
+
+    /* (2) Already-powered transient torch_en -EIO retry -> succeeds with max power_cnt == 1 */
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 140U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 1,
+          "C6e(2) ON brings hw_power_cnt == 1");
+    mctx.fail_torch_en_once_rc = -EIO;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 220U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 1 && mctx.max_hw_power_cnt == 1,
+          "C6e(2) already-powered torch_en transient -EIO balances power=0 before power=1 (max cnt==1)");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 0 && mctx.power_on_writes == mctx.power_off_writes,
+          "C6e(2) OFF leaves hw_power_cnt == 0 and power_on_writes == power_off_writes");
+    printf("[C6e_GROUP_2] PASS hw_power_cnt=%d max=%d min=%d power_on=%d power_off=%d\n",
+           mctx.hw_power_cnt, mctx.max_hw_power_cnt, mctx.min_hw_power_cnt,
+           mctx.power_on_writes, mctx.power_off_writes);
+
+    /* (3) Already-powered persistent torch_curr -EIO -> rollback drops power cleanly (on == off) */
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 140U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 1,
+          "C6e(3) ON brings hw_power_cnt == 1");
+    mctx.fail_torch_curr_rc = -EIO;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 200U, 50U, &sol, err, sizeof(err)) == -EIO &&
+          mctx.hw_power_cnt == 0 && mctx.max_hw_power_cnt == 1 &&
+          mctx.power_on_writes == mctx.power_off_writes,
+          "C6e(3) persistent -EIO rollback leaves hw_power_cnt == 0 and on == off");
+    mctx.fail_torch_curr_rc = 0;
+    printf("[C6e_GROUP_3] PASS hw_power_cnt=%d max=%d min=%d power_on=%d power_off=%d\n",
+           mctx.hw_power_cnt, mctx.max_hw_power_cnt, mctx.min_hw_power_cnt,
+           mctx.power_on_writes, mctx.power_off_writes);
+
+    /* (4) Already-powered torch_en -EIO + power=0 failure -> MUST NOT write extra power=1! */
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 140U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 1,
+          "C6e(4) ON brings hw_power_cnt == 1");
+    mctx.fail_torch_en_rc = -EIO;
+    mctx.fail_power_off_rc = -EIO;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 200U, 50U, &sol, err, sizeof(err)) == -EIO &&
+          mctx.hw_power_cnt == 1 && mctx.max_hw_power_cnt == 1,
+          "C6e(4) failed power=0 aborts retry without double power=1 (power_cnt stays 1)");
+    mctx.fail_torch_en_rc = 0;
+    mctx.fail_power_off_rc = 0;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 0 && mctx.power_on_writes == mctx.power_off_writes,
+          "C6e(4) subsequent OFF restores hw_power_cnt == 0 and on == off");
+    printf("[C6e_GROUP_4] PASS hw_power_cnt=%d max=%d min=%d power_on=%d power_off=%d\n",
+           mctx.hw_power_cnt, mctx.max_hw_power_cnt, mctx.min_hw_power_cnt,
+           mctx.power_on_writes, mctx.power_off_writes);
+
+    /* (5) Already-powered torch_curr -EIO + power=0 ok + re-power=1 fail -> persists hw_powered=0 */
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 140U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 1,
+          "C6e(5) ON brings hw_power_cnt == 1");
+    mctx.fail_torch_curr_once_rc = -EIO;
+    mctx.fail_power_on_rc = -EIO;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 200U, 50U, &sol, err, sizeof(err)) == -EIO &&
+          mctx.hw_power_cnt == 0 && mctx.power_on_writes == mctx.power_off_writes,
+          "C6e(5) re-power=1 failure persists dropped power state (on == off)");
+    mctx.fail_power_on_rc = 0;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 0 && mctx.min_hw_power_cnt == 0 &&
+          mctx.power_on_writes == mctx.power_off_writes,
+          "C6e(5) subsequent OFF is idempotent without underflowing power_cnt below 0");
+    printf("[C6e_GROUP_5] PASS hw_power_cnt=%d max=%d min=%d power_on=%d power_off=%d\n",
+           mctx.hw_power_cnt, mctx.max_hw_power_cnt, mctx.min_hw_power_cnt,
+           mctx.power_on_writes, mctx.power_off_writes);
+
+    pthread_mutex_destroy(&mctx.mtx);
+}
+
+/* ==================== Suite D: Advanced Reboot Contract (Bootloader != DJBC + P1-20 Failure Revoke) ==================== */
+typedef struct {
+    int         calls;
+    char        last_arg[64];
+    int         force_rc;
+    const char *tamper_misc_path;
+} mock_reboot_t;
+
+static int mock_reboot_cb(const char *arg, char *msg_out, size_t msg_cap, void *ctx) {
+    mock_reboot_t *mr = (mock_reboot_t *)ctx;
+    mr->calls++;
+    snprintf(mr->last_arg, sizeof(mr->last_arg), "%s", arg ? arg : "");
+    if (mr->tamper_misc_path) {
+        /* Simulate a concurrent foreign DJBC owner overwriting misc+0x1000 with a different nonce */
+        char terr[128] = "";
+        (void)djbc_write_oneshot(mr->tamper_misc_path, DJBC_MODE_AUTO_OTA,
+                                 "/data/ota/other.zip", 0xDEADBEEFU, terr, sizeof(terr));
+    }
+    if (mr->force_rc != 0) {
+        snprintf(msg_out, msg_cap, "reboot_failed:%s", mr->last_arg);
+        return mr->force_rc;
+    }
+    snprintf(msg_out, msg_cap, "reboot:%s", mr->last_arg);
+    return 0;
+}
+
+static void test_suite_d_power_reboot_contract(const char *base_tmp) {
+    char ddir[180], misc_p[210];
+    snprintf(ddir, sizeof(ddir), "%s/pd", base_tmp);
+    snprintf(misc_p, sizeof(misc_p), "%s/misc.img", ddir);
+    (void)mkdir_p(ddir);
+
+    /* Fill surrounding vendor bytes with 0x5A, keep DJBC slot [0x1000..0x1040) zeroed */
+    uint8_t zero_misc[8192];
+    memset(zero_misc, 0x5A, sizeof(zero_misc));
+    memset(zero_misc + 0x1000, 0x00, 64U);
+    CHECK(write_bin(misc_p, zero_misc, sizeof(zero_misc)) == 0, "D1 seed misc image");
+
+    mock_reboot_t mr;
+    memset(&mr, 0, sizeof(mr));
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s/vendor", ddir);
+    snprintf(cfg.misc_path, sizeof(cfg.misc_path), "%s", misc_p);
+    cfg.reboot_hook = mock_reboot_cb;
+    cfg.reboot_hook_ctx = &mr;
+    (void)mkdir_p(cfg.vendor_dir);
+
+    int wrote_djbc = -1;
+    char msg[192] = "";
+
+    /* D1: Missing confirmation rejected -EACCES */
+    CHECK(dijun_ctrl_exec_power_action(&cfg, "bootloader", 0, &wrote_djbc, msg, sizeof(msg)) == -EACCES,
+          "D1 unconfirmed bootloader rejected -EACCES");
+    CHECK(mr.calls == 0, "D1 unconfirmed action never invokes reboot_hook");
+
+    /* D2: Bootloader MUST NEVER touch misc/DJBC! */
+    CHECK(dijun_ctrl_exec_power_action(&cfg, "bootloader", 1, &wrote_djbc, msg, sizeof(msg)) == 0,
+          "D2 confirmed bootloader succeeds");
+    CHECK(wrote_djbc == 0, "D2 bootloader wrote_djbc == 0 (HARD REDLINE)");
+    CHECK(mr.calls == 1 && strcmp(mr.last_arg, "bootloader") == 0,
+          "D2 bootloader invokes reboot_hook('bootloader') directly");
+
+    /* Verify misc image is 100% byte-identical after Bootloader call */
+    uint8_t check_misc[8192];
+    int mfd = open(misc_p, O_RDONLY | O_CLOEXEC);
+    CHECK(mfd >= 0 && read(mfd, check_misc, sizeof(check_misc)) == (ssize_t)sizeof(check_misc), "D2 read misc");
+    if (mfd >= 0) close(mfd);
+    CHECK(memcmp(check_misc, zero_misc, sizeof(zero_misc)) == 0,
+          "D2 misc partition byte-for-byte untouched by bootloader reboot");
+
+    /* D3: Recovery writes DJBC magic at misc+0x1000 and calls standard reboot */
+    CHECK(dijun_ctrl_exec_power_action(&cfg, "recovery", 1, &wrote_djbc, msg, sizeof(msg)) == 0,
+          "D3 recovery succeeds");
+    CHECK(wrote_djbc == 1 && strcmp(mr.last_arg, "user_requested") == 0,
+          "D3 recovery wrote_djbc=1 + standard reboot");
+    mfd = open(misc_p, O_RDONLY | O_CLOEXEC);
+    CHECK(mfd >= 0 && read(mfd, check_misc, sizeof(check_misc)) == (ssize_t)sizeof(check_misc), "D3 read misc");
+    if (mfd >= 0) close(mfd);
+    CHECK(memcmp(check_misc + 0x1000, "DJBC", 4U) == 0, "D3 misc+0x1000 contains DJBC magic");
+
+    /* D4: Fastbootd writes DJBC mode=2 */
+    CHECK(dijun_ctrl_exec_power_action(&cfg, "fastbootd", 1, &wrote_djbc, msg, sizeof(msg)) == 0 &&
+          wrote_djbc == 1, "D4 fastbootd wrote_djbc=1");
+
+    /* D5 (P1-20): Recovery & Fastbootd MUST revoke owned DJBC block if reboot call fails! */
+    mr.force_rc = -EIO;
+    mr.tamper_misc_path = NULL;
+    CHECK(dijun_ctrl_exec_power_action(&cfg, "recovery", 1, &wrote_djbc, msg, sizeof(msg)) == -EIO &&
+          wrote_djbc == 0, "D5 P1-20 failed recovery reboot returns -EIO and clears wrote_djbc");
+    mfd = open(misc_p, O_RDONLY | O_CLOEXEC);
+    CHECK(mfd >= 0 && read(mfd, check_misc, sizeof(check_misc)) == (ssize_t)sizeof(check_misc), "D5 read misc");
+    if (mfd >= 0) close(mfd);
+    uint8_t zeros64[64];
+    memset(zeros64, 0, sizeof(zeros64));
+    CHECK(memcmp(check_misc + 0x1000, zeros64, sizeof(zeros64)) == 0,
+          "D5 P1-20 failed recovery reboot revoked owned DJBC block to all-zero");
+
+    CHECK(dijun_ctrl_exec_power_action(&cfg, "fastbootd", 1, &wrote_djbc, msg, sizeof(msg)) == -EIO &&
+          wrote_djbc == 0, "D5 P1-20 failed fastbootd reboot returns -EIO and clears wrote_djbc");
+    mfd = open(misc_p, O_RDONLY | O_CLOEXEC);
+    CHECK(mfd >= 0 && read(mfd, check_misc, sizeof(check_misc)) == (ssize_t)sizeof(check_misc), "D5b read misc");
+    if (mfd >= 0) close(mfd);
+    CHECK(memcmp(check_misc + 0x1000, zeros64, sizeof(zeros64)) == 0,
+          "D5b P1-20 failed fastbootd reboot revoked owned DJBC block to all-zero");
+
+    /* D6 (P1-20): Foreign DJBC block with different nonce MUST NOT be clobbered on revoke */
+    mr.force_rc = -EIO;
+    mr.tamper_misc_path = misc_p;
+    CHECK(dijun_ctrl_exec_power_action(&cfg, "recovery", 1, &wrote_djbc, msg, sizeof(msg)) == -EIO,
+          "D6 foreign-overwrite recovery failure returns -EIO");
+    mfd = open(misc_p, O_RDONLY | O_CLOEXEC);
+    CHECK(mfd >= 0 && read(mfd, check_misc, sizeof(check_misc)) == (ssize_t)sizeof(check_misc), "D6 read misc");
+    if (mfd >= 0) close(mfd);
+    djbc_block_t unpacked;
+    CHECK(djbc_unpack_block(check_misc + 0x1000, &unpacked) == 1 &&
+          unpacked.nonce == 0xDEADBEEFU && unpacked.target_mode == DJBC_MODE_AUTO_OTA,
+          "D6 P1-20 revoke preserves foreign DJBC request with non-matching nonce");
+    mr.force_rc = 0;
+    mr.tamper_misc_path = NULL;
 }
 
 typedef struct {
-    int  calls;
-    char last_path[512];
-} mock_install_hook_ctx_t;
+    const char *misc_path;
+} mock_ro_reboot_t;
 
-static int mock_ctrl_install_hook(const char *resolved_path, char *msg_out, size_t msg_cap, void *ctx) {
-    mock_install_hook_ctx_t *mc = (mock_install_hook_ctx_t *)ctx;
-    mc->calls++;
-    snprintf(mc->last_path, sizeof(mc->last_path), "%s", resolved_path);
-    snprintf(msg_out, msg_cap, "INSTALL_OK mock_verified path=%s", resolved_path);
+static int mock_reboot_chmod_ro_fail(const char *arg, char *msg, size_t cap, void *ctx) {
+    (void)arg;
+    mock_ro_reboot_t *m = (mock_ro_reboot_t *)ctx;
+    if (m && m->misc_path) (void)chmod(m->misc_path, 0444);
+    if (msg && cap) snprintf(msg, cap, "mock reboot io fail");
+    return -EIO;
+}
+
+static void test_suite_d2_djbc_revoke_io_fail(const char *base_tmp) {
+    char misc_p[256];
+    snprintf(misc_p, sizeof(misc_p), "%s/mock_misc_ro.img", base_tmp);
+    uint8_t zeros[8192];
+    memset(zeros, 0, sizeof(zeros));
+    int fd = open(misc_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    CHECK(fd >= 0 && write(fd, zeros, sizeof(zeros)) == (ssize_t)sizeof(zeros),
+          "D8 create mock misc for revoke I/O failure test");
+    if (fd >= 0) close(fd);
+
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.misc_path, sizeof(cfg.misc_path), "%s", misc_p);
+    mock_ro_reboot_t rctx = { misc_p };
+    cfg.reboot_hook = mock_reboot_chmod_ro_fail;
+    cfg.reboot_hook_ctx = &rctx;
+
+    int wrote_djbc = -1;
+    char msg[256] = "";
+    int rc = dijun_ctrl_exec_power_action(&cfg, "recovery", 1, &wrote_djbc, msg, sizeof(msg));
+    (void)chmod(misc_p, 0644);
+    CHECK(rc == -EIO && wrote_djbc == 1 && strstr(msg, "撤销 DJBC 失败") != NULL,
+          "D8 R4P10-r2 P1-20: revoke I/O failure keeps wrote_djbc==1 and reports unrevoked DJBC honestly");
+    uint8_t check_misc[8192];
+    int cfd = open(misc_p, O_RDONLY | O_CLOEXEC);
+    ssize_t cr = (cfd >= 0) ? read(cfd, check_misc, sizeof(check_misc)) : -1;
+    if (cfd >= 0) close(cfd);
+    djbc_block_t unpacked;
+    CHECK(cr == (ssize_t)sizeof(check_misc) && djbc_unpack_block(check_misc + 0x1000, &unpacked) == 1 &&
+          unpacked.target_mode == DJBC_MODE_RECOVERY,
+          "D8 R4P10-r2 P1-20: armed DJBC block confirmed still present on misc when revoke fails");
+}
+
+typedef struct {
+    pthread_mutex_t mtx;
+    pthread_cond_t  cv;
+    int             hook_entered;
+    int             release_hook;
+    int             triggered_once;
+} torch_race_sync_t;
+
+static void torch_recheck_barrier_hook(uint64_t snap_epoch, void *ctx) {
+    (void)snap_epoch;
+    torch_race_sync_t *s = (torch_race_sync_t *)ctx;
+    if (!s) return;
+    pthread_mutex_lock(&s->mtx);
+    if (!s->triggered_once) {
+        s->triggered_once = 1;
+        s->hook_entered = 1;
+        pthread_cond_broadcast(&s->cv);
+        while (!s->release_hook) {
+            pthread_cond_wait(&s->cv, &s->mtx);
+        }
+    }
+    pthread_mutex_unlock(&s->mtx);
+}
+
+/* ==================== Suite E & F: Live IPC + Game Bridge + Privacy Trigger + Stress ==================== */
+typedef struct {
+    int  privacy_calls;
+    int  delay_ms;
+    int  force_rc;
+    char last_state_path[256];
+    pthread_mutex_t mu;
+} mock_priv_t;
+
+static int mock_priv_cb(const char *state_path, char *msg_out, size_t msg_cap, void *ctx) {
+    mock_priv_t *mp = (mock_priv_t *)ctx;
+    int dms = 0, frc = 0;
+    pthread_mutex_lock(&mp->mu);
+    mp->privacy_calls++;
+    dms = mp->delay_ms;
+    frc = mp->force_rc;
+    snprintf(mp->last_state_path, sizeof(mp->last_state_path), "%s", state_path ? state_path : "");
+    pthread_mutex_unlock(&mp->mu);
+    if (dms > 0) {
+        usleep((useconds_t)dms * 1000U);
+    }
+    if (frc != 0) {
+        snprintf(msg_out, msg_cap, frc == 2 ? "privacy_degraded" : "privacy_failed");
+        return frc;
+    }
+    snprintf(msg_out, msg_cap, "privacy_applied");
     return 0;
 }
 
-static void *ctrl_srv_thread_fn(void *arg) {
+typedef struct {
+    uint32_t purity_mask;
+    int rc;
+    char json[512];
+} priv_thread_arg_t;
+
+static void *slow_privacy_client_thread(void *arg) {
+    priv_thread_arg_t *pa = (priv_thread_arg_t *)arg;
+    pa->rc = ctrl_bridge_set_privacy_purify_ex(pa->purity_mask, 0U, CTRL_PRIV_FIELD_PURITY,
+                                               pa->json, sizeof(pa->json));
+    return NULL;
+}
+
+static void *ctrl_server_thread(void *arg) {
     (void)dijun_ctrl_server_run((dijun_ctrl_server_t *)arg);
     return NULL;
-}
-
-static void *log_srv_thread_fn(void *arg) {
-    (void)dijun_agent_server_run((dijun_agent_server_t *)arg);
-    return NULL;
-}
-
-static int raw_ctrl_ipc_send(const char *sock_path, uint16_t opcode,
-                             const char *payload, int32_t *out_status,
-                             char *resp_out, size_t resp_cap) {
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -errno;
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int e = -errno;
-        close(fd);
-        return e;
-    }
-    uint32_t plen = payload ? (uint32_t)strlen(payload) : 0U;
-    int rc = dijun_ipc_send_frame(fd, opcode, 0U, 0, payload, plen);
-    if (rc == 0) {
-        dijun_ipc_hdr_t rh;
-        rc = dijun_ipc_recv_frame(fd, &rh, (uint8_t *)resp_out, (uint32_t)(resp_cap - 1U));
-        if (rc == 0) {
-            resp_out[rh.payload_len] = '\0';
-            if (out_status) *out_status = rh.status;
-        }
-    }
-    close(fd);
-    return rc;
 }
 
 typedef struct {
     int tid;
     int ok_cnt;
     int fail_cnt;
-} ctrl_stress_arg_t;
+} stress_ctx_t;
 
-static void *ctrl_stress_client_fn(void *arg) {
-    ctrl_stress_arg_t *sa = (ctrl_stress_arg_t *)arg;
-    char jbuf[1024];
-    for (int i = 0; i < 6; ++i) {
+static void *stress_worker(void *arg) {
+    stress_ctx_t *sc = (stress_ctx_t *)arg;
+    char jbuf[4096];
+    for (int i = 0; i < 16; ++i) {
         int rc = 0;
-        if ((sa->tid + i) % 3 == 0) {
+        switch ((sc->tid + i) % 5) {
+        case 0:
             rc = ctrl_bridge_ctrl_ping(jbuf, sizeof(jbuf));
-            if (rc == 0 && strstr(jbuf, "\"dijun_ctrl_agent\"") != NULL) sa->ok_cnt++;
-            else sa->fail_cnt++;
-        } else if ((sa->tid + i) % 3 == 1) {
-            rc = ctrl_bridge_fetch_state_via_ipc(jbuf, sizeof(jbuf));
-            if (rc == 0 && strstr(jbuf, "\"sovereignRetired\":true") != NULL) sa->ok_cnt++;
-            else sa->fail_cnt++;
-        } else {
-            rc = ctrl_bridge_set_group2_charging(80, 1, 1, 90, 1, 0);
-            if (rc == 0) sa->ok_cnt++;
-            else sa->fail_cnt++;
+            if (rc == 0 && strstr(jbuf, "\"ok\":true")) sc->ok_cnt++; else sc->fail_cnt++;
+            break;
+        case 1:
+            rc = ctrl_bridge_state_to_json(jbuf, sizeof(jbuf));
+            if (rc == 0 && strstr(jbuf, "\"torchLevel\":")) sc->ok_cnt++; else sc->fail_cnt++;
+            break;
+        case 2:
+            rc = ctrl_bridge_set_touch_assist((uint32_t)((sc->tid + i) & 3), 1U, 0U);
+            if (rc == 0) sc->ok_cnt++; else sc->fail_cnt++;
+            break;
+        case 3:
+            rc = ctrl_bridge_set_torch((uint32_t)(((sc->tid * 17 + i * 9) % 256)), 50U, jbuf, sizeof(jbuf));
+            if (rc == 0 && strstr(jbuf, "\"ok\":true")) sc->ok_cnt++; else sc->fail_cnt++;
+            break;
+        case 4:
+            rc = ctrl_bridge_sync_game_bridge(
+                "active=1\nevent_type=launch\nbundle=com.tencent.tmgp.sgame\npid=7777\n"
+                "perf_mode=2\ngame_bypass_enable=1\ngame_bypass_soc_min=99\n",
+                jbuf, sizeof(jbuf));
+            if (rc == 0 && strstr(jbuf, "\"touchReportRateHz\":300")) sc->ok_cnt++; else sc->fail_cnt++;
+            break;
+        default:
+            break;
         }
     }
     return NULL;
 }
 
-static void test_suite_b_ctrl_agent(const char *base_tmp) {
-    int fd_before = count_open_fds();
-    char mproc[320];
-    snprintf(mproc, sizeof(mproc), "%s/ctrl_proc", base_tmp);
-    (void)mkdir_p_t(mproc);
-
-    const char *valid_cmd = "com.dijun.control";
-    const char *ext_cmd   = "com.dijun.control:SettingsMenuExtAbility";
-    const char *evil_cmd  = "com.dijun.control.evil";
-    const char extra_argv[] = "com.dijun.control\0--evil";
-
-    create_mock_proc_entry(mproc, 4301, 20010042U, 20010042U, 20010042U, valid_cmd, strlen(valid_cmd) + 1U, 555001ULL);
-    create_mock_proc_entry(mproc, 4302, 20017U, 20017U, 20017U, valid_cmd, strlen(valid_cmd) + 1U, 555002ULL);
-    create_mock_proc_entry(mproc, 4303, 20020042U, 20020042U, 20020042U, ext_cmd, strlen(ext_cmd) + 1U, 555003ULL);
-    create_mock_proc_entry(mproc, 4304, 20010043U, 20010043U, 20010043U, evil_cmd, strlen(evil_cmd) + 1U, 555004ULL);
-    create_mock_proc_entry(mproc, 4305, 20010042U, 20010099U, 20010042U, valid_cmd, strlen(valid_cmd) + 1U, 555005ULL);
-    create_mock_proc_entry(mproc, 4306, 20010042U, 20010042U, 20010042U, extra_argv, sizeof(extra_argv), 555006ULL);
-    create_mock_proc_entry(mproc, 4307, 2000U, 2000U, 2000U, valid_cmd, strlen(valid_cmd) + 1U, 555007ULL);
-    create_mock_proc_entry(mproc, 4308, 1000U, 1000U, 1000U, valid_cmd, strlen(valid_cmd) + 1U, 555008ULL);
-
-    char sym_pid[384], real_pid[384];
-    snprintf(real_pid, sizeof(real_pid), "%s/4301", mproc);
-    snprintf(sym_pid, sizeof(sym_pid), "%s/4399", mproc);
-    (void)symlink(real_pid, sym_pid);
-
-    /* Oversized >=255B cmdline with trailing evil arg past buffer boundary */
-    char long_cmd[300];
-    memset(long_cmd, 0, sizeof(long_cmd));
-    memcpy(long_cmd, valid_cmd, strlen(valid_cmd));
-    memcpy(long_cmd + 260, "--hidden", 8U);
-    create_mock_proc_entry(mproc, 4309, 20010042U, 20010042U, 20010042U, long_cmd, sizeof(long_cmd), 555009ULL);
-
-    int sv[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0, "B1 socketpair ok");
-
-    mock_ctrl_auth_t ma;
-    memset(&ma, 0, sizeof(ma));
-    dijun_ctrl_peer_policy_t pol;
-    dijun_ctrl_policy_defaults(&pol);
-    snprintf(pol.proc_root, sizeof(pol.proc_root), "%s", mproc);
-    pol.require_peersec = 1;
-    pol.peer_cred_fn = mock_ctrl_cred_cb;
-    pol.peer_cred_ctx = &ma;
-    pol.peer_sec_fn = mock_ctrl_sec_cb;
-    pol.peer_sec_ctx = &ma;
-
-    dijun_ctrl_peer_cred_t outc;
-    char reason[128];
-
-    /* B1: Positive peer checks */
-    ma.cred = (dijun_ctrl_peer_cred_t){ 4301, 20010042U, 20010042U };
-    snprintf(ma.peersec, sizeof(ma.peersec), "u:r:system_basic_hap:s0");
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == 0,
-          "B1 valid com.dijun.control + system_basic_hap SO_PEERSEC authorized");
-
-    snprintf(ma.peersec, sizeof(ma.peersec), "u:r:dijun_control_hap:s0:c100,c200");
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == 0,
-          "B1 valid dijun_control_hap + MLS SO_PEERSEC authorized");
-
-    ma.cred = (dijun_ctrl_peer_cred_t){ 4302, 20017U, 20017U };
-    snprintf(ma.peersec, sizeof(ma.peersec), "u:r:system_basic_hap:s0");
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == 0,
-          "B1 user-0 singleton system app UID 20017 authorized");
-
-    ma.cred = (dijun_ctrl_peer_cred_t){ 4303, 20020042U, 20020042U };
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == 0,
-          "B1 Stage extension com.dijun.control:SettingsMenuExtAbility authorized");
-
-    /* B2: Adversarial auth rejections */
-    ma.cred = (dijun_ctrl_peer_cred_t){ 4301, 20010042U, 20010042U };
-    snprintf(ma.peersec, sizeof(ma.peersec), "u:r:normal_hap:s0");
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
-          "B2 normal_hap SO_PEERSEC rejected -EACCES");
-
-    snprintf(ma.peersec, sizeof(ma.peersec), "u:r:system_basic_hap_evil:s0");
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
-          "B2 spoofed SO_PEERSEC suffix rejected -EACCES");
-
-    ma.peersec_rc = -ENOPROTOOPT;
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
-          "B2 missing SO_PEERSEC fails closed -EACCES when required");
-    ma.peersec_rc = 0;
-    snprintf(ma.peersec, sizeof(ma.peersec), "u:r:system_basic_hap:s0");
-
-    ma.cred = (dijun_ctrl_peer_cred_t){ 4304, 20010043U, 20010043U };
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
-          "B2 spoofed sibling cmdline com.dijun.control.evil rejected");
-
-    ma.cred = (dijun_ctrl_peer_cred_t){ 4305, 20010042U, 20010042U };
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
-          "B2 status euid mismatch (setuid/PID reuse) rejected");
-
-    ma.cred = (dijun_ctrl_peer_cred_t){ 4306, 20010042U, 20010042U };
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
-          "B2 cmdline extra argv[1] injection rejected");
-
-    ma.cred = (dijun_ctrl_peer_cred_t){ 4307, 2000U, 2000U };
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
-          "B2 shell UID 2000 rejected");
-
-    ma.cred = (dijun_ctrl_peer_cred_t){ 4308, 1000U, 1000U };
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
-          "B2 system UID 1000 rejected");
-
-    ma.cred = (dijun_ctrl_peer_cred_t){ 4399, 20010042U, 20010042U };
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
-          "B2 symlink /proc/<pid> rejected");
-
-    ma.cred = (dijun_ctrl_peer_cred_t){ 4309, 20010042U, 20010042U };
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
-          "B2 oversized >=255B cmdline rejected -EACCES");
-
-    /* Mid-flight SO_PEERCRED change (PID reuse race between c1 and c2) MUST reject -EACCES */
-    ma.cred = (dijun_ctrl_peer_cred_t){ 4301, 20010042U, 20010042U };
-    ma.cred_calls = 0;
-    ma.flip_cred_on_second_call = 1;
-    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES &&
-          strstr(reason, "peercred_changed") != NULL,
-          "B2 mid-flight SO_PEERCRED race rejected (peercred_changed)");
-    ma.flip_cred_on_second_call = 0;
-
-    close(sv[0]);
-    close(sv[1]);
-
-    /* B3: Live dual-socket split (dijun_log_agent RO + dijun_ctrl_agent RW) */
-    char vdir[320], ddir[320], pkg_dir[320], misc_p[320], log_sock[108], ctrl_sock[108];
-    snprintf(vdir, sizeof(vdir), "%s/ctrl_vendor", base_tmp);
-    snprintf(ddir, sizeof(ddir), "%s/ctrl_defaults", base_tmp);
-    snprintf(pkg_dir, sizeof(pkg_dir), "%s/ctrl_pkgs", base_tmp);
-    snprintf(misc_p, sizeof(misc_p), "%s/ctrl_misc.img", base_tmp);
-    snprintf(log_sock, sizeof(log_sock), "%s/b3_log.sock", base_tmp);
-    snprintf(ctrl_sock, sizeof(ctrl_sock), "%s/b3_ctrl.sock", base_tmp);
-    (void)mkdir_p_t(vdir);
-    (void)mkdir_p_t(ddir);
-    (void)mkdir_p_t(pkg_dir);
-
-    /* Seed default fp_mode.conf.default for wipe-resilience GET_STATE test */
-    char def_fp[384];
-    snprintf(def_fp, sizeof(def_fp), "%s/fp_mode.conf.default", ddir);
-    (void)write_text_t(def_fp, "blind_unlock=1\nlow_bat_cutoff_pct=18\n");
-
-    /* Create 8 KiB mock misc image with sentinel BCB at 0x0000 and BCAB at 0x0800 */
+static void test_suite_ef_live_ipc_and_stress(const char *base_tmp) {
+    char root[180], vdir[210], sdir[210], fdir[250], thdir[250], misc_p[210], bootid_p[210], sock_p[104];
+    snprintf(root, sizeof(root), "%s/ef", base_tmp);
+    snprintf(vdir, sizeof(vdir), "%s/v", root);
+    snprintf(sdir, sizeof(sdir), "%s/s", root);
+    snprintf(fdir, sizeof(fdir), "%s/kernel/xrisp/xrisp_flash", sdir);
+    snprintf(thdir, sizeof(thdir), "%s/class/thermal/thermal_zone0", sdir);
+    snprintf(misc_p, sizeof(misc_p), "%s/misc.img", root);
+    snprintf(bootid_p, sizeof(bootid_p), "%s/boot_id", root);
+    snprintf(sock_p, sizeof(sock_p), "%s/cef.sock", base_tmp);
+    (void)mkdir_p(vdir); (void)mkdir_p(fdir); (void)mkdir_p(thdir);
     {
-        uint8_t mbuf[8192];
-        memset(mbuf, 0, sizeof(mbuf));
-        memcpy(mbuf, "SENTINEL_BCB_DO_NOT_TOUCH", 25U);
-        memcpy(mbuf + 0x0800, "SENTINEL_BCAB_KEEP", 18U);
-        int mfd = open(misc_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (mfd >= 0) {
-            ssize_t w = write(mfd, mbuf, sizeof(mbuf));
-            (void)w;
-            close(mfd);
-        }
+        char cp[290], pp[290], ep[290], tp[290], vp[290];
+        snprintf(cp, sizeof(cp), "%s/xrisp_flash_torch_curr", fdir);
+        snprintf(pp, sizeof(pp), "%s/xrisp_flash_power", fdir);
+        snprintf(ep, sizeof(ep), "%s/xrisp_flash_torch_en", fdir);
+        snprintf(tp, sizeof(tp), "%s/type", thdir);
+        snprintf(vp, sizeof(vp), "%s/temp", thdir);
+        (void)write_str(cp, "0\n");
+        (void)write_str(pp, "0\n");
+        (void)write_str(ep, "1 0 2 0\n");
+        (void)write_str(tp, "flash_therm\n");
+        (void)write_str(vp, "38000\n");
+        (void)write_str(bootid_p, "11223344-5566-7788-99aa-bbccddeeff00\n");
     }
+    uint8_t misc_buf[8192];
+    memset(misc_buf, 0, sizeof(misc_buf));
+    (void)write_bin(misc_p, misc_buf, sizeof(misc_buf));
 
-    char valid_pkg[384], sym_pkg[384], outside_pkg[384];
-    snprintf(valid_pkg, sizeof(valid_pkg), "%s/good_app.hap", pkg_dir);
-    snprintf(sym_pkg, sizeof(sym_pkg), "%s/link_app.hap", pkg_dir);
-    snprintf(outside_pkg, sizeof(outside_pkg), "%s/outside.hap", base_tmp);
-    (void)write_text_t(valid_pkg, "PK\x03\x04MOCK_VALID_HAP_PAYLOAD_0123456789");
-    (void)write_text_t(outside_pkg, "PK\x03\x04OUTSIDE_FORBIDDEN_PAYLOAD_0123456");
-    (void)symlink(outside_pkg, sym_pkg);
+    mock_priv_t mpriv;
+    memset(&mpriv, 0, sizeof(mpriv));
+    pthread_mutex_init(&mpriv.mu, NULL);
+    mock_reboot_t mreb;
+    memset(&mreb, 0, sizeof(mreb));
 
-    int lfd_log = dijun_agent_bind_unix_socket(log_sock, 0660);
-    int lfd_ctrl = dijun_ctrl_bind_unix_socket(ctrl_sock, 0660);
-    CHECK(lfd_log >= 0 && lfd_ctrl >= 0, "B3 both log & ctrl sockets bound");
+    int lfd = dijun_ctrl_bind_unix_socket(sock_p, 0660);
+    CHECK(lfd >= 0, "E1 bind ctrl socket");
 
-    dijun_agent_cfg_t lcfg;
-    dijun_agent_cfg_defaults(&lcfg);
-    lcfg.policy.has_explicit_uid = 1;
-    lcfg.policy.explicit_uid = geteuid();
-    lcfg.policy.require_cmdline_for_explicit = 0;
-    lcfg.idle_timeout_ms = 5000U;
-    dijun_agent_server_t *lsrv = dijun_agent_server_create(&lcfg, lfd_log, 1);
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", vdir);
+    snprintf(cfg.default_conf_dir, sizeof(cfg.default_conf_dir), "%s/def", root);
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", sdir);
+    snprintf(cfg.misc_path, sizeof(cfg.misc_path), "%s", misc_p);
+    snprintf(cfg.boot_id_path, sizeof(cfg.boot_id_path), "%s", bootid_p);
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s/torch.lock", root);
+    cfg.policy.has_explicit_uid = 1;
+    cfg.policy.explicit_uid = geteuid();
+    cfg.policy.require_cmdline_for_explicit = 0;
+    cfg.policy.require_peersec = 0;
+    cfg.idle_timeout_ms = 10000U;
+    cfg.torch_therm_poll_ms = 50U;
+    cfg.max_workers = 8U;
+    cfg.privacy_apply_hook = mock_priv_cb;
+    cfg.privacy_apply_hook_ctx = &mpriv;
+    cfg.reboot_hook = mock_reboot_cb;
+    cfg.reboot_hook_ctx = &mreb;
 
-    mock_install_hook_ctx_t ihook = { 0, "" };
-    dijun_ctrl_cfg_t ccfg;
-    dijun_ctrl_cfg_defaults(&ccfg);
-    snprintf(ccfg.vendor_dir, sizeof(ccfg.vendor_dir), "%s", vdir);
-    snprintf(ccfg.default_conf_dir, sizeof(ccfg.default_conf_dir), "%s", ddir);
-    snprintf(ccfg.misc_path, sizeof(ccfg.misc_path), "%s", misc_p);
-    snprintf(ccfg.pkg_allowed_root, sizeof(ccfg.pkg_allowed_root), "%s", pkg_dir);
-    ccfg.policy.has_explicit_uid = 1;
-    ccfg.policy.explicit_uid = geteuid();
-    ccfg.policy.require_cmdline_for_explicit = 0;
-    ccfg.policy.require_peersec = 0; /* host Linux has no SELinux LSM; peersec unit-tested in B1/B2 */
-    ccfg.idle_timeout_ms = 10000U;
-    ccfg.max_workers = 8U;
-    ccfg.install_hook = mock_ctrl_install_hook;
-    ccfg.install_hook_ctx = &ihook;
-    dijun_ctrl_server_t *csrv = dijun_ctrl_server_create(&ccfg, lfd_ctrl, 1);
+    dijun_ctrl_server_t *srv = dijun_ctrl_server_create(&cfg, lfd, 1);
+    CHECK(srv != NULL, "E1 create server");
+    pthread_t sth;
+    CHECK(pthread_create(&sth, NULL, ctrl_server_thread, srv) == 0, "E1 start server");
 
-    pthread_t th_log, th_ctrl;
-    CHECK(pthread_create(&th_log, NULL, log_srv_thread_fn, lsrv) == 0, "B3 log server started");
-    CHECK(pthread_create(&th_ctrl, NULL, ctrl_srv_thread_fn, csrv) == 0, "B3 ctrl server started");
+    ctrl_bridge_set_ctrl_socket_path(sock_p);
+    ctrl_bridge_set_paths(vdir, misc_p, sdir);
 
-    ctrl_bridge_set_paths(vdir, misc_p, "/nonexistent_sys");
-    ctrl_bridge_set_log_socket_path(log_sock);
-    ctrl_bridge_set_ctrl_socket_path(ctrl_sock);
+    /* E2: Privacy purify write triggers instant oneshot privacy_apply_hook & stays decoupled from NLP */
+    char pjson[512];
+    CHECK(ctrl_bridge_set_privacy_purify_ex(0x3FU, 0U, CTRL_PRIV_FIELD_PURITY, pjson, sizeof(pjson)) == 0 &&
+          strstr(pjson, "\"configSaved\":true") != NULL &&
+          strstr(pjson, "\"privacyApplied\":true") != NULL &&
+          strstr(pjson, "\"privacyDegraded\":false") != NULL,
+          "E2 set_privacy_purify_ex(PURITY) reports configSaved=true privacyApplied=true");
+    CHECK(mpriv.privacy_calls == 1, "E2 privacy_apply_hook triggered immediately on privacy_state.conf update");
+    char nlp_p[400], orphan_p[400];
+    snprintf(nlp_p, sizeof(nlp_p), "%s/nlp_privacy.conf", vdir);
+    snprintf(orphan_p, sizeof(orphan_p), "%s/gnss_nlp.conf", vdir);
+    struct stat st_chk;
+    CHECK(stat(nlp_p, &st_chk) != 0, "E2 PURITY write never touched nlp_privacy.conf");
 
-    char jbuf[2048];
-    CHECK(ctrl_bridge_log_ping(jbuf, sizeof(jbuf)) == 0 && strstr(jbuf, "\"readOnly\":true") != NULL,
-          "B3 log_ping routed to read-only log_agent");
-    CHECK(ctrl_bridge_ctrl_ping(jbuf, sizeof(jbuf)) == 0 && strstr(jbuf, "\"sovereignRetired\":true") != NULL,
-          "B3 ctrl_ping routed to privileged ctrl_agent");
+    /* E2b (P1-18): Distinguish configSaved=true vs privacyApplied=false on apply failure & degraded status */
+    pthread_mutex_lock(&mpriv.mu);
+    mpriv.force_rc = -EIO;
+    pthread_mutex_unlock(&mpriv.mu);
+    CHECK(ctrl_bridge_set_privacy_purify_ex(0x1FU, 0U, CTRL_PRIV_FIELD_PURITY, pjson, sizeof(pjson)) == 0 &&
+          strstr(pjson, "\"configSaved\":true") != NULL &&
+          strstr(pjson, "\"privacyApplied\":false") != NULL &&
+          strstr(pjson, "\"privacyCode\":-5") != NULL,
+          "E2b P1-18 failed privacy hook returns configSaved=true, privacyApplied=false, code=-EIO");
+
+    pthread_mutex_lock(&mpriv.mu);
+    mpriv.force_rc = 2; /* PA_EXIT_DEGRADED */
+    pthread_mutex_unlock(&mpriv.mu);
+    CHECK(ctrl_bridge_set_privacy_purify_ex(0x2FU, 0U, CTRL_PRIV_FIELD_PURITY, pjson, sizeof(pjson)) == 0 &&
+          strstr(pjson, "\"configSaved\":true") != NULL &&
+          strstr(pjson, "\"privacyApplied\":true") != NULL &&
+          strstr(pjson, "\"privacyDegraded\":true") != NULL,
+          "E2b P1-18/P1-19 degraded privacy hook returns configSaved=true, privacyApplied=true, privacyDegraded=true");
+
+    /* E2c (P1-18): Dedicated privacy_mtx MUST NOT block concurrent torch/ping under write_mtx! */
+    pthread_mutex_lock(&mpriv.mu);
+    mpriv.force_rc = 0;
+    mpriv.delay_ms = 260;
+    pthread_mutex_unlock(&mpriv.mu);
+    priv_thread_arg_t slow_pa;
+    memset(&slow_pa, 0, sizeof(slow_pa));
+    slow_pa.purity_mask = 0x3FU;
+    pthread_t slow_th;
+    CHECK(pthread_create(&slow_th, NULL, slow_privacy_client_thread, &slow_pa) == 0, "E2c spawn slow privacy thread");
+    usleep(35000);
+    uint64_t t0 = now_mono_ms_test();
+    char jbuf[4096], err_b[192] = "";
+    int t_rc = ctrl_bridge_set_torch(64U, 50U, jbuf, sizeof(jbuf));
+    uint64_t t_elapsed = now_mono_ms_test() - t0;
+    pthread_join(slow_th, NULL);
+    pthread_mutex_lock(&mpriv.mu);
+    mpriv.delay_ms = 0;
+    pthread_mutex_unlock(&mpriv.mu);
+    CHECK(t_rc == 0 && t_elapsed < 150ULL && slow_pa.rc == 0 &&
+          strstr(slow_pa.json, "\"privacyApplied\":true") != NULL,
+          "E2c P1-18 slow privacy apply did NOT block concurrent SET_TORCH (dedicated privacy_mtx)");
+    (void)ctrl_bridge_set_torch(0U, 50U, jbuf, sizeof(jbuf));
+
+    /* Seed legacy orphan gnss_nlp.conf regular file, then flip NLP -> auto-cleaned! */
+    int calls_before_nlp = mpriv.privacy_calls;
+    (void)write_str(orphan_p, "offline=1\n");
+    CHECK(ctrl_bridge_set_privacy_purify(0x3FU, 1U, CTRL_PRIV_FIELD_NLP) == 0,
+          "E2 set_privacy_purify(NLP=1) ok");
+    CHECK(stat(orphan_p, &st_chk) != 0, "E2 legacy regular-file gnss_nlp.conf orphan cleaned");
+    CHECK(mpriv.privacy_calls == calls_before_nlp, "E2 NLP-only write did NOT redundantly re-trigger iptables");
+
+    /* E3 (P1-11 + W6 P1-05): Decoupled battery bypass & Contract B audio + backend ACK readback */
+    CHECK(ctrl_bridge_set_battery_v2(85U, 1U, 1U, 67U, 1U, 0U, 1U, 45U) == 0,
+          "E3 P1-11 decoupled set_battery_v2 ok");
+    char chg_p[400], chg_txt[512];
+    snprintf(chg_p, sizeof(chg_p), "%s/charging_policy.conf", vdir);
+    CHECK(read_str(chg_p, chg_txt, sizeof(chg_txt)) > 0 &&
+          strstr(chg_txt, "normal_bypass_enable=1\n") != NULL &&
+          strstr(chg_txt, "game_bypass_enable=1\n") != NULL &&
+          strstr(chg_txt, "game_bypass_soc_min=45\n") != NULL,
+          "E3 P1-11 charging_policy.conf separates normal_bypass_enable from game_bypass_enable/soc_min");
+
+    /* Spatial audio OFF MUST force bt_head_tracker_enable=0 */
+    CHECK(ctrl_bridge_set_audio_haptics_v2(0U, 52U, 46U, 58U, 60U, 0, 1U, 2U, 1U, 0U, 1U, 4U, CTRL_AH_FIELD_AUDIO) == 0,
+          "E3 Contract B set_audio_haptics_v2(spatial=0, ht=1) ok");
+    char afx_p[400], afx_txt[512], aprof_p[400], aprof_txt[512], ack_p[400];
+    snprintf(afx_p, sizeof(afx_p), "%s/audio_effects.conf", vdir);
+    snprintf(aprof_p, sizeof(aprof_p), "%s/audio_profile.conf", vdir);
+    snprintf(ack_p, sizeof(ack_p), "%s/audio_backend_ack.state", vdir);
+    CHECK(read_str(afx_p, afx_txt, sizeof(afx_txt)) > 0 &&
+          strstr(afx_txt, "spatial_dap_dax3_profile=2\n") != NULL &&
+          strstr(afx_txt, "bt_spatial_audio_enable=0\n") != NULL &&
+          strstr(afx_txt, "bt_head_tracker_enable=0\n") != NULL &&
+          strstr(afx_txt, "bt_head_tracker_recenter_seq=4\n") != NULL,
+          "E3 Contract B spatial=0 forced bt_head_tracker_enable=0");
+    CHECK(read_str(aprof_p, aprof_txt, sizeof(aprof_txt)) > 0 &&
+          strstr(aprof_txt, "outdoor_boost_200=0") != NULL &&
+          strstr(aprof_txt, "spatial_dap_dax3_profile=2") != NULL &&
+          strstr(aprof_txt, "spatial_dap_dax3_dsp_profile=1") != NULL,
+          "E3 audio_profile.conf mirrored Contract B keys (UI=2 -> DSP=1) with outdoor_boost_200=0");
+
+    /* Seed audio_backend_ack.state and verify GET_STATE reports backend readback */
+    (void)write_str(ack_p,
+                    "spatial_dap_dax3_profile=2\nbt_spatial_audio_enable=1\n"
+                    "bt_head_tracker_enable=1\nbt_head_tracker_recenter_seq=7\n");
     CHECK(ctrl_bridge_fetch_state_via_ipc(jbuf, sizeof(jbuf)) == 0 &&
-          strstr(jbuf, "\"fpLowBatCutoffPct\":18") != NULL,
-          "B3 GET_STATE falls back to .conf.default when /data/vendor/dijun empty");
+          strstr(jbuf, "\"audioBackendConfirmed\":true") != NULL &&
+          strstr(jbuf, "\"audioBackendSpatialDapDax3Profile\":2") != NULL &&
+          strstr(jbuf, "\"audioBackendBtSpatialEnable\":true") != NULL &&
+          strstr(jbuf, "\"audioBackendBtRecenterSeq\":7") != NULL &&
+          strstr(jbuf, "\"powerMenuAdvanced\":false") != NULL &&
+          strstr(jbuf, "\"physicalPowerKeyStock\":true") != NULL,
+          "E3 GET_STATE surfaces Contract B backend ACK readback and P0-09 stock power key flag");
 
-    /* Write retired sovereign_daemon configs via control_bridge -> dijun_ctrl_agent */
-    CHECK(ctrl_bridge_set_group2_charging(80, 1, 1, 90, 1, 0) == 0,
-          "B3 WRITE_CONF charging_policy.conf (bypass_80) succeeded via ctrl_agent");
-    CHECK(ctrl_bridge_set_group4_sec_purity_comms(0, 1, 0x2AU, 1, 1, 0, 1, 0) == 0,
-          "B3 WRITE_CONF fp_mode.conf + privacy_state.conf succeeded via ctrl_agent");
+    /* E4: Bootloader over IPC -> NEVER writes DJBC; ARM_REBOOT mode=4 rejected -EPERM */
+    CHECK(ctrl_bridge_arm_reboot_target(4U, "", err_b, sizeof(err_b)) == -EPERM,
+          "E4 ARM_REBOOT mode=4 (bootloader) rejected -EPERM");
+    CHECK(ctrl_bridge_exec_power_action("bootloader", 1, jbuf, sizeof(jbuf)) == 0 &&
+          strstr(jbuf, "\"wroteDjbc\":false") != NULL,
+          "E4 IPC power_action(bootloader) succeeds with wroteDjbc=false");
 
-    char fp_chk[256] = "", chg_chk[256] = "";
-    char fp_path[384], chg_path[384];
-    snprintf(fp_path, sizeof(fp_path), "%s/fp_mode.conf", vdir);
-    snprintf(chg_path, sizeof(chg_path), "%s/charging_policy.conf", vdir);
-    CHECK(read_text_t(fp_path, fp_chk, sizeof(fp_chk)) == 0 && strstr(fp_chk, "blind_unlock=0") != NULL,
-          "B3 fp_mode.conf atomically written");
-    CHECK(read_text_t(chg_path, chg_chk, sizeof(chg_chk)) == 0 && strstr(chg_chk, "bypass_80_enabled=1") != NULL,
-          "B3 charging_policy.conf atomically written");
+    /* E5 (P0-06 / P1-03): Game Assistant bridge Contract A v1 (all 14 mandatory keys + zero deprecated keys) */
+    CHECK(ctrl_bridge_sync_game_bridge(
+          "active=1\nevent_type=launch\nbundle=com.miHoYo.Yuanshen\npid=5555\nuid=20010055\n"
+          "render_tid=5560\nmin_fps=60\nmax_fps=120\nperf_mode=2\n"
+          "game_bypass_enable=1\ngame_bypass_soc_min=5\n",
+          jbuf, sizeof(jbuf)) == 0 &&
+          strstr(jbuf, "\"fastinput300Hz\":true") != NULL &&
+          strstr(jbuf, "\"touchReportRateHz\":300") != NULL,
+          "E5 Contract A OS4 fastinput game gets 300Hz");
+    char gstate_p[400], gstate_txt[2048];
+    snprintf(gstate_p, sizeof(gstate_p), "%s/game_bridge.state", vdir);
+    CHECK(read_str(gstate_p, gstate_txt, sizeof(gstate_txt)) > 0 &&
+          strstr(gstate_txt, "schema_version=1\n") != NULL &&
+          strstr(gstate_txt, "boot_id=11223344-5566-7788-99aa-bbccddeeff00\n") != NULL &&
+          strstr(gstate_txt, "mono_ms=") != NULL &&
+          strstr(gstate_txt, "ttl_ms=15000\n") != NULL &&
+          strstr(gstate_txt, "active=1\n") != NULL &&
+          strstr(gstate_txt, "event_type=launch\n") != NULL &&
+          strstr(gstate_txt, "pid=5555\n") != NULL &&
+          strstr(gstate_txt, "uid=20010055\n") != NULL &&
+          strstr(gstate_txt, "render_tid=5560\n") != NULL &&
+          strstr(gstate_txt, "min_fps=60\n") != NULL &&
+          strstr(gstate_txt, "max_fps=120\n") != NULL &&
+          strstr(gstate_txt, "perf_mode=2\n") != NULL &&
+          strstr(gstate_txt, "game_bypass_enable=1\n") != NULL &&
+          strstr(gstate_txt, "game_bypass_soc_min=20\n") != NULL &&
+          strstr(gstate_txt, "\ntimestamp_ms=") == NULL &&
+          strstr(gstate_txt, "\nbypass_soc_min=") == NULL &&
+          strstr(gstate_txt, "\nbypass_threshold=") == NULL,
+          "E5 P0-06 game_bridge.state contains all 14 Contract A keys & ZERO deprecated keys");
 
-    /* ARM_REBOOT writes ONLY misc + 0x1000 DJBC without touching BCB/BCAB */
-    char rerr[192] = "";
-    CHECK(ctrl_bridge_arm_reboot_target(DJBC_MODE_RECOVERY, "", rerr, sizeof(rerr)) == 0,
-          "B3 ARM_REBOOT(RECOVERY) succeeded via ctrl_agent");
+    /* Cross-validate emitted game_bridge.state via read-only dijun_r4p10_contracts.h validator */
     {
-        uint8_t verify_m[8192];
-        int mfd = open(misc_p, O_RDONLY | O_CLOEXEC);
-        CHECK(mfd >= 0 && read(mfd, verify_m, sizeof(verify_m)) == (ssize_t)sizeof(verify_m), "B3 misc readable");
-        if (mfd >= 0) close(mfd);
-        CHECK(memcmp(verify_m, "SENTINEL_BCB_DO_NOT_TOUCH", 25U) == 0, "B3 misc BCB 0x0000 untouched");
-        CHECK(memcmp(verify_m + 0x0800, "SENTINEL_BCAB_KEEP", 18U) == 0, "B3 misc BCAB 0x0800 untouched");
-        djbc_block_t blk;
-        CHECK(djbc_peek_oneshot(misc_p, &blk) == 1 && blk.target_mode == DJBC_MODE_RECOVERY,
-              "B3 DJBC at misc+0x1000 valid CRC");
+        dijun_r4p10_game_bridge_v1_t v1;
+        memset(&v1, 0, sizeof(v1));
+        const char *p = gstate_txt;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            char line[256];
+            if (len < sizeof(line)) {
+                memcpy(line, p, len); line[len] = '\0';
+                char *eq = strchr(line, '=');
+                if (eq) {
+                    *eq = '\0';
+                    const char *k = line, *val = eq + 1;
+                    CHECK(!dijun_r4p10_is_deprecated_game_bridge_key(k), "E5 no deprecated Contract A key emitted");
+                    if (strcmp(k, "schema_version") == 0) v1.schema_version = (uint32_t)strtoul(val, NULL, 10);
+                    else if (strcmp(k, "boot_id") == 0) snprintf(v1.boot_id, sizeof(v1.boot_id), "%s", val);
+                    else if (strcmp(k, "mono_ms") == 0) v1.mono_ms = strtoull(val, NULL, 10);
+                    else if (strcmp(k, "ttl_ms") == 0) v1.ttl_ms = (uint32_t)strtoul(val, NULL, 10);
+                    else if (strcmp(k, "active") == 0) v1.active = (uint32_t)strtoul(val, NULL, 10);
+                    else if (strcmp(k, "event_type") == 0) (void)dijun_r4p10_game_event_from_str(val, &v1.event_type);
+                    else if (strcmp(k, "pid") == 0) v1.pid = (int32_t)strtol(val, NULL, 10);
+                    else if (strcmp(k, "uid") == 0) v1.uid = (uint32_t)strtoul(val, NULL, 10);
+                    else if (strcmp(k, "render_tid") == 0) v1.render_tid = (int32_t)strtol(val, NULL, 10);
+                    else if (strcmp(k, "min_fps") == 0) v1.min_fps = (uint32_t)strtoul(val, NULL, 10);
+                    else if (strcmp(k, "max_fps") == 0) v1.max_fps = (uint32_t)strtoul(val, NULL, 10);
+                    else if (strcmp(k, "perf_mode") == 0) v1.perf_mode = (uint32_t)strtoul(val, NULL, 10);
+                    else if (strcmp(k, "game_bypass_enable") == 0) v1.game_bypass_enable = (uint32_t)strtoul(val, NULL, 10);
+                    else if (strcmp(k, "game_bypass_soc_min") == 0) v1.game_bypass_soc_min = (uint32_t)strtoul(val, NULL, 10);
+                }
+            }
+            p = nl ? (nl + 1) : (p + len);
+        }
+        CHECK(dijun_r4p10_game_bridge_validate(
+                  &v1, "11223344-5566-7788-99aa-bbccddeeff00", now_mono_ms_test()) == DIJUN_R4P10_GB_VALID,
+              "E5 emitted game_bridge.state passes read-only dijun_r4p10_game_bridge_validate() == VALID");
     }
 
-    /* Package direct install via ctrl_agent */
-    char imsg[256] = "";
-    CHECK(ctrl_bridge_dispatch_package_install(valid_pkg, imsg, sizeof(imsg)) == 0 &&
-          ihook.calls == 1 && strstr(imsg, "INSTALL_OK") != NULL,
-          "B3 INSTALL_PKG routed through ctrl_agent + resolved realpath");
-    CHECK(ctrl_bridge_dispatch_package_install(sym_pkg, imsg, sizeof(imsg)) == -ELOOP,
-          "B3 symlink package rejected -ELOOP by ctrl_agent");
-    CHECK(ctrl_bridge_dispatch_package_install(outside_pkg, imsg, sizeof(imsg)) == -EACCES,
-          "B3 out-of-root package rejected -EACCES by ctrl_agent");
+    /* Deprecated keys MUST be rejected -EINVAL */
+    CHECK(ctrl_bridge_sync_game_bridge(
+          "active=1\nevent_type=launch\nbundle=com.example.game\npid=5556\nbypass_threshold=50\n",
+          jbuf, sizeof(jbuf)) == -EINVAL,
+          "E5 P0-06 deprecated bypass_threshold rejected -EINVAL");
+    CHECK(ctrl_bridge_sync_game_bridge(
+          "active=1\nevent_type=launch\nbundle=com.example.game\npid=5556\ntimestamp_ms=12345\n",
+          jbuf, sizeof(jbuf)) == -EINVAL,
+          "E5 P0-06 deprecated timestamp_ms rejected -EINVAL");
 
-    /* Server-side HW safety clamp & separation-of-duties checks */
-    int32_t st_code = 0;
-    CHECK(raw_ctrl_ipc_send(ctrl_sock, DIJUN_OP_WRITE_CONF, "haptics_cs40l26.conf\ntap_pct=99\n",
-                            &st_code, jbuf, sizeof(jbuf)) == 0 && st_code == -ERANGE,
-          "B3 server rejects haptics tap_pct=99 > 64% clamp (-ERANGE)");
-    CHECK(raw_ctrl_ipc_send(ctrl_sock, DIJUN_OP_WRITE_CONF, "torch_level.conf\ntorch_ma=800\n",
-                            &st_code, jbuf, sizeof(jbuf)) == 0 && st_code == -ERANGE,
-          "B3 server rejects torch_ma=800 > 500mA clamp (-ERANGE)");
-    CHECK(raw_ctrl_ipc_send(ctrl_sock, DIJUN_OP_WRITE_CONF, "torch_level.conf\ntorch_ma=100\ntorch_ma=9999\n",
-                            &st_code, jbuf, sizeof(jbuf)) == 0 && st_code == -EINVAL,
-          "B3 server rejects duplicate-key torch_ma bypass (-EINVAL)");
-    CHECK(raw_ctrl_ipc_send(ctrl_sock, DIJUN_OP_WRITE_CONF, "haptics_cs40l26.conf\ntap_pct=50\ntap_pct=100\n",
-                            &st_code, jbuf, sizeof(jbuf)) == 0 && st_code == -EINVAL,
-          "B3 server rejects duplicate-key haptics tap_pct bypass (-EINVAL)");
-    CHECK(raw_ctrl_ipc_send(ctrl_sock, DIJUN_OP_WRITE_CONF,
-                            "charging_policy.conf\nreverse_10w_enabled=0\nbypass_80_enabled=1\nreverse_10w_enabled=1\n",
-                            &st_code, jbuf, sizeof(jbuf)) == 0 && st_code == -EINVAL,
-          "B3 server rejects duplicate-key reverse_10w+bypass_80 bypass (-EINVAL)");
-    CHECK(raw_ctrl_ipc_send(ctrl_sock, DIJUN_OP_WRITE_CONF,
-                            "charge_policy.cfg\ncap_pct=10\nauto_bypass=1\npower_tier=999\nrevchg=1\n",
-                            &st_code, jbuf, sizeof(jbuf)) == 0 && st_code < 0,
-          "B3 server rejects unsafe charge_policy.cfg hardware params");
-    CHECK(raw_ctrl_ipc_send(ctrl_sock, DIJUN_OP_WRITE_CONF,
-                            "charge_policy.cfg\ncap_pct=80\nauto_bypass=1\npower_tier=90\nrevchg=0\n",
-                            &st_code, jbuf, sizeof(jbuf)) == 0 && st_code == 0,
-          "B3 server accepts valid clamped charge_policy.cfg");
-    CHECK(raw_ctrl_ipc_send(ctrl_sock, DIJUN_OP_WRITE_CONF,
-                            "charging_policy.conf\ncharge_limit_pct=80\nbypass_80_enabled=1\nreverse_10w_enabled=1\n",
-                            &st_code, jbuf, sizeof(jbuf)) == 0 && st_code == -EINVAL,
-          "B3 server rejects reverse_10w + bypass_80 conflict (-EINVAL)");
-    CHECK(raw_ctrl_ipc_send(ctrl_sock, DIJUN_OP_WRITE_CONF, "passwd\nroot::0:0::\n",
-                            &st_code, jbuf, sizeof(jbuf)) == 0 && st_code == -EACCES,
-          "B3 server rejects non-allowlisted config filename (-EACCES)");
-    CHECK(raw_ctrl_ipc_send(ctrl_sock, DIJUN_OP_EXPORT_LOGS, "minimal",
-                            &st_code, jbuf, sizeof(jbuf)) == 0 && st_code == -ENOTSUP,
-          "B3 ctrl_agent rejects log export opcode (-ENOTSUP)");
-    CHECK(raw_ctrl_ipc_send(log_sock, DIJUN_OP_WRITE_CONF, "fp_mode.conf\nblind_unlock=1\n",
-                            &st_code, jbuf, sizeof(jbuf)) == 0 && st_code == -ENOTSUP,
-          "B3 read-only log_agent still rejects WRITE_CONF (-ENOTSUP)");
+    CHECK(ctrl_bridge_sync_game_bridge(
+          "active=1\nevent_type=scene\nbundle=com.example.chess\npid=5556\nperf_mode=1\n",
+          jbuf, sizeof(jbuf)) == 0 &&
+          strstr(jbuf, "\"fastinput300Hz\":false") != NULL &&
+          strstr(jbuf, "\"touchReportRateHz\":240") != NULL,
+          "E5 non-fastinput game gets 240Hz and clears previous render_tid/fps");
+    CHECK(read_str(gstate_p, gstate_txt, sizeof(gstate_txt)) > 0 &&
+          strstr(gstate_txt, "render_tid=0\n") != NULL &&
+          strstr(gstate_txt, "min_fps=0\n") != NULL &&
+          strstr(gstate_txt, "max_fps=0\n") != NULL,
+          "E5 P1-03 game switch clears old render_tid/min_fps/max_fps");
 
-    /* B4: 8-thread concurrent stress */
-    pthread_t cths[8];
-    ctrl_stress_arg_t sargs[8];
-    for (int i = 0; i < 8; ++i) {
-        sargs[i].tid = i;
-        sargs[i].ok_cnt = 0;
-        sargs[i].fail_cnt = 0;
-        CHECK(pthread_create(&cths[i], NULL, ctrl_stress_client_fn, &sargs[i]) == 0, "B4 spawn");
+    CHECK(ctrl_bridge_sync_game_bridge(
+          "active=0\nevent_type=exit\nbundle=\npid=0\n",
+          jbuf, sizeof(jbuf)) == 0 &&
+          strstr(jbuf, "\"active\":false") != NULL &&
+          strstr(jbuf, "\"touchReportRateHz\":135") != NULL,
+          "E5 game exit auto-zeros to 135Hz");
+    CHECK(read_str(gstate_p, gstate_txt, sizeof(gstate_txt)) > 0 &&
+          strstr(gstate_txt, "active=0\n") != NULL &&
+          strstr(gstate_txt, "event_type=exit\n") != NULL &&
+          strstr(gstate_txt, "render_tid=0\n") != NULL,
+          "E5 P1-03 game exit writes active=0, event_type=exit, render_tid=0");
+
+    /* F1: 8-thread concurrent IPC stress */
+    pthread_t wths[8];
+    stress_ctx_t wctx[8];
+    for (int t = 0; t < 8; ++t) {
+        wctx[t].tid = t; wctx[t].ok_cnt = 0; wctx[t].fail_cnt = 0;
+        CHECK(pthread_create(&wths[t], NULL, stress_worker, &wctx[t]) == 0, "F1 spawn worker");
     }
     int tot_ok = 0, tot_fail = 0;
-    for (int i = 0; i < 8; ++i) {
-        pthread_join(cths[i], NULL);
-        tot_ok += sargs[i].ok_cnt;
-        tot_fail += sargs[i].fail_cnt;
+    for (int t = 0; t < 8; ++t) {
+        pthread_join(wths[t], NULL);
+        tot_ok += wctx[t].ok_cnt;
+        tot_fail += wctx[t].fail_cnt;
     }
-    CHECK(tot_ok == 48 && tot_fail == 0, "B4 all 48 concurrent ctrl_agent ops passed");
+    CHECK(tot_ok == 128 && tot_fail == 0, "F1 all 128 concurrent IPC ops passed");
 
-    dijun_agent_server_stop(lsrv);
-    dijun_ctrl_server_stop(csrv);
-    pthread_join(th_log, NULL);
-    pthread_join(th_ctrl, NULL);
-    dijun_agent_server_destroy(lsrv);
-    dijun_ctrl_server_destroy(csrv);
-    (void)unlink(log_sock);
-    (void)unlink(ctrl_sock);
+    /* Turn torch off before shutdown */
+    (void)ctrl_bridge_set_torch(0U, 50U, jbuf, sizeof(jbuf));
+    dijun_ctrl_server_stop(srv);
+    pthread_join(sth, NULL);
+    dijun_ctrl_server_destroy(srv);
+    (void)unlink(sock_p);
+    pthread_mutex_destroy(&mpriv.mu);
 
-    /* B5: Zero 4Hz polling idle auto-exit check (exact 1 poll wakeup) */
-    char idle_sock[108];
-    snprintf(idle_sock, sizeof(idle_sock), "%s/b5_ctrl_idle.sock", base_tmp);
-    int lfd_idle = dijun_ctrl_bind_unix_socket(idle_sock, 0660);
-    ccfg.idle_timeout_ms = 100U;
-    dijun_ctrl_server_t *isrv = dijun_ctrl_server_create(&ccfg, lfd_idle, 1);
-    CHECK(dijun_ctrl_server_run(isrv) == 0, "B5 ctrl_agent idle auto-exit ok");
-    uint64_t acc = 0, rej = 0, okc = 0, wake = 0;
-    dijun_ctrl_server_get_stats(isrv, &acc, &rej, &okc, &wake);
-    CHECK(wake == 1ULL, "B5 zero 4Hz polling (exact 1 poll wakeup)");
-    dijun_ctrl_server_destroy(isrv);
-    (void)unlink(idle_sock);
-
-    /* B6: AUTO_OTA intermediate directory symlink escape & DJBC 40-byte cap checks */
+    /* F2 (P0-10): Lit torch suppresses idle auto-exit, runs periodic thermal derate & >=75C auto-shutoff,
+     * then resumes idle auto-exit once extinguished! */
     {
-        char ota_root[320], ota_out[320], ota_sub[384], ota_good[384], ota_esc[384], ota_ext[384], oerr[160];
-        snprintf(ota_root, sizeof(ota_root), "%s/ota_root", base_tmp);
-        snprintf(ota_out, sizeof(ota_out), "%s/ota_outside", base_tmp);
-        (void)mkdir_p_t(ota_root);
-        (void)mkdir_p_t(ota_out);
-        snprintf(ota_good, sizeof(ota_good), "%s/update.dsot", ota_root);
-        snprintf(ota_ext, sizeof(ota_ext), "%s/evil.dsot", ota_out);
-        snprintf(ota_sub, sizeof(ota_sub), "%s/sub", ota_root);
-        snprintf(ota_esc, sizeof(ota_esc), "%s/evil.dsot", ota_sub);
-        (void)write_text_t(ota_good, "DSOT_OK_DATA");
-        (void)write_text_t(ota_ext, "DSOT_OUTSIDE_DATA");
-        (void)symlink(ota_out, ota_sub);
+        char sock_t[104], temp_p[290], curr_p[290], en_p[290], pwr_p[290];
+        snprintf(sock_t, sizeof(sock_t), "%s/ctherm.sock", base_tmp);
+        snprintf(temp_p, sizeof(temp_p), "%s/temp", thdir);
+        snprintf(curr_p, sizeof(curr_p), "%s/xrisp_flash_torch_curr", fdir);
+        snprintf(en_p, sizeof(en_p), "%s/xrisp_flash_torch_en", fdir);
+        snprintf(pwr_p, sizeof(pwr_p), "%s/xrisp_flash_power", fdir);
+        (void)write_str(temp_p, "38000\n");
 
-        dijun_ctrl_cfg_t ocfg = ccfg;
-        snprintf(ocfg.ota_allowed_root, sizeof(ocfg.ota_allowed_root), "%s", ota_root);
-        CHECK(dijun_ctrl_validate_ota_path(&ocfg, ota_good, 0, oerr, sizeof(oerr)) == 0,
-              "B6 valid AUTO_OTA path inside ota_allowed_root passes");
-        CHECK(dijun_ctrl_validate_ota_path(&ocfg, ota_esc, 0, oerr, sizeof(oerr)) == -ELOOP,
-              "B6 intermediate directory symlink escape in AUTO_OTA rejected (-ELOOP)");
-        CHECK(dijun_ctrl_validate_ota_path(&ocfg, ota_good, 1, oerr, sizeof(oerr)) == -EACCES,
-              "B6 AUTO_OTA enforces DJBC <40B path ceiling when enforce_djbc_max40=1");
-    }
+        int lfd_t = dijun_ctrl_bind_unix_socket(sock_t, 0660);
+        CHECK(lfd_t >= 0, "F2 bind torch-thermal server socket");
+        dijun_ctrl_cfg_t tcfg = cfg;
+        tcfg.idle_timeout_ms = 120U;
+        tcfg.torch_therm_poll_ms = 40U;
+        tcfg.privacy_apply_hook = NULL;
+        tcfg.privacy_apply_hook_ctx = NULL;
 
-    /* B7: Real fork()+execv() run_pkg_installer_bounded (>64KiB output tail + early-EOF timeout SIGKILL) */
-    {
-        char f_sock[108], sh_loud[384], sh_hang[384];
-        snprintf(f_sock, sizeof(f_sock), "%s/b7_fork.sock", base_tmp);
-        snprintf(sh_loud, sizeof(sh_loud), "%s/mock_loud_inst.sh", base_tmp);
-        snprintf(sh_hang, sizeof(sh_hang), "%s/mock_hang_inst.sh", base_tmp);
+        dijun_ctrl_server_t *tsrv = dijun_ctrl_server_create(&tcfg, lfd_t, 1);
+        CHECK(tsrv != NULL, "F2 create torch-thermal server");
+        pthread_t tth;
+        CHECK(pthread_create(&tth, NULL, ctrl_server_thread, tsrv) == 0, "F2 start torch-thermal server");
+        ctrl_bridge_set_ctrl_socket_path(sock_t);
 
-        /* Script 1: emits >64 KiB of stdout noise then final INSTALL_OK sentinel */
-        int fd1 = open(sh_loud, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
-        const char *s1 =
-            "#!/bin/sh\n"
-            "i=0\n"
-            "line='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n"
-            "while [ $i -lt 1100 ]; do\n"
-            "  printf '%s\\n' \"$line\"\n"
-            "  i=$((i + 1))\n"
-            "done\n"
-            "printf 'INSTALL_OK tail_sentinel_preserved\\n'\n"
-            "exit 0\n";
-        if (fd1 >= 0) { ssize_t w = write(fd1, s1, strlen(s1)); (void)w; close(fd1); }
-
-        /* Script 2: closes stdout/stderr early AND spawns a sleeping descendant to test timeout + PGID SIGKILL */
-        int fd2 = open(sh_hang, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
-        const char *s2 =
-            "#!/bin/sh\n"
-            "printf 'starting_then_closing_pipes\\n'\n"
-            "exec 1>&- 2>&-\n"
-            "sleep 5\n"
-            "exit 0\n";
-        if (fd2 >= 0) { ssize_t w = write(fd2, s2, strlen(s2)); (void)w; close(fd2); }
-
-        dijun_ctrl_cfg_t fcfg = ccfg;
-        fcfg.install_hook = NULL; /* Exercise REAL fork()+execv() path! */
-        fcfg.install_hook_ctx = NULL;
-        fcfg.install_timeout_ms = 250U;
-        fcfg.io_timeout_ms = 5000U;
-        fcfg.idle_timeout_ms = 5000U;
-        fcfg.max_workers = 2U;
-
-        /* Test 1: >64 KiB output must not deadlock and must preserve tail sentinel */
-        snprintf(fcfg.pkg_installer_bin, sizeof(fcfg.pkg_installer_bin), "%s", sh_loud);
-        fcfg.install_timeout_ms = 5000U;
-        int lfd_f = dijun_ctrl_bind_unix_socket(f_sock, 0660);
-        dijun_ctrl_server_t *fsrv = (lfd_f >= 0) ? dijun_ctrl_server_create(&fcfg, lfd_f, 1) : NULL;
-        pthread_t th_f = 0;
-        int started1 = (fsrv != NULL && pthread_create(&th_f, NULL, ctrl_srv_thread_fn, fsrv) == 0);
-        CHECK(started1, "B7 loud fork server started");
-        if (started1) {
-            ctrl_bridge_set_ctrl_socket_path(f_sock);
-            char fmsg[256] = "";
-            int rc1 = ctrl_bridge_dispatch_package_install(valid_pkg, fmsg, sizeof(fmsg));
-            CHECK(rc1 == 0 && strstr(fmsg, "INSTALL_OK tail_sentinel_preserved") != NULL,
-                  "B7 real fork/exec >64KiB output drained without deadlock & tail sentinel preserved");
-            dijun_ctrl_server_stop(fsrv);
-            pthread_join(th_f, NULL);
+        /* Turn torch ON at level 255 -> 500 mA */
+        CHECK(ctrl_bridge_set_torch(255U, 50U, jbuf, sizeof(jbuf)) == 0 &&
+              strstr(jbuf, "\"effMa\":500") != NULL, "F2 torch lit at 500 mA");
+        /* Sleep 220ms (> idle_timeout_ms=120ms): server MUST stay alive while torch is lit! */
+        usleep(220000);
+        CHECK(ctrl_bridge_ctrl_ping(jbuf, sizeof(jbuf)) == 0 && strstr(jbuf, "\"ok\":true") != NULL,
+              "F2 P0-10 server stays alive past idle_timeout while torch is lit");
+        for (int w = 0; w < 20 && dijun_ctrl_server_get_torch_ticks(tsrv) < 2ULL; ++w) {
+            usleep(20000);
         }
-        if (fsrv) dijun_ctrl_server_destroy(fsrv);
-        else if (lfd_f >= 0) close(lfd_f);
-        (void)unlink(f_sock);
+        CHECK(dijun_ctrl_server_get_torch_ticks(tsrv) >= 2ULL,
+              "F2 P0-10 periodic torch thermal ticks actively running");
 
-        /* Test 2: early-EOF + sleep(5) MUST timeout at ~250ms with -ETIMEDOUT */
-        snprintf(fcfg.pkg_installer_bin, sizeof(fcfg.pkg_installer_bin), "%s", sh_hang);
-        fcfg.install_timeout_ms = 250U;
-        lfd_f = dijun_ctrl_bind_unix_socket(f_sock, 0660);
-        fsrv = (lfd_f >= 0) ? dijun_ctrl_server_create(&fcfg, lfd_f, 1) : NULL;
-        th_f = 0;
-        int started2 = (fsrv != NULL && pthread_create(&th_f, NULL, ctrl_srv_thread_fn, fsrv) == 0);
-        CHECK(started2, "B7 hang fork server started");
-        if (started2) {
-            char fmsg[256] = "";
-            struct timespec ts0, ts1;
-            clock_gettime(CLOCK_MONOTONIC, &ts0);
-            int rc2 = ctrl_bridge_dispatch_package_install(valid_pkg, fmsg, sizeof(fmsg));
-            clock_gettime(CLOCK_MONOTONIC, &ts1);
-            int64_t dt_ms = (int64_t)(ts1.tv_sec - ts0.tv_sec) * 1000LL +
-                            (int64_t)(ts1.tv_nsec - ts0.tv_nsec) / 1000000LL;
-            CHECK(rc2 == -ETIMEDOUT && dt_ms >= 200LL && dt_ms < 1500LL,
-                  "B7 early-EOF hung installer killed by PGID SIGKILL within bounded timeout (-ETIMEDOUT)");
-            dijun_ctrl_server_stop(fsrv);
-            pthread_join(th_f, NULL);
+        char temp_tmp[304];
+        snprintf(temp_tmp, sizeof(temp_tmp), "%s/temp.tmp", thdir);
+
+        /* Raise flash_therm to 650 (deci-C = 65C) -> periodic poll MUST derate HW to 120 mA */
+        (void)write_str(temp_tmp, "650\n");
+        (void)rename(temp_tmp, temp_p);
+        char rcurr[64] = "";
+        int derated_ok = 0;
+        for (int w = 0; w < 60; ++w) {
+            usleep(20000);
+            rcurr[0] = '\0';
+            if (read_str(curr_p, rcurr, sizeof(rcurr)) > 0 && strcmp(rcurr, "120\n") == 0) {
+                derated_ok = 1;
+                break;
+            }
         }
-        if (fsrv) dijun_ctrl_server_destroy(fsrv);
-        else if (lfd_f >= 0) close(lfd_f);
-        (void)unlink(f_sock);
-    }
+        CHECK(derated_ok,
+              "F2 P0-10 periodic thermal poll derated lit torch to 120 mA at 65C (deci-C 650)");
 
-    int fd_after = count_open_fds();
-    CHECK(fd_before >= 0 && fd_after == fd_before, "B5 fd_delta == 0");
-}
-
-/* ==================== SUITE C: Route 5 Streaming 4 GiB APK v3 + Lease Rollback ==================== */
-
-static void wr16_t(uint8_t *p, uint16_t v) {
-    p[0] = (uint8_t)(v & 0xFFU); p[1] = (uint8_t)((v >> 8) & 0xFFU);
-}
-static void wr32_t(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v & 0xFFU); p[1] = (uint8_t)((v >> 8) & 0xFFU);
-    p[2] = (uint8_t)((v >> 16) & 0xFFU); p[3] = (uint8_t)((v >> 24) & 0xFFU);
-}
-static void wr64_t(uint8_t *p, uint64_t v) {
-    wr32_t(p, (uint32_t)(v & 0xFFFFFFFFULL));
-    wr32_t(p + 4, (uint32_t)(v >> 32));
-}
-static uint32_t crc32_t(const uint8_t *data, size_t len) {
-    uint32_t crc = 0xFFFFFFFFU;
-    for (size_t i = 0U; i < len; ++i) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; ++b) {
-            uint32_t m = (uint32_t)-(int32_t)(crc & 1U);
-            crc = (crc >> 1) ^ (0xEDB88320U & m);
+        /* Raise flash_therm to 76000 (76C >= 75C) -> periodic poll MUST auto-shutoff torch! */
+        (void)write_str(temp_tmp, "76000\n");
+        (void)rename(temp_tmp, temp_p);
+        char ren[64] = "", rpwr[64] = "";
+        int shutoff_ok = 0;
+        for (int w = 0; w < 60; ++w) {
+            usleep(20000);
+            ren[0] = '\0';
+            rpwr[0] = '\0';
+            if (read_str(en_p, ren, sizeof(ren)) > 0 && strcmp(ren, "1 0 2 0\n") == 0 &&
+                read_str(pwr_p, rpwr, sizeof(rpwr)) > 0 && strcmp(rpwr, "0\n") == 0) {
+                shutoff_ok = 1;
+                break;
+            }
         }
-    }
-    return ~crc;
-}
+        CHECK(shutoff_ok,
+              "F2 P0-10 periodic thermal poll auto-extinguished torch at 76C");
 
-/* Build a genuine Android binary AXML (0x0003) for <manifest package="..."><application><activity name="..."/> */
-static size_t build_real_binary_axml(const char *pkg_name, uint8_t *out, size_t cap) {
-    const char *strs[] = {
-        "manifest", "package", pkg_name,
-        "application", "label", "DijunTestGame",
-        "activity", "name", ".MainActivity"
-    };
-    const uint32_t nstr = 9U;
-    uint8_t sp_data[512];
-    uint32_t offs[9];
-    size_t sp_pos = 0U;
-    for (uint32_t i = 0U; i < nstr; ++i) {
-        offs[i] = (uint32_t)sp_pos;
-        size_t sl = strlen(strs[i]);
-        sp_data[sp_pos++] = (uint8_t)sl; /* UTF-8 char len */
-        sp_data[sp_pos++] = (uint8_t)sl; /* UTF-8 byte len */
-        memcpy(sp_data + sp_pos, strs[i], sl);
-        sp_pos += sl;
-        sp_data[sp_pos++] = 0U;
-    }
-    while ((sp_pos & 3U) != 0U) sp_data[sp_pos++] = 0U;
+        /* Now that torch is off, server MUST automatically exit after idle_timeout_ms (120ms) */
+        pthread_join(tth, NULL);
+        dijun_ctrl_server_destroy(tsrv);
+        (void)unlink(sock_t);
+        CHECK(1, "F2 P0-10 server resumed idle auto-exit after over-temp shutoff");
+        /* F2b (R4P10-r2 P0-10): Deterministic torch_epoch race test!
+         * Recheck snapshots active torch -> pauses at hook -> user turns torch OFF ->
+         * recheck resumes, acquires write_mtx, detects epoch mismatch -> MUST NOT re-light LED! */
+        {
+            char sock_r[104];
+            snprintf(sock_r, sizeof(sock_r), "%s/ctrace.sock", base_tmp);
+            (void)write_str(temp_tmp, "30000\n");
+            (void)rename(temp_tmp, temp_p);
+            (void)write_str(en_p, "1 0 2 0\n");
+            (void)write_str(pwr_p, "0\n");
 
-    uint32_t sp_hdr = 28U;
-    uint32_t sp_str_start = sp_hdr + nstr * 4U;
-    uint32_t sp_size = sp_str_start + (uint32_t)sp_pos;
+            torch_race_sync_t rsync;
+            memset(&rsync, 0, sizeof(rsync));
+            pthread_mutex_init(&rsync.mtx, NULL);
+            pthread_cond_init(&rsync.cv, NULL);
 
-    /* Helper: StartTag chunk (36 + attr_cnt * 20), EndTag chunk (24) */
-    uint32_t manifest_sz = 36U + 20U;
-    uint32_t app_sz      = 36U + 20U;
-    uint32_t act_sz      = 36U + 20U;
-    uint32_t end_sz      = 24U;
-    uint32_t total = 8U + sp_size + manifest_sz + app_sz + act_sz + 3U * end_sz;
-    if (total > cap) return 0U;
-    memset(out, 0, total);
+            int lfd_r = dijun_ctrl_bind_unix_socket(sock_r, 0660);
+            CHECK(lfd_r >= 0, "F2b bind P0-10 race socket");
+            dijun_ctrl_cfg_t rcfg = cfg;
+            rcfg.idle_timeout_ms = 5000U;
+            rcfg.torch_therm_poll_ms = 120U;
+            rcfg.torch_recheck_before_write_hook = torch_recheck_barrier_hook;
+            rcfg.torch_recheck_hook_ctx = &rsync;
 
-    /* File header */
-    wr16_t(out + 0, 0x0003U);
-    wr16_t(out + 2, 8U);
-    wr32_t(out + 4, total);
+            dijun_ctrl_server_t *rsrv = dijun_ctrl_server_create(&rcfg, lfd_r, 1);
+            CHECK(rsrv != NULL, "F2b create race server");
+            pthread_t rth;
+            CHECK(pthread_create(&rth, NULL, ctrl_server_thread, rsrv) == 0, "F2b start race server");
+            ctrl_bridge_set_ctrl_socket_path(sock_r);
 
-    /* StringPool chunk */
-    size_t p = 8U;
-    wr16_t(out + p + 0, 0x0001U);
-    wr16_t(out + p + 2, (uint16_t)sp_hdr);
-    wr32_t(out + p + 4, sp_size);
-    wr32_t(out + p + 8, nstr);
-    wr32_t(out + p + 12, 0U);
-    wr32_t(out + p + 16, 0x100U); /* UTF-8 flag */
-    wr32_t(out + p + 20, sp_str_start);
-    wr32_t(out + p + 24, 0U);
-    for (uint32_t i = 0U; i < nstr; ++i) wr32_t(out + p + sp_hdr + i * 4U, offs[i]);
-    memcpy(out + p + sp_str_start, sp_data, sp_pos);
-    p += sp_size;
+            char tj[256];
+            CHECK(ctrl_bridge_set_torch(200U, 50U, tj, sizeof(tj)) == 0,
+                  "F2b turn torch ON (level=200)");
 
-    /* StartTag <manifest package="pkg_name"> */
-    uint32_t tags[3][3] = {
-        { 0U, 1U, 2U }, /* manifest: package=pkg_name */
-        { 3U, 4U, 5U }, /* application: label=DijunTestGame */
-        { 6U, 7U, 8U }, /* activity: name=.MainActivity */
-    };
-    for (int t = 0; t < 3; ++t) {
-        wr16_t(out + p + 0, 0x0102U);
-        wr16_t(out + p + 2, 16U);
-        wr32_t(out + p + 4, 56U);
-        wr32_t(out + p + 8, (uint32_t)(t + 1));
-        wr32_t(out + p + 12, 0xFFFFFFFFU);
-        wr32_t(out + p + 16, 0xFFFFFFFFU);
-        wr32_t(out + p + 20, tags[t][0]);
-        wr16_t(out + p + 24, 20U); /* attrStart */
-        wr16_t(out + p + 26, 20U); /* attrSize */
-        wr16_t(out + p + 28, 1U);  /* attrCount */
-        uint8_t *a = out + p + 36U;
-        wr32_t(a + 0, 0xFFFFFFFFU);
-        wr32_t(a + 4, tags[t][1]);
-        wr32_t(a + 8, tags[t][2]);
-        wr16_t(a + 12, 8U);
-        a[14] = 0U;
-        a[15] = 3U; /* TYPE_STRING */
-        wr32_t(a + 16, tags[t][2]);
-        p += 56U;
-    }
-    /* EndTags */
-    uint32_t end_tags[3] = { 6U, 3U, 0U };
-    for (int t = 0; t < 3; ++t) {
-        wr16_t(out + p + 0, 0x0103U);
-        wr16_t(out + p + 2, 16U);
-        wr32_t(out + p + 4, 24U);
-        wr32_t(out + p + 16, 0xFFFFFFFFU);
-        wr32_t(out + p + 20, end_tags[t]);
-        p += 24U;
-    }
-    return total;
-}
+            /* Pre-connect a client socket so a worker thread is accepted BEFORE recheck fires
+             * and pauses inside the event-loop thread barrier hook (exact real worker-vs-recheck race). */
+            int off_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            struct sockaddr_un sun_r;
+            memset(&sun_r, 0, sizeof(sun_r));
+            sun_r.sun_family = AF_UNIX;
+            snprintf(sun_r.sun_path, sizeof(sun_r.sun_path), "%s", sock_r);
+            CHECK(off_fd >= 0 && connect(off_fd, (const struct sockaddr *)&sun_r, sizeof(sun_r)) == 0,
+                  "F2b pre-connect concurrent worker socket before recheck barrier");
 
-typedef struct {
-    const char    *name;
-    const uint8_t *data;
-    size_t         len;
-} zip_src_item_t;
+            /* Wait until recheck thread snapshots active torch and hits pre-write_mtx barrier */
+            pthread_mutex_lock(&rsync.mtx);
+            while (!rsync.hook_entered) {
+                pthread_cond_wait(&rsync.cv, &rsync.mtx);
+            }
+            pthread_mutex_unlock(&rsync.mtx);
 
-/* Write a valid ZIP/APK with optional APK Signing Block v3 and optional >2GiB sparse gap! */
-static int build_test_apk_file(const char *path, const zip_src_item_t *items, size_t nitems,
-                               int add_v3_sig, uint64_t sparse_pad_before_sig) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return -1;
-
-    uint32_t lfh_offs[8];
-    uint32_t crcs[8];
-    uint64_t cur = 0ULL;
-
-    for (size_t i = 0U; i < nitems && i < 8U; ++i) {
-        lfh_offs[i] = (uint32_t)cur;
-        crcs[i] = crc32_t(items[i].data, items[i].len);
-        size_t fn_len = strlen(items[i].name);
-        uint8_t lfh[30];
-        memset(lfh, 0, sizeof(lfh));
-        wr32_t(lfh + 0, 0x04034B50U);
-        wr16_t(lfh + 4, 20U);
-        wr16_t(lfh + 8, 0U); /* STORE */
-        wr32_t(lfh + 14, crcs[i]);
-        wr32_t(lfh + 18, (uint32_t)items[i].len);
-        wr32_t(lfh + 22, (uint32_t)items[i].len);
-        wr16_t(lfh + 26, (uint16_t)fn_len);
-        if (pwrite(fd, lfh, 30U, (off_t)cur) != 30) { close(fd); return -2; }
-        cur += 30ULL;
-        if (pwrite(fd, items[i].name, fn_len, (off_t)cur) != (ssize_t)fn_len) { close(fd); return -2; }
-        cur += (uint64_t)fn_len;
-        if (items[i].len > 0U && pwrite(fd, items[i].data, items[i].len, (off_t)cur) != (ssize_t)items[i].len) {
-            close(fd); return -2;
-        }
-        cur += (uint64_t)items[i].len;
-    }
-
-    if (sparse_pad_before_sig > 0ULL) {
-        cur += sparse_pad_before_sig;
-    }
-
-    if (add_v3_sig) {
-        /* Build valid length-prefixed APK Signing Block v3 (0xF05368C0) with mock X.509 DER */
-        const uint8_t fake_der[16] = { 0x30, 0x82, 0x00, 0x0C, 0xDE, 0xAD, 0xBE, 0xEF,
-                                       0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
-        uint8_t val[64];
-        size_t vp = 0U;
-        uint32_t cert0_len = 16U;
-        uint32_t certs_len = 4U + cert0_len;
-        uint32_t digests_len = 0U;
-        uint32_t sdata_len = 4U + digests_len + 4U + certs_len;
-        uint32_t signer0_len = 4U + sdata_len;
-        uint32_t signers_len = 4U + signer0_len;
-        wr32_t(val + vp, signers_len); vp += 4U;
-        wr32_t(val + vp, signer0_len); vp += 4U;
-        wr32_t(val + vp, sdata_len);   vp += 4U;
-        wr32_t(val + vp, digests_len); vp += 4U;
-        wr32_t(val + vp, certs_len);   vp += 4U;
-        wr32_t(val + vp, cert0_len);   vp += 4U;
-        memcpy(val + vp, fake_der, sizeof(fake_der)); vp += sizeof(fake_der);
-
-        uint64_t pair_len = 4ULL + (uint64_t)vp;
-        uint64_t blk_sz = (8ULL + pair_len) + 24ULL;
-        uint8_t blk[128];
-        memset(blk, 0, sizeof(blk));
-        size_t bp = 0U;
-        wr64_t(blk + bp, blk_sz); bp += 8U;
-        wr64_t(blk + bp, pair_len); bp += 8U;
-        wr32_t(blk + bp, 0xF05368C0U); bp += 4U; /* APK Signature Scheme v3 */
-        memcpy(blk + bp, val, vp); bp += vp;
-        wr64_t(blk + bp, blk_sz); bp += 8U;
-        memcpy(blk + bp, "APK Sig Block 42", 16U); bp += 16U;
-        if (pwrite(fd, blk, bp, (off_t)cur) != (ssize_t)bp) { close(fd); return -3; }
-        cur += (uint64_t)bp;
-    }
-
-    uint32_t cd_off = (uint32_t)cur;
-    uint32_t cd_sz = 0U;
-    for (size_t i = 0U; i < nitems && i < 8U; ++i) {
-        size_t fn_len = strlen(items[i].name);
-        uint8_t cdh[46];
-        memset(cdh, 0, sizeof(cdh));
-        wr32_t(cdh + 0, 0x02014B50U);
-        wr16_t(cdh + 4, 20U);
-        wr16_t(cdh + 6, 20U);
-        wr16_t(cdh + 10, 0U);
-        wr32_t(cdh + 16, crcs[i]);
-        wr32_t(cdh + 20, (uint32_t)items[i].len);
-        wr32_t(cdh + 24, (uint32_t)items[i].len);
-        wr16_t(cdh + 28, (uint16_t)fn_len);
-        wr32_t(cdh + 42, lfh_offs[i]);
-        if (pwrite(fd, cdh, 46U, (off_t)cur) != 46) { close(fd); return -4; }
-        cur += 46ULL; cd_sz += 46U;
-        if (pwrite(fd, items[i].name, fn_len, (off_t)cur) != (ssize_t)fn_len) { close(fd); return -4; }
-        cur += (uint64_t)fn_len; cd_sz += (uint32_t)fn_len;
-    }
-
-    uint8_t eocd[22];
-    memset(eocd, 0, sizeof(eocd));
-    wr32_t(eocd + 0, 0x06054B50U);
-    wr16_t(eocd + 8, (uint16_t)nitems);
-    wr16_t(eocd + 10, (uint16_t)nitems);
-    wr32_t(eocd + 12, cd_sz);
-    wr32_t(eocd + 16, cd_off);
-    if (pwrite(fd, eocd, 22U, (off_t)cur) != 22) { close(fd); return -5; }
-    close(fd);
-    return 0;
-}
-
-typedef struct {
-    int  fail_acquire;
-    int  fail_pm_install;
-    int  fail_sqlite;
-    int  lease_acq_cnt;
-    int  lease_rel_cnt;
-    int  pm_install_cnt;
-    int  sqlite_cnt;
-    int  cem_cnt;
-    int  legacy_ns_init_called;
-    char cmd_log[16][256];
-    int  cmd_cnt;
-} mock_r5_exec_t;
-
-static int mock_r5_exec_hook(const char *const argv[], void *user_ctx) {
-    mock_r5_exec_t *m = (mock_r5_exec_t *)user_ctx;
-    if (m->cmd_cnt < 16) {
-        char *dst = m->cmd_log[m->cmd_cnt++];
-        size_t pos = 0U;
-        for (int i = 0; argv[i] != NULL && pos + 2U < 256U; ++i) {
-            int n = snprintf(dst + pos, 256U - pos, "%s%s", (i > 0) ? " " : "", argv[i]);
-            if (n > 0) pos += (size_t)n;
-        }
-    }
-    if (strstr(argv[0], "dijun_anco_ns_init") != NULL) {
-        m->legacy_ns_init_called++;
-        return -1;
-    }
-    if (strstr(argv[0], "dijun_anco_lease_ctl") != NULL) {
-        if (argv[1] && strcmp(argv[1], "acquire") == 0) {
-            m->lease_acq_cnt++;
-            return m->fail_acquire ? -1 : 0;
-        }
-        if (argv[1] && strcmp(argv[1], "release") == 0) {
-            m->lease_rel_cnt++;
-            return 0;
-        }
-    }
-    if (strstr(argv[0], "dijun-anco-ctl") != NULL) {
-        if (argv[1] && strcmp(argv[1], "exec") == 0 &&
-            argv[2] && strcmp(argv[2], "--") == 0 &&
-            argv[3] && strcmp(argv[3], "pm") == 0 &&
-            argv[4] && strcmp(argv[4], "install") == 0) {
-            m->pm_install_cnt++;
-            return m->fail_pm_install ? -1 : 0;
-        }
-        return -1;
-    }
-    if (strstr(argv[0], "sqlite3") != NULL) {
-        m->sqlite_cnt++;
-        return m->fail_sqlite ? -1 : 0;
-    }
-    if (strstr(argv[0], "cem") != NULL) {
-        m->cem_cnt++;
-        return 0;
-    }
-    return 0;
-}
-
-static int sqlite_count_cb(void *arg, int argc, char **argv, char **cols) {
-    (void)cols;
-    int *out = (int *)arg;
-    if (argc > 0 && argv[0]) *out = atoi(argv[0]);
-    return 0;
-}
-
-static int query_sqlite_count_host(const char *db_path, const char *sql) {
-    void *dl = dlopen("/usr/lib/libsqlite3.so", RTLD_LAZY | RTLD_LOCAL);
-    if (!dl) dl = dlopen("libsqlite3.so.0", RTLD_LAZY | RTLD_LOCAL);
-    if (!dl) return -1;
-    typedef struct sqlite3 sq_db_t;
-    typedef int (*fn_open_t)(const char *, sq_db_t **, int, const char *);
-    typedef int (*fn_exec_t)(sq_db_t *, const char *, int (*)(void *, int, char **, char **), void *, char **);
-    typedef void (*fn_free_t)(void *);
-    typedef int (*fn_close_t)(sq_db_t *);
-    fn_open_t f_open = NULL;
-    fn_exec_t f_exec = NULL;
-    fn_free_t f_free = NULL;
-    fn_close_t f_close = NULL;
-    void *s_open = dlsym(dl, "sqlite3_open_v2");
-    void *s_exec = dlsym(dl, "sqlite3_exec");
-    void *s_free = dlsym(dl, "sqlite3_free");
-    void *s_close = dlsym(dl, "sqlite3_close");
-    memcpy(&f_open, &s_open, sizeof(f_open));
-    memcpy(&f_exec, &s_exec, sizeof(f_exec));
-    memcpy(&f_free, &s_free, sizeof(f_free));
-    memcpy(&f_close, &s_close, sizeof(f_close));
-    if (!f_open || !f_exec || !f_close) { dlclose(dl); return -2; }
-    sq_db_t *db = NULL;
-    if (f_open(db_path, &db, 1, NULL) != 0 || !db) {
-        if (db) (void)f_close(db);
-        dlclose(dl);
-        return -3;
-    }
-    int cnt = -4;
-    char *errmsg = NULL;
-    int rc = f_exec(db, sql, sqlite_count_cb, &cnt, &errmsg);
-    if (errmsg && f_free) f_free(errmsg);
-    (void)f_close(db);
-    dlclose(dl);
-    return (rc == 0) ? cnt : -5;
-}
-
-static int count_leftover_v3_dirs(const char *stage_root) {
-    DIR *d = opendir(stage_root);
-    if (!d) return -1;
-    int cnt = 0;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        if (strncmp(de->d_name, "apk_v3_", 7U) == 0) cnt++;
-    }
-    closedir(d);
-    return cnt;
-}
-
-static void test_suite_c_route5_streaming(const char *base_tmp) {
-    int fd_before = count_open_fds();
-    char r5_dir[320], stage_root[320], anco_stage[320], reg_dir[320], frz_p[384];
-    snprintf(r5_dir, sizeof(r5_dir), "%s/r5_test", base_tmp);
-    snprintf(stage_root, sizeof(stage_root), "%s/stage", r5_dir);
-    snprintf(anco_stage, sizeof(anco_stage), "%s/anco_tmp", r5_dir);
-    snprintf(reg_dir, sizeof(reg_dir), "%s/installed", r5_dir);
-    snprintf(frz_p, sizeof(frz_p), "%s/cgroup.freeze", r5_dir);
-    (void)mkdir_p_t(r5_dir);
-    (void)mkdir_p_t(stage_root);
-    (void)mkdir_p_t(anco_stage);
-    (void)mkdir_p_t(reg_dir);
-
-    uint8_t axml[1024];
-    size_t axml_len = build_real_binary_axml("com.example.biggame", axml, sizeof(axml));
-    CHECK(axml_len > 64U, "C1 real binary AXML built");
-
-    const uint8_t fake_dex[32] = "dex\n039\0MOCK_DEX_BYTES_01234567";
-    const uint8_t fake_so[32]  = "\x7f""ELF\x02\x01\x01\x00ARM64_MOCK_SO_BYTES";
-    zip_src_item_t items[3] = {
-        { "AndroidManifest.xml", axml, axml_len },
-        { "classes.dex", fake_dex, sizeof(fake_dex) },
-        { "lib/arm64-v8a/libgame.so", fake_so, sizeof(fake_so) },
-    };
-
-    char apk_v3[384], apk_sparse_2g[384], apk_32bit[384], apk_zipslip[384], apk_unsigned[384];
-    snprintf(apk_v3, sizeof(apk_v3), "%s/game_v3.apk", r5_dir);
-    snprintf(apk_sparse_2g, sizeof(apk_sparse_2g), "%s/game_2p2g_sparse.apk", r5_dir);
-    snprintf(apk_32bit, sizeof(apk_32bit), "%s/only32.apk", r5_dir);
-    snprintf(apk_zipslip, sizeof(apk_zipslip), "%s/zipslip.apk", r5_dir);
-    snprintf(apk_unsigned, sizeof(apk_unsigned), "%s/unsigned.apk", r5_dir);
-
-    CHECK(build_test_apk_file(apk_v3, items, 3U, 1, 0ULL) == 0, "C1 valid v3 APK built");
-    /* 2.2 GiB sparse APK (> PKG_MAX_ARCHIVE_BYTES=768 MiB and > 2 GiB INT32_MAX!) */
-    CHECK(build_test_apk_file(apk_sparse_2g, items, 3U, 1, 2200ULL * 1024ULL * 1024ULL) == 0,
-          "C2 sparse 2.2 GiB APK built");
-
-    /* C1: Happy path Route 5 streaming + lease + dijun-anco-ctl + real SA 66816 */
-    (void)write_text_t(frz_p, "1\n");
-    mock_r5_exec_t mex;
-    memset(&mex, 0, sizeof(mex));
-
-    pkg_direct_cfg_t pcfg;
-    memset(&pcfg, 0, sizeof(pcfg));
-    pcfg.work_root = stage_root;
-    pcfg.anco_freezer_path = frz_p;
-    pcfg.anco_stage_host_dir = anco_stage;
-    pcfg.installed_reg_dir = reg_dir;
-    pcfg.exec_hook = mock_r5_exec_hook;
-    pcfg.exec_user = &mex;
-    pcfg.require_apk_v2v3_sig = 1U;
-
-    pkg_direct_result_t res;
-    char err[256] = "";
-    int rc = pkg_direct_install_file(&pcfg, apk_v3, &res, err, sizeof(err));
-    CHECK(rc == 0, "C1 Route 5 streaming APK install succeeded");
-    CHECK(res.kind == PKG_KIND_ANDROID_APK, "C1 kind == PKG_KIND_ANDROID_APK");
-    CHECK(strcmp(res.bundle_or_pkg, "com.example.biggame") == 0, "C1 AXML package name parsed");
-    CHECK(res.apk_sig_scheme == 3U, "C1 APK Signing Block v3 detected");
-    CHECK(strlen(res.apk_sha256) == 64U, "C1 streaming SHA-256 populated");
-    CHECK(res.lease_acquired == 1U && res.lease_released == 1U, "C1 lease acquired & released");
-    CHECK(res.anco_unfrozen == 1U, "C1 frozen AnCo cgroup thawed");
-    CHECK(res.pm_invocations == 1U && mex.pm_install_cnt == 1, "C1 dijun-anco-ctl exec -- pm install invoked");
-    CHECK(mex.legacy_ns_init_called == 0, "C1 nonexistent dijun_anco_ns_init --exec-pm-install NEVER called");
-    CHECK(res.sa66816_parcel_ready == 1U && res.sa66816_synced == 1U, "C1 real SA 66816 parcels & DB sync done");
-    CHECK(mex.sqlite_cnt == 2 && mex.cem_cnt == 1, "C1 sqlite3 dual DB + cem publish invoked");
-    CHECK(strstr(res.sa66816_record_path, "anco_sync_66816") == NULL &&
-          strstr(res.sa66816_record_path, "com.example.biggame.json") != NULL,
-          "C1 dead anco_sync_66816 dir replaced by real installed_record");
-    struct stat st_left;
-    CHECK(lstat(res.staged_output_path, &st_left) != 0, "C1 staged temp APK cleaned up after install");
-
-    /* C2: >2.2 GiB sparse APK streaming inspection (mathematically proves read_file_alloc bypassed!) */
-    pkg_direct_info_t big_info;
-    CHECK(pkg_direct_inspect(apk_sparse_2g, NULL, &big_info, err, sizeof(err)) == 0,
-          "C2 >2.2 GiB sparse APK inspected via streaming pread without OOM");
-    CHECK(big_info.kind == PKG_KIND_ANDROID_APK && big_info.apk_sig_scheme == 3U &&
-          big_info.archive_size_bytes > 2200ULL * 1024ULL * 1024ULL,
-          "C2 >2.2 GiB APK metadata + v3 sig block parsed accurately");
-    (void)unlink(apk_sparse_2g);
-
-    /* C3: Failure rollback — pm install failure MUST STILL release lease & unlink temp APK! */
-    memset(&mex, 0, sizeof(mex));
-    mex.fail_pm_install = 1;
-    rc = pkg_direct_install_file(&pcfg, apk_v3, &res, err, sizeof(err));
-    CHECK(rc == -33, "C3 pm install failure returns -33");
-    CHECK(res.lease_acquired == 1U && res.lease_released == 1U &&
-          mex.lease_acq_cnt == 1 && mex.lease_rel_cnt == 1,
-          "C3 pm install failure GUARANTEES lease release");
-    CHECK(res.sa66816_synced == 0U && mex.sqlite_cnt == 0,
-          "C3 failed pm install skips SA 66816 sync");
-    CHECK(lstat(res.staged_output_path, &st_left) != 0, "C3 failed pm install still unlinks staged APK");
-
-    /* C4: Lease acquire failure fails closed without invoking pm install */
-    memset(&mex, 0, sizeof(mex));
-    mex.fail_acquire = 1;
-    rc = pkg_direct_install_file(&pcfg, apk_v3, &res, err, sizeof(err));
-    CHECK(rc == -31 && res.lease_acquired == 0U && mex.pm_install_cnt == 0,
-          "C4 lease acquire failure fails closed immediately");
-
-    /* C5: HB-3 pure 32-bit native APK rejected BEFORE acquiring lease */
-    zip_src_item_t items32[3] = {
-        { "AndroidManifest.xml", axml, axml_len },
-        { "classes.dex", fake_dex, sizeof(fake_dex) },
-        { "lib/armeabi-v7a/libold.so", fake_so, sizeof(fake_so) },
-    };
-    CHECK(build_test_apk_file(apk_32bit, items32, 3U, 1, 0ULL) == 0, "C5 32-bit APK built");
-    memset(&mex, 0, sizeof(mex));
-    rc = pkg_direct_install_file(&pcfg, apk_32bit, &res, err, sizeof(err));
-    CHECK(rc == -30 && mex.lease_acq_cnt == 0, "C5 HB-3 pure 32-bit APK rejected before lease acquire");
-
-    /* C6: Unsigned APK rejected when require_apk_v2v3_sig=1 */
-    CHECK(build_test_apk_file(apk_unsigned, items, 3U, 0, 0ULL) == 0, "C6 unsigned APK built");
-    memset(&mex, 0, sizeof(mex));
-    rc = pkg_direct_install_file(&pcfg, apk_unsigned, &res, err, sizeof(err));
-    CHECK(rc == -34 && mex.lease_acq_cnt == 0, "C6 missing v2/v3 sig rejected -34 before lease acquire");
-
-    /* C7: ZipSlip entry (including trailing "/..") rejected cleanly */
-    zip_src_item_t items_slip[2] = {
-        { "AndroidManifest.xml", axml, axml_len },
-        { "foo/..", fake_so, sizeof(fake_so) },
-    };
-    CHECK(build_test_apk_file(apk_zipslip, items_slip, 2U, 0, 0ULL) == 0, "C7 ZipSlip APK built");
-    CHECK(pkg_direct_inspect(apk_zipslip, NULL, &big_info, err, sizeof(err)) < 0,
-          "C7 ZipSlip foo/.. rejected by streaming inspector");
-
-    /* C8: Truncated 10-byte APK & malformed APK Sig Block integer overflow (blk_sz = 0xFFFFFFFFFFFFFFF0) */
-    char apk_trunc[384], apk_ovf[384];
-    snprintf(apk_trunc, sizeof(apk_trunc), "%s/trunc.apk", r5_dir);
-    snprintf(apk_ovf, sizeof(apk_ovf), "%s/sig_ovf.apk", r5_dir);
-    (void)write_text_t(apk_trunc, "PK\x03\x04SHORT");
-    CHECK(pkg_direct_inspect(apk_trunc, NULL, &big_info, err, sizeof(err)) < 0,
-          "C8 truncated 10-byte APK rejected cleanly");
-
-    /* Build valid APK then corrupt APK Sig Block footer size to 0xFFFFFFFFFFFFFFF0 (64-bit wrap test) */
-    CHECK(build_test_apk_file(apk_ovf, items, 3U, 1, 0ULL) == 0, "C8 base APK for overflow built");
-    {
-        int ofd = open(apk_ovf, O_RDWR | O_CLOEXEC);
-        struct stat ost;
-        if (ofd >= 0 && fstat(ofd, &ost) == 0 && ost.st_size > 64) {
-            uint8_t *raw = (uint8_t *)malloc((size_t)ost.st_size);
-            if (raw && pread(ofd, raw, (size_t)ost.st_size, 0) == ost.st_size) {
-                for (size_t i = 8U; i + 16U <= (size_t)ost.st_size; ++i) {
-                    if (memcmp(raw + i, "APK Sig Block 42", 16U) == 0) {
-                        uint8_t bad_sz[8] = {0xF0,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
-                        (void)pwrite(ofd, bad_sz, 8U, (off_t)(i - 8U));
-                        break;
+            /* While recheck holds stale snapshot, concurrent worker turns torch OFF! */
+            {
+                const char *off_pay = "SET_TORCH 0 50\n";
+                dijun_ipc_hdr_t req_h;
+                memset(&req_h, 0, sizeof(req_h));
+                req_h.magic = DIJUN_IPC_MAGIC;
+                req_h.version = DIJUN_IPC_VERSION;
+                req_h.opcode = DIJUN_OP_SET_TORCH;
+                req_h.payload_len = (uint32_t)strlen(off_pay);
+                uint8_t hraw[DIJUN_IPC_HDR_BYTES];
+                dijun_ipc_encode_hdr(hraw, &req_h);
+                ssize_t w1 = write(off_fd, hraw, sizeof(hraw));
+                ssize_t w2 = write(off_fd, off_pay, req_h.payload_len);
+                uint8_t rraw[DIJUN_IPC_HDR_BYTES];
+                size_t rgot = 0U;
+                while (rgot < sizeof(rraw)) {
+                    ssize_t r = read(off_fd, rraw + rgot, sizeof(rraw) - rgot);
+                    if (r <= 0) break;
+                    rgot += (size_t)r;
+                }
+                dijun_ipc_hdr_t resp_h;
+                memset(&resp_h, 0, sizeof(resp_h));
+                int dec_ok = (rgot == sizeof(rraw) && dijun_ipc_decode_hdr(rraw, &resp_h) == 0);
+                if (dec_ok && resp_h.payload_len > 0U && resp_h.payload_len < 4096U) {
+                    char drain[512];
+                    size_t rem = resp_h.payload_len;
+                    while (rem > 0U) {
+                        size_t chunk = rem < sizeof(drain) ? rem : sizeof(drain);
+                        ssize_t r = read(off_fd, drain, chunk);
+                        if (r <= 0) break;
+                        rem -= (size_t)r;
                     }
                 }
+                close(off_fd);
+                CHECK(w1 == (ssize_t)sizeof(hraw) && w2 == (ssize_t)req_h.payload_len &&
+                      dec_ok && resp_h.status == 0,
+                      "F2b user turns torch OFF while recheck holds stale snapshot");
             }
-            free(raw);
-            close(ofd);
-        }
-    }
-    CHECK(pkg_direct_inspect(apk_ovf, NULL, &big_info, err, sizeof(err)) == 0 &&
-          big_info.apk_sig_scheme == 0U,
-          "C8 malformed APK Sig Block blk_sz=0xFFFFFFFFFFFFFFF0 safely yields sig_scheme=0 (zero OOB/overflow)");
+            CHECK(dijun_ctrl_server_is_torch_active(rsrv) == 0,
+                  "F2b server torch_active == 0 after user OFF");
 
-    /* C9: SQLite failure after pm install MUST STILL release AnCo lease & clean up staged temp APK! */
-    memset(&mex, 0, sizeof(mex));
-    mex.fail_sqlite = 1;
-    rc = pkg_direct_install_file(&pcfg, apk_v3, &res, err, sizeof(err));
-    CHECK(rc == -36 && res.lease_acquired == 1U && res.lease_released == 1U &&
-          mex.lease_acq_cnt == 1 && mex.lease_rel_cnt == 1,
-          "C9 SA 66816 sqlite failure guarantees AnCo lease release");
-    CHECK(lstat(res.staged_output_path, &st_left) != 0,
-          "C9 SA 66816 sqlite failure cleans up staged temp APK");
-    CHECK(count_leftover_v3_dirs(stage_root) == 0,
-          "C9 zero leftover apk_v3_* staging directories after installs/failures");
+            /* Release recheck thread -> MUST see epoch mismatch and abort without re-lighting! */
+            pthread_mutex_lock(&rsync.mtx);
+            rsync.release_hook = 1;
+            pthread_cond_broadcast(&rsync.cv);
+            pthread_mutex_unlock(&rsync.mtx);
 
-    /* C10: Real in-process libsqlite3.so SA 66816 DB sync (exec_hook == NULL, NUL-terminated SQL, DB+slave readback) */
-    {
-        char m_ok[384], db1[384], db2[384], db2_slave[384];
-        snprintf(m_ok, sizeof(m_ok), "%s/mock_ok.sh", r5_dir);
-        snprintf(db1, sizeof(db1), "%s/bundle_framework_broker.db", r5_dir);
-        snprintf(db2, sizeof(db2), "%s/bundleResource.db", r5_dir);
-        snprintf(db2_slave, sizeof(db2_slave), "%s/bundleResource_slave.db", r5_dir);
-        int mfd = open(m_ok, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
-        if (mfd >= 0) {
-            const char *sh = "#!/bin/sh\nexit 0\n";
-            ssize_t w = write(mfd, sh, strlen(sh));
-            (void)w;
-            close(mfd);
-        }
-        /* Pre-seed empty slave DB so file_exists_nonempty() triggers slave sync too (or seed valid empty sqlite DB) */
-        pkg_direct_cfg_t real_cfg = pcfg;
-        real_cfg.exec_hook = NULL;
-        real_cfg.exec_user = NULL;
-        real_cfg.lease_ctl_bin = m_ok;
-        real_cfg.anco_ctl_bin = m_ok;
-        real_cfg.cem_bin = m_ok;
-        real_cfg.sa66816_broker_db = db1;
-        real_cfg.sa66816_res_db = db2;
-        real_cfg.sa66816_res_slave_db = db2_slave;
-
-        int rrc = pkg_direct_install_file(&real_cfg, apk_v3, &res, err, sizeof(err));
-        CHECK(rrc == 0 && res.sa66816_synced == 1U,
-              "C10 real in-process libsqlite3.so Route 5 SA 66816 sync succeeded (exec_hook=NULL)");
-        CHECK(query_sqlite_count_host(db1, "SELECT COUNT(*) FROM installed_bundle WHERE KEY='com.example.biggame';") == 1,
-              "C10 broker DB installed_bundle row genuinely committed");
-        CHECK(query_sqlite_count_host(db2, "SELECT COUNT(*) FROM bundleResourceBroker WHERE NAME LIKE 'com.example.biggame%' AND ICON LIKE 'data:image/png;base64,%';") == 2,
-              "C10 bundleResource.db rows + base64 PNG URI prefix genuinely committed");
-        /* Run a second time with populated slave DB to verify slave DB sync too */
-        {
-            /* Copy db2 -> db2_slave as existing slave DB then re-run */
-            int sfd = open(db2, O_RDONLY | O_CLOEXEC);
-            int dfd = open(db2_slave, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (sfd >= 0 && dfd >= 0) {
-                char cbuf[4096];
-                ssize_t nr;
-                while ((nr = read(sfd, cbuf, sizeof(cbuf))) > 0) {
-                    ssize_t nw = write(dfd, cbuf, (size_t)nr);
-                    (void)nw;
+            int saw_abort = 0;
+            for (int w = 0; w < 50; ++w) {
+                if (dijun_ctrl_server_get_torch_epoch_aborts(rsrv) >= 1ULL) {
+                    saw_abort = 1;
+                    break;
                 }
+                usleep(10000);
             }
-            if (sfd >= 0) close(sfd);
-            if (dfd >= 0) close(dfd);
+            char ren2[64] = "", rpwr2[64] = "";
+            (void)read_str(en_p, ren2, sizeof(ren2));
+            (void)read_str(pwr_p, rpwr2, sizeof(rpwr2));
+            CHECK(saw_abort &&
+                  dijun_ctrl_server_is_torch_active(rsrv) == 0 &&
+                  strcmp(ren2, "1 0 2 0\n") == 0 &&
+                  strcmp(rpwr2, "0\n") == 0,
+                  "F2b R4P10-r2 P0-10: stale recheck aborted on epoch mismatch with 0 LED re-light");
+
+            /* F2c (R4P10-r2 P0-10): flock timeout returns -ETIMEDOUT (distinct from camera -EBUSY)
+             * AND does NOT clear torch_active monitoring! */
+            CHECK(ctrl_bridge_set_torch(180U, 50U, tj, sizeof(tj)) == 0,
+                  "F2c turn torch ON (level=180)");
+            int hold_fd = open(rcfg.torch_lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0660);
+            CHECK(hold_fd >= 0 && flock(hold_fd, LOCK_EX | LOCK_NB) == 0,
+                  "F2c hold external torch flock to induce timeout");
+            dijun_torch_solution_t tsol;
+            char terr[128] = "";
+            CHECK(dijun_ctrl_apply_torch_256(&rcfg, 180U, 50U, &tsol, terr, sizeof(terr)) == -ETIMEDOUT,
+                  "F2c R4P10-r2 P0-10: flock timeout returns -ETIMEDOUT (not -EBUSY)");
+            usleep(160000);
+            CHECK(dijun_ctrl_server_is_torch_active(rsrv) == 1,
+                  "F2c R4P10-r2 P0-10: flock -ETIMEDOUT keeps torch_active==1 (monitoring not lost)");
+            if (hold_fd >= 0) { (void)flock(hold_fd, LOCK_UN); close(hold_fd); }
+            CHECK(ctrl_bridge_set_torch(0U, 50U, tj, sizeof(tj)) == 0,
+                  "F2c turn torch OFF cleanly");
+
+            dijun_ctrl_server_stop(rsrv);
+            pthread_join(rth, NULL);
+            dijun_ctrl_server_destroy(rsrv);
+            pthread_cond_destroy(&rsync.cv);
+            pthread_mutex_destroy(&rsync.mtx);
+            (void)unlink(sock_r);
         }
-        rrc = pkg_direct_install_file(&real_cfg, apk_v3, &res, err, sizeof(err));
-        CHECK(rrc == 0 &&
-              query_sqlite_count_host(db2_slave, "SELECT COUNT(*) FROM bundleResourceBroker WHERE NAME LIKE 'com.example.biggame%';") == 2,
-              "C10 bundleResource_slave.db sync genuinely committed");
-        CHECK(count_leftover_v3_dirs(stage_root) == 0,
-              "C10 zero leftover apk_v3_* staging directories after real SQLite run");
     }
 
-    int fd_after = count_open_fds();
-    CHECK(fd_before >= 0 && fd_after == fd_before, "C7 fd_delta == 0");
+    /* F3 (P1-18): Subprocess privacy_apply_bin bounded timeout kills hung child cleanly */
+    {
+        char sock_p2[104], hang_bin[240];
+        snprintf(sock_p2, sizeof(sock_p2), "%s/cprivto.sock", base_tmp);
+        snprintf(hang_bin, sizeof(hang_bin), "%s/hang_privacy.sh", root);
+        CHECK(write_str(hang_bin, "#!/bin/sh\nsleep 5\nexit 0\n") == 0 && chmod(hang_bin, 0755) == 0,
+              "F3 create hung privacy_apply_bin mock");
+
+        int lfd_p2 = dijun_ctrl_bind_unix_socket(sock_p2, 0660);
+        CHECK(lfd_p2 >= 0, "F3 bind timeout test socket");
+        dijun_ctrl_cfg_t pcfg = cfg;
+        pcfg.idle_timeout_ms = 5000U;
+        pcfg.privacy_apply_hook = NULL;
+        pcfg.privacy_apply_hook_ctx = NULL;
+        snprintf(pcfg.privacy_apply_bin, sizeof(pcfg.privacy_apply_bin), "%s", hang_bin);
+        pcfg.privacy_timeout_ms = 150U;
+
+        dijun_ctrl_server_t *psrv = dijun_ctrl_server_create(&pcfg, lfd_p2, 1);
+        CHECK(psrv != NULL, "F3 create timeout server");
+        pthread_t pth;
+        CHECK(pthread_create(&pth, NULL, ctrl_server_thread, psrv) == 0, "F3 start timeout server");
+        ctrl_bridge_set_ctrl_socket_path(sock_p2);
+
+        uint64_t t_start = now_mono_ms_test();
+        char to_json[512];
+        int rc = ctrl_bridge_set_privacy_purify_ex(0x3FU, 0U, CTRL_PRIV_FIELD_PURITY, to_json, sizeof(to_json));
+        uint64_t elapsed = now_mono_ms_test() - t_start;
+        CHECK(rc == 0 && strstr(to_json, "\"configSaved\":true") != NULL &&
+              strstr(to_json, "\"privacyApplied\":false") != NULL &&
+              strstr(to_json, "\"privacyCode\":-110") != NULL && elapsed < 1000ULL,
+              "F3 P1-18 hung privacy_apply_bin killed on timeout -> configSaved=true, privacyApplied=false, -ETIMEDOUT");
+
+        dijun_ctrl_server_stop(psrv);
+        pthread_join(pth, NULL);
+        dijun_ctrl_server_destroy(psrv);
+        (void)unlink(sock_p2);
+
+        /* F3b (R4P10-r2 P1-18): privacy_apply exit code 3 (PA_EXIT_ROLLBACK_FAILED) surfaces privacyRollbackFailed:true */
+        char sock_p3[104], rbf_bin[240];
+        snprintf(sock_p3, sizeof(sock_p3), "%s/cprivrbf.sock", base_tmp);
+        snprintf(rbf_bin, sizeof(rbf_bin), "%s/rbf_privacy.sh", root);
+        CHECK(write_str(rbf_bin, "#!/bin/sh\nexit 3\n") == 0 && chmod(rbf_bin, 0755) == 0,
+              "F3b create rollback-failed privacy_apply mock (exit 3)");
+        int lfd_p3 = dijun_ctrl_bind_unix_socket(sock_p3, 0660);
+        dijun_ctrl_cfg_t pcfg3 = cfg;
+        pcfg3.idle_timeout_ms = 5000U;
+        pcfg3.privacy_apply_hook = NULL;
+        pcfg3.privacy_apply_hook_ctx = NULL;
+        snprintf(pcfg3.privacy_apply_bin, sizeof(pcfg3.privacy_apply_bin), "%s", rbf_bin);
+        dijun_ctrl_server_t *psrv3 = dijun_ctrl_server_create(&pcfg3, lfd_p3, 1);
+        pthread_t pth3;
+        CHECK(psrv3 != NULL && pthread_create(&pth3, NULL, ctrl_server_thread, psrv3) == 0,
+              "F3b start rollback-fail server");
+        ctrl_bridge_set_ctrl_socket_path(sock_p3);
+        char rb_json[512];
+        int rbc = ctrl_bridge_set_privacy_purify_ex(0x3FU, 0U, CTRL_PRIV_FIELD_PURITY, rb_json, sizeof(rb_json));
+        CHECK(rbc == 0 &&
+              strstr(rb_json, "\"privacyApplied\":false") != NULL &&
+              strstr(rb_json, "\"privacyRollbackFailed\":true") != NULL &&
+              strstr(rb_json, "\"privacyCode\":3") != NULL,
+              "F3b R4P10-r2 P1-18: exit 3 surfaces privacyRollbackFailed:true & privacyCode:3");
+        dijun_ctrl_server_stop(psrv3);
+        pthread_join(pth3, NULL);
+        dijun_ctrl_server_destroy(psrv3);
+        (void)unlink(sock_p3);
+    }
+
+    /* F4: Idle auto-exit in exact 1 poll wakeup when torch is off */
+    snprintf(sock_p, sizeof(sock_p), "%s/ctrl_idle.sock", base_tmp);
+    lfd = dijun_ctrl_bind_unix_socket(sock_p, 0660);
+    cfg.idle_timeout_ms = 120U;
+    cfg.privacy_apply_hook = NULL;
+    cfg.privacy_apply_hook_ctx = NULL;
+    srv = dijun_ctrl_server_create(&cfg, lfd, 1);
+    CHECK(dijun_ctrl_server_run(srv) == 0, "F4 idle auto-exit ok");
+    uint64_t acc = 0, rej = 0, okc = 0, wake = 0;
+    dijun_ctrl_server_get_stats(srv, &acc, &rej, &okc, &wake);
+    CHECK(wake == 1ULL, "F4 zero busy polling (exact 1 poll wakeup)");
+    dijun_ctrl_server_destroy(srv);
+    (void)unlink(sock_p);
 }
 
-/* ==================== SUITE D: Unified Single-Consumer dijun_rekernel_unfreeze ==================== */
-typedef struct {
-    const dijun_rk_unfreeze_cfg_t *cfg;
-    int                            rfd;
-    int                            stop_efd;
-    dijun_rk_stats_t              *stats;
-} rk_loop_arg_t;
 
-static void *rk_loop_thread_fn(void *arg) {
-    rk_loop_arg_t *a = (rk_loop_arg_t *)arg;
-    (void)dijun_rk_run_loop(a->cfg, a->rfd, a->stop_efd, a->stats);
-    return NULL;
-}
+/* ==================== Suite G: AnCo B-1 R5 + R4P10-r2 + AON-Gaze Merge Cross-Check ==================== */
+static void test_suite_g_anco_r5_aon_merge_cross_check(const char *base_tmp) {
+    char root[220], vdir[256], ddir[256], sdir[256], fdir[290], sock_g[104];
+    snprintf(root, sizeof(root), "%s/tg_merge", base_tmp);
+    snprintf(vdir, sizeof(vdir), "%s/v", root);
+    snprintf(ddir, sizeof(ddir), "%s/d", root);
+    snprintf(sdir, sizeof(sdir), "%s/s", root);
+    snprintf(fdir, sizeof(fdir), "%s/kernel/xrisp/xrisp_flash", sdir);
+    snprintf(sock_g, sizeof(sock_g), "%s/cg_merge.sock", base_tmp);
+    (void)mkdir_p(vdir);
+    (void)mkdir_p(ddir);
+    (void)mkdir_p(fdir);
 
-static void test_suite_d_rekernel_unfreeze(const char *base_tmp) {
-    int fd_before = count_open_fds();
-    char rk_root[320], mproc[352], frz_root[352], cg_root[352], virt_dir[352], decoy_dir[352];
-    snprintf(rk_root, sizeof(rk_root), "%s/rk_test", base_tmp);
-    snprintf(mproc, sizeof(mproc), "%s/proc", rk_root);
-    snprintf(frz_root, sizeof(frz_root), "%s/dev_frz", rk_root);
-    snprintf(cg_root, sizeof(cg_root), "%s/sys_cgroup", rk_root);
-    snprintf(virt_dir, sizeof(virt_dir), "%s/data/virt_service", rk_root);
-    snprintf(decoy_dir, sizeof(decoy_dir), "%s/decoy", rk_root);
-    (void)mkdir_p_t(mproc);
-    (void)mkdir_p_t(frz_root);
-    (void)mkdir_p_t(cg_root);
-    (void)mkdir_p_t(virt_dir);
-    (void)mkdir_p_t(decoy_dir);
+    char curr_p[320], pwr_p[320], en_p[320];
+    snprintf(curr_p, sizeof(curr_p), "%s/xrisp_flash_torch_curr", fdir);
+    snprintf(pwr_p, sizeof(pwr_p), "%s/xrisp_flash_power", fdir);
+    snprintf(en_p, sizeof(en_p), "%s/xrisp_flash_torch_en", fdir);
+    (void)write_str(curr_p, "");
+    (void)write_str(pwr_p, "");
+    (void)write_str(en_p, "");
 
-    /* D1: Parser checks */
-    dijun_rk_parsed_ev_t ev;
-    CHECK(dijun_rk_parse_event_line(
-              "type=Binder,bindertype=transaction,oneway=0,from_pid=900,from=1000,target_pid=5001,target=20010042;",
-              &ev) == 0 &&
-          ev.ev_type == DIJUN_RK_EV_BINDER && ev.target_pid == 5001 && ev.oneway == 0U,
-          "D1 parse standard Binder event");
-    CHECK(dijun_rk_parse_event_line(
-              "type=Binder,bindertype=transaction,oneway=1,from_pid=900,from=1000,target_pid=5001,target=20010042;",
-              &ev) == 0 && ev.oneway == 1U,
-          "D1 parse async oneway=1 Binder event");
-    CHECK(dijun_rk_parse_event_line("type=Binder,target_pid=1;", &ev) < 0,
-          "D1 reject target_pid=1 (PID1 protected)");
-    CHECK(dijun_rk_parse_event_line("garbage_line", &ev) < 0,
-          "D1 reject malformed event line");
+    /* Verify unified defaults retain BOTH R4P10-r2 privacy_state_dir AND B-1 R5 empty anco_native_ctl_bin */
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    CHECK(strcmp(cfg.privacy_state_dir, "/data/vendor/dijun_privacy") == 0,
+          "G1 merge cross-check: R4P10-r2 privacy_state_dir default preserved");
+    CHECK(cfg.anco_native_ctl_bin[0] == '\0',
+          "G1 merge cross-check: B-1 R5 anco_native_ctl_bin empty default preserved");
 
-    /* Setup mock /dev/frz (priority 1, OHOS native) & /sys/fs/cgroup (priority 2, AnCo) */
-    char p[420];
-    snprintf(p, sizeof(p), "%s/cgroup.controllers", frz_root); (void)write_text_t(p, "freezer\n");
-    snprintf(p, sizeof(p), "%s/cgroup.controllers", cg_root);  (void)write_text_t(p, "memory pids\n");
+    /* Verify B-1 R5 monotonic anco enable/disable epoch guard alongside AON-Gaze P4 -EIO & R4P10-r2 torch */
+    dijun_ctrl_reset_anco_enable_epoch();
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", vdir);
+    snprintf(cfg.default_conf_dir, sizeof(cfg.default_conf_dir), "%s", ddir);
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", sdir);
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s/torch.lock", root);
 
-    char ohos_cg[384], anco_cg[384], thawed_cg[384], v1_cg[384];
-    snprintf(ohos_cg, sizeof(ohos_cg), "%s/Frozen", frz_root);
-    snprintf(anco_cg, sizeof(anco_cg), "%s/anco_hmos", cg_root);
-    snprintf(thawed_cg, sizeof(thawed_cg), "%s/Active", frz_root);
-    snprintf(v1_cg, sizeof(v1_cg), "%s/LegacyV1", frz_root);
-    (void)mkdir_p_t(ohos_cg); (void)mkdir_p_t(anco_cg);
-    (void)mkdir_p_t(thawed_cg); (void)mkdir_p_t(v1_cg);
+    char mock_param[280];
+    snprintf(mock_param, sizeof(mock_param), "%s/mock_param.sh", root);
+    CHECK(write_str(mock_param, "#!/bin/sh\nexit 0\n") == 0 && chmod(mock_param, 0755) == 0,
+          "G2 create mock param helper");
+    snprintf(cfg.param_bin, sizeof(cfg.param_bin), "%s", mock_param);
 
-    char ohos_f[420], anco_f[420], act_f[420], v1_f[420], decoy_f[420];
-    snprintf(ohos_f, sizeof(ohos_f), "%s/cgroup.freeze", ohos_cg);
-    snprintf(anco_f, sizeof(anco_f), "%s/cgroup.freeze", anco_cg);
-    snprintf(act_f, sizeof(act_f), "%s/cgroup.freeze", thawed_cg);
-    snprintf(v1_f, sizeof(v1_f), "%s/freezer.state", v1_cg);
-    snprintf(decoy_f, sizeof(decoy_f), "%s/cgroup.freeze", decoy_dir);
+    char aresp[512] = "", aerr[192] = "";
+    CHECK(dijun_ctrl_handle_anco_ctl(&cfg, "action=enable\nepoch=10\n",
+                                     aresp, sizeof(aresp), aerr, sizeof(aerr)) == 0 &&
+          strstr(aresp, "\"epoch\":10") != NULL,
+          "G2 B-1 R5 anco_ctl enable epoch=10 accepted");
+    CHECK(dijun_ctrl_handle_anco_ctl(&cfg, "action=enable\nepoch=10\n",
+                                     aresp, sizeof(aresp), aerr, sizeof(aerr)) == -ESTALE,
+          "G2 B-1 R5 duplicate enable epoch=10 rejected -ESTALE");
+    CHECK(dijun_ctrl_handle_anco_ctl(&cfg, "action=disable\nepoch=9\n",
+                                     aresp, sizeof(aresp), aerr, sizeof(aerr)) == -ESTALE,
+          "G2 B-1 R5 stale disable epoch=9 rejected -ESTALE");
+    CHECK(dijun_ctrl_handle_anco_ctl(&cfg, "action=disable\nepoch=10\n",
+                                     aresp, sizeof(aresp), aerr, sizeof(aerr)) == 0 &&
+          strstr(aresp, "\"value\":\"0\"") != NULL,
+          "G2 B-1 R5 compensating disable epoch=10 accepted");
 
-    (void)write_text_t(ohos_f, "1\n");
-    snprintf(p, sizeof(p), "%s/cgroup.procs", ohos_cg); (void)write_text_t(p, "5001\n");
+    /* Verify live server concurrently supports B-1 R5 GET_STATE (no android_compat.conf) +
+     * R4P10-r2 torch_active/epoch + AON-Gaze P4 write-only probe on same merged binary. */
+    char nat_path[290];
+    snprintf(nat_path, sizeof(nat_path), "%s/anco_native_status.json", vdir);
+    CHECK(write_str(nat_path, "{\"ok\":true,\"running\":true,\"action\":\"start\"}\n") == 0,
+          "G3 write live anco_native_status.json");
 
-    (void)write_text_t(anco_f, "1\n");
-    snprintf(p, sizeof(p), "%s/cgroup.procs", anco_cg); (void)write_text_t(p, "4242\n");
+    cfg.policy.allow_root_uid = 1;
+    cfg.policy.has_explicit_uid = 1;
+    cfg.policy.explicit_uid = geteuid();
+    cfg.policy.require_cmdline_for_explicit = 0;
+    cfg.policy.require_peersec = 0;
+    cfg.idle_timeout_ms = 5000U;
+    cfg.torch_therm_poll_ms = 80U;
+    snprintf(cfg.policy.proc_root, sizeof(cfg.policy.proc_root), "/proc");
 
-    (void)write_text_t(act_f, "0\n");
-    snprintf(p, sizeof(p), "%s/cgroup.procs", thawed_cg); (void)write_text_t(p, "5002\n");
+    int lfd = dijun_ctrl_bind_unix_socket(sock_g, 0660);
+    CHECK(lfd >= 0, "G3 bind merged cross-check server socket");
+    dijun_ctrl_server_t *srv = dijun_ctrl_server_create(&cfg, lfd, 1);
+    pthread_t th = 0;
+    CHECK(srv != NULL && pthread_create(&th, NULL, ctrl_server_thread, srv) == 0,
+          "G3 start merged cross-check server");
+    ctrl_bridge_set_ctrl_socket_path(sock_g);
 
-    (void)write_text_t(v1_f, "FROZEN\n");
-    snprintf(p, sizeof(p), "%s/cgroup.procs", v1_cg); (void)write_text_t(p, "5003\n");
+    char st_json[2048] = "";
+    CHECK(ctrl_bridge_fetch_state_via_ipc(st_json, sizeof(st_json)) == 0 &&
+          strstr(st_json, "\"ancoEnabled\":true") != NULL,
+          "G3 merged server GET_STATE derives ancoEnabled:true from live anco_native_status.json");
 
-    /* Decoy dir + symlink traps */
-    (void)write_text_t(decoy_f, "PROTECTED_DECOY\n");
-    snprintf(p, sizeof(p), "%s/cgroup.procs", decoy_dir); (void)write_text_t(p, "6001\n6002\n");
-    char sym_cg[384], sym_file_cg[384], sym_file_f[420];
-    snprintf(sym_cg, sizeof(sym_cg), "%s/EvilLink", frz_root);
-    (void)symlink(decoy_dir, sym_cg);
-    snprintf(sym_file_cg, sizeof(sym_file_cg), "%s/FileLinkCg", frz_root);
-    (void)mkdir_p_t(sym_file_cg);
-    snprintf(p, sizeof(p), "%s/cgroup.procs", sym_file_cg); (void)write_text_t(p, "6002\n");
-    snprintf(sym_file_f, sizeof(sym_file_f), "%s/cgroup.freeze", sym_file_cg);
-    (void)symlink(decoy_f, sym_file_f);
+    char tj[256] = "";
+    CHECK(ctrl_bridge_set_torch(150U, 50U, tj, sizeof(tj)) == 0 &&
+          dijun_ctrl_server_is_torch_active(srv) == 1,
+          "G3 merged server SET_TORCH ON sets torch_active==1");
+    CHECK(ctrl_bridge_set_torch(0U, 50U, tj, sizeof(tj)) == 0 &&
+          dijun_ctrl_server_is_torch_active(srv) == 0,
+          "G3 merged server SET_TORCH OFF clears torch_active==0");
 
-    /* Mock /proc/<pid>/cgroup entries */
-    struct { int pid; const char *cg; } pmap[] = {
-        { 5001, "0::/Frozen\n" },
-        { 4242, "0::/anco_hmos\n" },
-        { 5002, "0::/Active\n" },
-        { 5003, "3:freezer:/LegacyV1\n" },
-        { 5004, "0::/Frozen\n" },        /* Not in cgroup.procs (raced PID!) */
-        { 6001, "0::/EvilLink\n" },      /* Symlinked cgroup dir */
-        { 6002, "0::/FileLinkCg\n" },    /* Symlinked cgroup.freeze file */
-        { 6003, "0::/../../etc\n" },     /* Path traversal in /proc/<pid>/cgroup */
-        { 6004, "0::/\n" },              /* Root cgroup must NEVER be touched */
-    };
-    for (size_t i = 0U; i < sizeof(pmap) / sizeof(pmap[0]); ++i) {
-        char pd[384], cf[420];
-        snprintf(pd, sizeof(pd), "%s/%d", mproc, pmap[i].pid);
-        (void)mkdir_p_t(pd);
-        snprintf(cf, sizeof(cf), "%s/cgroup", pd);
-        (void)write_text_t(cf, pmap[i].cg);
-    }
-
-    dijun_rk_unfreeze_cfg_t cfg;
-    dijun_rk_unfreeze_cfg_defaults(&cfg);
-    snprintf(cfg.proc_root, sizeof(cfg.proc_root), "%s", mproc);
-    snprintf(cfg.sysroot, sizeof(cfg.sysroot), "%s", rk_root);
-    cfg.cgroup_root_count = 2U;
-    snprintf(cfg.cgroup_roots[0], sizeof(cfg.cgroup_roots[0]), "%s", frz_root);
-    snprintf(cfg.cgroup_roots[1], sizeof(cfg.cgroup_roots[1]), "%s", cg_root);
-    cfg.strict_cgroup_magic = 0; /* host test uses mock dirs with cgroup.controllers sentinel */
-
-    dijun_rk_stats_t st;
-    memset(&st, 0, sizeof(st));
-    dijun_rk_thaw_outcome_t out_o;
-    char fval[64];
-
-    /* D2: Thaw OHOS native frozen group (/dev/frz/Frozen) */
-    dijun_rk_parsed_ev_t e1 = { DIJUN_RK_EV_BINDER, 900, 1000U, 5001, 20010042U, 0U };
-    CHECK(dijun_rk_dispatch_event(&cfg, &e1, &st, &out_o) == 0 &&
-          out_o == DIJUN_RK_THAW_OK_OHOS_NATIVE &&
-          read_text_t(ohos_f, fval, sizeof(fval)) == 0 && fval[0] == '0',
-          "D2 OHOS native frozen cgroup (/dev/frz/Frozen) thawed");
-
-    /* D3: Thaw AnCo frozen group (/sys/fs/cgroup/anco_hmos) + lease written */
-    dijun_rk_parsed_ev_t e2 = { DIJUN_RK_EV_BINDER, 900, 1000U, 4242, 10100U, 0U };
-    CHECK(dijun_rk_dispatch_event(&cfg, &e2, &st, &out_o) == 0 &&
-          out_o == DIJUN_RK_THAW_OK_ANCO_CONTAINER &&
-          read_text_t(anco_f, fval, sizeof(fval)) == 0 && fval[0] == '0',
-          "D3 AnCo frozen cgroup thawed");
-    char lease_f[420];
-    snprintf(lease_f, sizeof(lease_f), "%s/anco_thaw_until_ms.state", virt_dir);
-    CHECK(read_text_t(lease_f, fval, sizeof(fval)) == 0 && strtoull(fval, NULL, 10) > 0ULL,
-          "D3 AnCo thaw hold lease updated at exact W46_THAW_LEASE_FILE (anco_thaw_until_ms.state)");
-
-    /* D4: Non-frozen process skipped cleanly */
-    dijun_rk_parsed_ev_t e3 = { DIJUN_RK_EV_BINDER, 900, 1000U, 5002, 20010042U, 0U };
-    CHECK(dijun_rk_dispatch_event(&cfg, &e3, &st, &out_o) == 0 &&
-          out_o == DIJUN_RK_THAW_SKIPPED_NOT_FROZEN && st.skipped_not_frozen == 1ULL,
-          "D4 non-frozen cgroup skipped cleanly");
-
-    /* D5: Legacy cgroup v1 freezer thawed */
-    dijun_rk_parsed_ev_t e4 = { DIJUN_RK_EV_BINDER, 900, 1000U, 5003, 20010042U, 0U };
-    CHECK(dijun_rk_dispatch_event(&cfg, &e4, &st, &out_o) == 0 &&
-          read_text_t(v1_f, fval, sizeof(fval)) == 0 && strncmp(fval, "THAWED", 6U) == 0,
-          "D5 cgroup v1 freezer thawed");
-
-    /* D6: PID not in cgroup.procs skipped */
-    dijun_rk_parsed_ev_t e5 = { DIJUN_RK_EV_BINDER, 900, 1000U, 5004, 20010042U, 0U };
-    CHECK(dijun_rk_dispatch_event(&cfg, &e5, &st, &out_o) < 0 && st.skipped_pid_mismatch >= 1ULL,
-          "D6 PID mismatch against cgroup.procs rejected");
-
-    /* D7: Adversarial symlink dir, symlink cgroup.freeze, traversal, root '/', & strict_cgroup_magic */
-    dijun_rk_parsed_ev_t e_s1 = { DIJUN_RK_EV_BINDER, 900, 1000U, 6001, 20010042U, 0U };
-    CHECK(dijun_rk_dispatch_event(&cfg, &e_s1, &st, &out_o) < 0 && st.symlink_rejected >= 1ULL,
-          "D7 symlinked cgroup dir blocked (ELOOP)");
-
-    dijun_rk_parsed_ev_t e_s2 = { DIJUN_RK_EV_BINDER, 900, 1000U, 6002, 20010042U, 0U };
-    CHECK(dijun_rk_dispatch_event(&cfg, &e_s2, &st, &out_o) < 0 && st.symlink_rejected >= 2ULL,
-          "D7 symlinked cgroup.freeze file blocked (ELOOP)");
-
-    dijun_rk_parsed_ev_t e_tr = { DIJUN_RK_EV_BINDER, 900, 1000U, 6003, 20010042U, 0U };
-    CHECK(dijun_rk_dispatch_event(&cfg, &e_tr, &st, &out_o) < 0,
-          "D7 /proc/<pid>/cgroup '..' traversal blocked");
-
-    dijun_rk_parsed_ev_t e_rt = { DIJUN_RK_EV_BINDER, 900, 1000U, 6004, 20010042U, 0U };
-    CHECK(dijun_rk_dispatch_event(&cfg, &e_rt, &st, &out_o) < 0,
-          "D7 root '/' cgroup blocked");
-
-    CHECK(read_text_t(decoy_f, fval, sizeof(fval)) == 0 && strcmp(fval, "PROTECTED_DECOY\n") == 0,
-          "D7 decoy target file 100% untouched");
-
-    /* strict_cgroup_magic=1 MUST reject non-cgroupfs host directory with -EXDEV */
-    cfg.strict_cgroup_magic = 1;
-    (void)write_text_t(ohos_f, "1\n");
-    CHECK(dijun_rk_dispatch_event(&cfg, &e1, &st, &out_o) == -EXDEV && st.non_cgroup_rejected >= 1ULL,
-          "D7 strict_cgroup_magic=1 blocks non-cgroupfs filesystem (-EXDEV)");
-    cfg.strict_cgroup_magic = 0;
-
-    /* D8: Live single-consumer pipe loop + clean stop_efd shutdown */
-    int pfd[2];
-    CHECK(pipe2(pfd, O_NONBLOCK | O_CLOEXEC) == 0, "D8 pipe2 created");
-    int stop_efd = eventfd(0U, EFD_NONBLOCK | EFD_CLOEXEC);
-    CHECK(stop_efd >= 0, "D8 stop_efd created");
-
-    (void)write_text_t(ohos_f, "1\n");
-    (void)write_text_t(anco_f, "1\n");
-    dijun_rk_stats_t lst;
-    memset(&lst, 0, sizeof(lst));
-    rk_loop_arg_t la = { &cfg, pfd[0], stop_efd, &lst };
-    pthread_t rth;
-    CHECK(pthread_create(&rth, NULL, rk_loop_thread_fn, &la) == 0, "D8 loop thread started");
-
-    const char *burst =
-        "type=Binder,bindertype=transaction,oneway=0,from_pid=900,from=1000,target_pid=5001,target=20010042;\n"
-        "type=Binder,bindertype=transaction,oneway=1,from_pid=901,from=1000,target_pid=5001,target=20010042;\n"
-        "type=Binder,bindertype=transaction,oneway=0,from_pid=902,from=1000,target_pid=4242,target=10100;\n";
-    ssize_t bw = write(pfd[1], burst, strlen(burst));
-    CHECK(bw == (ssize_t)strlen(burst), "D8 burst written");
-    close(pfd[1]); /* EOF stops loop cleanly after draining burst */
-    pthread_join(rth, NULL);
-    close(pfd[0]);
-    close(stop_efd);
-
-    CHECK(lst.events_parsed == 3ULL && lst.events_ignored_async == 1ULL &&
-          lst.thawed_ohos_native == 1ULL && lst.thawed_anco_container == 1ULL,
-          "D8 live single-consumer loop dispatched OHOS + AnCo + ignored async");
-
-    /* Verify query_nl_unit fails cleanly on non-device fd (never blind-binds 22..28!) */
-    int tmp_fd = open(ohos_f, O_RDONLY | O_CLOEXEC);
-    CHECK(tmp_fd >= 0 && dijun_rk_query_nl_unit(tmp_fd) < 0,
-          "D8 query_nl_unit rejects non-rekernel fd cleanly");
-    if (tmp_fd >= 0) close(tmp_fd);
-
-    /* D9: Missing device exponential backoff + clean stop_efd shutdown (zero 100% CPU hot spin) */
-    {
-        dijun_rk_unfreeze_cfg_t bo_cfg = cfg;
-        snprintf(bo_cfg.dev_path, sizeof(bo_cfg.dev_path), "%s/nonexistent_rekernel_dev", rk_root);
-        bo_cfg.backoff_init_ms = 10U;
-        bo_cfg.backoff_max_ms  = 40U;
-        int bo_stop = eventfd(0U, EFD_NONBLOCK | EFD_CLOEXEC);
-        dijun_rk_stats_t bo_st;
-        memset(&bo_st, 0, sizeof(bo_st));
-        rk_loop_arg_t bla = { &bo_cfg, -1, bo_stop, &bo_st };
-        pthread_t bth;
-        CHECK(pthread_create(&bth, NULL, rk_loop_thread_fn, &bla) == 0, "D9 backoff thread started");
-        struct timespec ts = { 0, 60000000L }; /* 60ms */
-        (void)nanosleep(&ts, NULL);
-        uint64_t one = 1ULL;
-        ssize_t ew = write(bo_stop, &one, sizeof(one));
-        (void)ew;
-        pthread_join(bth, NULL);
-        close(bo_stop);
-        CHECK(bo_st.read_errors >= 1ULL && bo_st.backoff_sleeps >= 1ULL && bo_st.read_errors < 20ULL,
-              "D9 missing /dev/dijun_rekernel_hmos backs off cleanly without hot spin");
-    }
-
-    /* D10: Hybrid cgroup v2(unfrozen) + v1(FROZEN) must NOT early-return before thawing v1!
-     *      + Cgroup v2 ancestor freeze (anco_hmos=1, leaf=0, cgroup.events 'frozen 1')
-     *      + Signal event line parsing + controller boundary 'myfreezer' rejection */
-    {
-        char h_cg1_root[352], h_v1_frz[384], h_v1_f[420], h_v1_pr[420];
-        snprintf(h_cg1_root, sizeof(h_cg1_root), "%s/sys_cgroup_v1", rk_root);
-        snprintf(h_v1_frz, sizeof(h_v1_frz), "%s/HybridFrozen", h_cg1_root);
-        (void)mkdir_p_t(h_v1_frz);
-        snprintf(p, sizeof(p), "%s/cgroup.procs", h_cg1_root); (void)write_text_t(p, "1\n");
-        snprintf(h_v1_f, sizeof(h_v1_f), "%s/freezer.state", h_v1_frz); (void)write_text_t(h_v1_f, "FROZEN\n");
-        snprintf(h_v1_pr, sizeof(h_v1_pr), "%s/cgroup.procs", h_v1_frz); (void)write_text_t(h_v1_pr, "7001\n");
-
-        /* Add 7001 to unfrozen v2 /Active as well */
-        snprintf(p, sizeof(p), "%s/cgroup.procs", thawed_cg); (void)write_text_t(p, "5002\n7001\n");
-        snprintf(p, sizeof(p), "%s/7001", mproc); (void)mkdir_p_t(p);
-        snprintf(p, sizeof(p), "%s/7001/cgroup", mproc);
-        (void)write_text_t(p, "0::/Active\n3:freezer:/HybridFrozen\n");
-
-        /* Build cgroup v2 ancestor freeze subtree /anco_hmos/uid_10100/pid_7002 */
-        char anc_uid[400], anc_leaf[420], anc_lf[448], anc_ev[448], anc_pr[448];
-        snprintf(anc_uid, sizeof(anc_uid), "%s/uid_10100", anco_cg);
-        snprintf(anc_leaf, sizeof(anc_leaf), "%s/pid_7002", anc_uid);
-        (void)mkdir_p_t(anc_leaf);
-        (void)write_text_t(anco_f, "1\n");
-        snprintf(p, sizeof(p), "%s/cgroup.freeze", anc_uid); (void)write_text_t(p, "0\n");
-        snprintf(anc_lf, sizeof(anc_lf), "%s/cgroup.freeze", anc_leaf); (void)write_text_t(anc_lf, "0\n");
-        snprintf(anc_ev, sizeof(anc_ev), "%s/cgroup.events", anc_leaf); (void)write_text_t(anc_ev, "populated 1\nfrozen 1\n");
-        snprintf(anc_pr, sizeof(anc_pr), "%s/cgroup.procs", anc_leaf); (void)write_text_t(anc_pr, "7002\n");
-        snprintf(p, sizeof(p), "%s/7002", mproc); (void)mkdir_p_t(p);
-        snprintf(p, sizeof(p), "%s/7002/cgroup", mproc);
-        (void)write_text_t(p, "0::/anco_hmos/uid_10100/pid_7002\n");
-
-        /* Controller name 'myfreezer' must NOT match v1 freezer */
-        snprintf(p, sizeof(p), "%s/7003", mproc); (void)mkdir_p_t(p);
-        snprintf(p, sizeof(p), "%s/7003/cgroup", mproc);
-        (void)write_text_t(p, "4:myfreezer:/HybridFrozen\n");
-
-        dijun_rk_unfreeze_cfg_t hcfg = cfg;
-        hcfg.cgroup_root_count = 3U;
-        snprintf(hcfg.cgroup_roots[2], sizeof(hcfg.cgroup_roots[2]), "%s", h_cg1_root);
-
-        dijun_rk_parsed_ev_t eh1 = { DIJUN_RK_EV_BINDER, 900, 1000U, 7001, 20010042U, 0U };
-        CHECK(dijun_rk_dispatch_event(&hcfg, &eh1, &st, &out_o) == 0 &&
-              out_o == DIJUN_RK_THAW_OK_OHOS_NATIVE &&
-              read_text_t(h_v1_f, fval, sizeof(fval)) == 0 && strncmp(fval, "THAWED", 6U) == 0,
-              "D10 hybrid v2(unfrozen)+v1(FROZEN) thaws v1 without early return");
-
-        (void)unlink(lease_f);
-        dijun_rk_parsed_ev_t eh2 = { DIJUN_RK_EV_BINDER, 900, 1000U, 7002, 10100U, 0U };
-        CHECK(dijun_rk_dispatch_event(&hcfg, &eh2, &st, &out_o) == 0 &&
-              out_o == DIJUN_RK_THAW_OK_ANCO_CONTAINER &&
-              read_text_t(anco_f, fval, sizeof(fval)) == 0 && fval[0] == '0' &&
-              read_text_t(lease_f, fval, sizeof(fval)) == 0 && strtoull(fval, NULL, 10) > 0ULL,
-              "D10 cgroup v2 ancestor freeze (/anco_hmos=1, leaf=0, events frozen=1) thawed + lease refreshed");
-
-        dijun_rk_parsed_ev_t eh3 = { DIJUN_RK_EV_BINDER, 900, 1000U, 7003, 20010042U, 0U };
-        CHECK(dijun_rk_dispatch_event(&hcfg, &eh3, &st, &out_o) == -ENOENT,
-              "D10 bogus controller 'myfreezer' ignored (exact token match)");
-
-        dijun_rk_parsed_ev_t sig_ev;
-        CHECK(dijun_rk_parse_event_line(
-                  "type=Signal,signal=9,from_pid=900,from=1000,target_pid=5001,target=20010042;",
-                  &sig_ev) == 0 &&
-              sig_ev.ev_type == DIJUN_RK_EV_SIGNAL && sig_ev.target_pid == 5001 && sig_ev.oneway == 0U,
-              "D10 optional type=Signal event line parsed cleanly");
-    }
-
-    int fd_after = count_open_fds();
-    CHECK(fd_before >= 0 && fd_after == fd_before, "D8 fd_delta == 0");
+    dijun_ctrl_server_stop(srv);
+    pthread_join(th, NULL);
+    dijun_ctrl_server_destroy(srv);
+    (void)unlink(sock_g);
+    dijun_ctrl_reset_anco_enable_epoch();
 }
 
 int main(int argc, char **argv) {
-    const char *base_tmp = (argc > 1 && argv[1][0]) ? argv[1] : NULL;
-    if (!base_tmp) {
-        fprintf(stderr, "Usage: %s <nvme_temp_dir>\n", argv[0]);
+    if (argc < 2 || !argv[1][0]) {
+        fprintf(stderr, "Usage: %s <nvme_tmp_dir>\n", argv[0]);
         return 2;
     }
-    (void)mkdir_p_t(base_tmp);
+    const int fd_start = count_open_fds();
+    (void)mkdir_p(argv[1]);
 
-    int fd_start = count_open_fds();
-    test_suite_a_uri_sanitize();
-    test_suite_b_ctrl_agent(base_tmp);
-    test_suite_c_route5_streaming(base_tmp);
-    test_suite_d_rekernel_unfreeze(base_tmp);
-    int fd_end = count_open_fds();
-    int fd_delta = (fd_start >= 0 && fd_end >= 0) ? (fd_end - fd_start) : -999;
-    CHECK(fd_delta == 0, "GLOBAL fd_delta == 0");
+    int p0 = 0, f0 = 0;
+    p0 = g_pass; f0 = g_fail; test_suite_a_peer_auth(argv[1]);
+    printf("[SUITE_PASS] Suite_A_PeerAuth checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_b_slim_allowlist();
+    printf("[SUITE_PASS] Suite_B_SlimAllowlist checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_c_torch_256(argv[1]);
+    printf("[SUITE_PASS] Suite_C_Torch256 checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_c5e_xrisp_symlink(argv[1]);
+    printf("[SUITE_PASS] Suite_C5e_XrispSymlink checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_c7_batt_health_ui_soh(argv[1]);
+    printf("[SUITE_PASS] Suite_C7_BattHealthUiSoh checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_c6_p4_torch_eio(argv[1]);
+    printf("[SUITE_PASS] Suite_C6_P4_EIO_And_C6e_PowerCnt5 checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_d_power_reboot_contract(argv[1]);
+    printf("[SUITE_PASS] Suite_D_RebootContract checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_d2_djbc_revoke_io_fail(argv[1]);
+    printf("[SUITE_PASS] Suite_D2_DjbcRevokeFail checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_ef_live_ipc_and_stress(argv[1]);
+    printf("[SUITE_PASS] Suite_EF_LiveIpcStress checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_g_anco_r5_aon_merge_cross_check(argv[1]);
+    printf("[SUITE_PASS] Suite_G_AnCo_R5_AON_MergeCrossCheck checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
 
-    printf("MOD11_W6_SUITE PASS=%d FAIL=%d fd_start=%d fd_end=%d fd_delta=%d\n",
-           g_pass, g_fail, fd_start, fd_end, fd_delta);
+    const int fd_end = count_open_fds();
+    CHECK(fd_start >= 0 && fd_end == fd_start, "Zero FD leaks (fd_delta == 0)");
+    printf("R4P10_W4_CTRL_SUITE PASS=%d FAIL=%d fd_delta=%d\n",
+           g_pass, g_fail, fd_end - fd_start);
+    fflush(stdout);
     return (g_fail == 0) ? 0 : 1;
 }

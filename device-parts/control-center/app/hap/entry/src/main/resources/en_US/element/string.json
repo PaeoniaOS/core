@@ -1,0 +1,144 @@
+{
+  "string": [
+    {
+      "name": "app_name",
+      "value": "Device Services"
+    },
+    {
+      "name": "module_desc",
+      "value": "Embedded device enhancement services for Settings, advanced power proxy, 256-level torch dimmer, game bridge, and dual-stack privacy purify"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Device Services Settings Sections"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Device Services"
+    },
+    {
+      "name": "SearchPathSystem_label",
+      "value": "System"
+    },
+    {
+      "name": "SearchPathAccessibility_label",
+      "value": "Accessibility"
+    },
+    {
+      "name": "SectionTouchAssist_short",
+      "value": "Touch control"
+    },
+    {
+      "name": "SettingsTouchExt_desc",
+      "value": "Settings Accessibility touch control embedded entry"
+    },
+    {
+      "name": "SectionSystemTools_label",
+      "value": "System Tools & Advanced Reboot"
+    },
+    {
+      "name": "SectionSystemTools_summary",
+      "value": "Advanced power menu toggle, sanitized diagnostic logs, and game bridge telemetry"
+    },
+    {
+      "name": "SectionBattery_label",
+      "value": "Charging & Bypass Power"
+    },
+    {
+      "name": "SectionBattery_summary",
+      "value": "Charge limit, bypass charging, wattage cap, and 10W reverse wireless charging"
+    },
+    {
+      "name": "SectionAudioHaptics_label",
+      "value": "Audio & Haptics"
+    },
+    {
+      "name": "SectionAudioHaptics_summary",
+      "value": "USB audio bit-perfect, SpatialDap Atmos, spatial audio, and motor tuning"
+    },
+    {
+      "name": "SectionTouchAssist_label",
+      "value": "Edge Mistouch & Touch Assist"
+    },
+    {
+      "name": "SectionTouchAssist_summary",
+      "value": "4-level edge palm rejection, wet touch, and glove/screen-protector boost"
+    },
+    {
+      "name": "SectionPrivacyPurify_label",
+      "value": "Privacy Purify"
+    },
+    {
+      "name": "SectionPrivacyPurify_summary",
+      "value": "6-item privacy and ad protection toggles and offline location mode"
+    },
+    {
+      "name": "SectionAndroidCompat_label",
+      "value": "Android Compatibility"
+    },
+    {
+      "name": "SectionAndroidCompat_summary",
+      "value": "Android container runtime status, on-demand read-only service overlay, and hardware acceleration"
+    },
+    {
+      "name": "FeedbackLog_label",
+      "value": "Feedback & Diagnostic Logs"
+    },
+    {
+      "name": "FeedbackLog_summary",
+      "value": "Local sanitized export for minimal, recorded, or full diagnostic bundles"
+    },
+    {
+      "name": "AnCoPlanB_label",
+      "value": "Android Compatibility"
+    },
+    {
+      "name": "AnCoPlanB_summary",
+      "value": "Manage Android container runtime, on-demand read-only GMS / microG overlay, freeze/thaw, APK sideloading and shared folders"
+    },
+    {
+      "name": "PkgInstall_desc",
+      "value": "Direct package verification and delegated installation"
+    },
+    {
+      "name": "PkgInstall_label",
+      "value": "Package Installer"
+    },
+    {
+      "name": "SettingsExt_desc",
+      "value": "Settings category extension entry"
+    },
+    {
+      "name": "PowerDialog_desc",
+      "value": "Power off, reboot, Recovery, Fastbootd, and Bootloader menu"
+    },
+    {
+      "name": "PowerDialog_label",
+      "value": "Advanced Power Menu"
+    },
+    {
+      "name": "QuickTile_desc",
+      "value": "256-level stepless torch dimmer and advanced power companion"
+    },
+    {
+      "name": "QuickTile_label",
+      "value": "Flashlight Dimmer"
+    },
+    {
+      "name": "GameBridge_desc",
+      "value": "Event-driven game hardware bridge service"
+    },
+    {
+      "name": "GameBridge_label",
+      "value": "Game Hardware Bridge"
+    },
+    {
+      "name": "perm_settings_reason",
+      "value": "Embeds Device Services sections and log feedback entries inside system Settings"
+    },
+    {
+      "name": "perm_vibrate_reason",
+      "value": "Provides linear haptic feedback when adjusting flashlight brightness levels"
+    }
+  ]
+}

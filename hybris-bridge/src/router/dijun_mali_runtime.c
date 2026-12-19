@@ -62,15 +62,18 @@ static int is_hotbind_exec_ok(const char *path) {
 static int resolve_vendor_so_path_only(const char *vdir, char *out_buf, size_t cap) {
     if (!vdir || !vdir[0] || strcmp(vdir, "none") == 0) return -1;
     char cand[512];
-    const char *rel_cands[4] = {
+    /* Prefer isolated mali_hybris/bionic/ subdir (outside musl DT_RUNPATH) first,
+     * preserving os4_lib64/ and mali_hybris/ backward-compatible fallbacks. */
+    const char *rel_cands[5] = {
+        "mali_hybris/bionic/libGLES_mali.so",
         "mali_hybris/os4_lib64/libGLES_mali.so",
         "mali_hybris/libGLES_mali.so",
         "egl/libGLES_mali.so",
         "libGLES_mali.so"
     };
-    for (size_t i = 0; i < 4U; ++i) {
+    for (size_t i = 0; i < 5U; ++i) {
         snprintf(cand, sizeof(cand), "%s/%s", vdir, rel_cands[i]);
-        if (access(cand, R_OK) == 0 && (i < 3U || is_bionic_elf_file(cand))) {
+        if (access(cand, R_OK) == 0 && (i < 4U || is_bionic_elf_file(cand))) {
             snprintf(out_buf, cap, "%s", cand);
             return 0;
         }
@@ -126,13 +129,19 @@ static void pick_vendor_dep_only(const char *vendor_dir, const char *fname,
     if (!out_buf || cap == 0) return;
     char cand[512];
     if (vendor_dir && vendor_dir[0] && strcmp(vendor_dir, "none") != 0) {
+        /* Tier 1: Dedicated isolated Bionic guest subdir (NEVER in musl DT_RUNPATH) */
+        snprintf(cand, sizeof(cand), "%s/mali_hybris/bionic/%s", vendor_dir, fname);
+        if (access(cand, R_OK) == 0 && is_bionic_elf_file(cand)) {
+            snprintf(out_buf, cap, "%s", cand);
+            return;
+        }
         snprintf(cand, sizeof(cand), "%s/mali_hybris/os4_lib64/%s", vendor_dir, fname);
-        if (access(cand, R_OK) == 0) {
+        if (access(cand, R_OK) == 0 && is_bionic_elf_file(cand)) {
             snprintf(out_buf, cap, "%s", cand);
             return;
         }
         snprintf(cand, sizeof(cand), "%s/mali_hybris/%s", vendor_dir, fname);
-        if (access(cand, R_OK) == 0) {
+        if (access(cand, R_OK) == 0 && is_bionic_elf_file(cand)) {
             snprintf(out_buf, cap, "%s", cand);
             return;
         }
@@ -164,6 +173,11 @@ static void pick_vendor_shim_only(const char *vendor_dir, char *out_buf, size_t 
     if (!out_buf || cap == 0) return;
     char cand[512];
     if (vendor_dir && vendor_dir[0] && strcmp(vendor_dir, "none") != 0) {
+        snprintf(cand, sizeof(cand), "%s/mali_hybris/bionic/libdijun_mali_bionic_shim.so", vendor_dir);
+        if (access(cand, R_OK) == 0) {
+            snprintf(out_buf, cap, "%s", cand);
+            return;
+        }
         snprintf(cand, sizeof(cand), "%s/mali_hybris/libdijun_mali_bionic_shim.so", vendor_dir);
         if (access(cand, R_OK) == 0) {
             snprintf(out_buf, cap, "%s", cand);
@@ -321,6 +335,11 @@ dijun_mali_runtime_t *dijun_mali_runtime_acquire(char *err_buf, size_t err_cap) 
         pthread_mutex_unlock(&g_rt_lock);
         return &g_mali_rt;
     }
+
+    /* Install lock-free kernel-level TPIDR_EL0 signal guards ABOVE OHOS MUSL-SIGCHAIN
+     * before executing any Bionic DT_INIT / Mali code so signals delivered in bionic_tp
+     * switch cleanly back to musl_tp before DFX_SignalHandler / host handlers run. */
+    dijun_tcb_install_host_signal_guards();
 
     char p_libz[512], p_libcpp[512], p_shim[512], mali_path[512];
     dijun_mali_resolve_dep_paths(p_libz, sizeof(p_libz),

@@ -1,0 +1,7 @@
+{
+  "install_list_entry": {
+    "app_dir": "/system/app/UniOHOSDeviceServices",
+    "removable": false
+  },
+  "target_hap_path": "/system/app/UniOHOSDeviceServices/UniOHOSDeviceServices.hap"
+}

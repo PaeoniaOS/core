@@ -3491,12 +3491,13 @@ static void test_w47_vk_ycbcr_external_format_and_props72(void) {
     pd_pres_props_test_t pres_out;
     memset(&pres_out, 0, sizeof(pres_out));
     pres_out.sType = 1000453003; /* VK_STYPE_PHYS_DEV_PRESENTATION_PROPS_OHOS */
+    pres_out.sharedImage = 1U;
     pd_props2_test_t pdp2;
     memset(&pdp2, 0, sizeof(pdp2));
     pdp2.sType = 1000059001;
     pdp2.pNext = &pres_out;
     fn_pd2((void *)0x1, &pdp2);
-    assert(pdp2.pNext == &pres_out && pres_out.sType == 1000453003 && pres_out.sharedImage == 1U);
+    assert(pdp2.pNext == &pres_out && pres_out.sType == 1000453003 && pres_out.sharedImage == 0U);
 
     ext_img_fmt_info_test_t ex_info = { 1000071003, 0U, NULL, 0x00002000U, 0U };
     pd_img_fmt_info2_test_t img_in;
@@ -4254,6 +4255,7 @@ static test_vk_pfn_t mock_w48_panvk_vk_gipa(void *inst, const char *name) {
     if (!name) return NULL;
     if (strcmp(name, "vkCreateSurfaceOHOS") == 0) return (test_vk_pfn_t)mock_w48_panvk_vk_create_surf;
     if (strcmp(name, "vkGetDeviceProcAddr") == 0) return (test_vk_pfn_t)mock_w48_panvk_vk_gdpa;
+    if (strcmp(name, "vkGetSwapchainGrallocUsageOHOS") == 0) return (test_vk_pfn_t)mock_w48_panvk_vk_swap_usage;
     return NULL;
 }
 
@@ -4490,9 +4492,10 @@ static void test_w48_p1_p3_p4_p6a_regressions(void) {
 
     /* Via dynamic eglGetProcAddress in !g_use_mali mode (ArkWeb :gpu Resize path) */
     g_w48_panvk_nw_usage = DIJUN_HBM_USE_HW_RENDER;
-    typedef void *(*pfn_egl_plat_ws)(void *, void *, void *, const intptr_t *);
-    pfn_egl_plat_ws dyn_pws = (pfn_egl_plat_ws)eglGetProcAddress("eglCreatePlatformWindowSurfaceEXT");
-    assert(dyn_pws == eglCreatePlatformWindowSurface);
+    typedef void *(*pfn_egl_plat_ws_ext)(void *, void *, void *, const int32_t *);
+    pfn_egl_plat_ws_ext dyn_pws = (pfn_egl_plat_ws_ext)(void *)eglGetProcAddress("eglCreatePlatformWindowSurfaceEXT");
+    assert(dyn_pws != NULL && (void *)dyn_pws != (void *)eglCreatePlatformWindowSurface);
+    assert((void *)eglGetProcAddress("eglCreatePlatformWindowSurface") == (void *)eglCreatePlatformWindowSurface);
     assert(dyn_pws((void *)1, (void *)2, &dummy_ohnw, NULL) == (void *)(uintptr_t)0xCAFE0002ULL);
     assert(g_w48_panvk_set_usage_calls == 2 && g_w48_panvk_saw_cpu_read_on_create == 2);
     assert((g_w48_panvk_nw_usage & DIJUN_HBM_USE_CPU_READ) == DIJUN_HBM_USE_CPU_READ);
@@ -5561,6 +5564,170 @@ static void test_mod04_afbc_scramble_vendor_default_fallback(void) {
     printf("[OK] test_mod04_afbc_scramble_vendor_default_fallback (C7 .default 0/1 + >700B CRLF + 4T TSan + empty/EISDIR + primary precedence + default=1, fd_delta=0)\n");
 }
 
+static test_vk_pfn_t mock_u2_openharmony_only_gdpa(void *dev, const char *name) {
+    (void)dev;
+    if (name && strcmp(name, "vkGetSwapchainGrallocUsageOpenHarmony") == 0) {
+        return (test_vk_pfn_t)mock_w48_panvk_vk_swap_usage;
+    }
+    return NULL;
+}
+
+static test_vk_pfn_t mock_u2_openharmony_only_gipa(void *inst, const char *name) {
+    (void)inst;
+    if (!name) return NULL;
+    if (strcmp(name, "vkCreateSurfaceOpenHarmony") == 0) return (test_vk_pfn_t)mock_w48_panvk_vk_create_surf;
+    if (strcmp(name, "vkGetDeviceProcAddr") == 0) return (test_vk_pfn_t)mock_u2_openharmony_only_gdpa;
+    if (strcmp(name, "vkGetSwapchainGrallocUsageOpenHarmony") == 0) return (test_vk_pfn_t)mock_w48_panvk_vk_swap_usage;
+    return NULL;
+}
+
+static void *u2_afbc_vk_usage_reader_thread(void *arg) {
+    typedef int32_t (*pfn_vk_su_ohos_t)(void *, int32_t, uint32_t, uint64_t *);
+    pfn_vk_su_ohos_t fn = (pfn_vk_su_ohos_t)arg;
+    for (int i = 0; i < 64; ++i) {
+        uint64_t u = 0ULL;
+        assert(fn((void *)2, 37, 0x10U, &u) == 0);
+        assert(u == (DIJUN_HBM_USE_HW_RENDER | DIJUN_HBM_USE_HW_COMPOSER));
+        assert((u & DIJUN_HBM_USE_CPU_READ) == 0ULL);
+    }
+    return NULL;
+}
+
+static void test_u2_panvk_allow_afbc_and_vk_fallback_path(void) {
+    const int fd_start = count_open_fds_w48();
+    int dummy_ohnw = 0x2468ACE0;
+    const uint64_t base_usage = DIJUN_HBM_USE_HW_RENDER | DIJUN_HBM_USE_HW_COMPOSER;
+
+    typedef void *(*pfn_egl_plat_ws_ext)(void *, void *, void *, const int32_t *);
+    typedef int32_t (*pfn_vk_cs_ohos)(void *, const void *, const void *, uint64_t *);
+    typedef test_vk_pfn_t (*pfn_vk_gdpa_t)(void *, const char *);
+    typedef int32_t (*pfn_vk_su_ohos)(void *, int32_t, uint32_t, uint64_t *);
+
+    dijun_egl_test_bind_panvk_mock(1, mock_w48_panvk_nw_opt,
+                                   mock_w48_panvk_egl_create_win,
+                                   mock_w48_panvk_egl_create_plat_win,
+                                   mock_w48_panvk_egl_gpa);
+    dijun_vk_test_bind_panvk_fallback(mock_w48_panvk_vk_gipa, mock_w48_panvk_nw_opt);
+
+    pfn_egl_plat_ws_ext dyn_pws = (pfn_egl_plat_ws_ext)(void *)eglGetProcAddress("eglCreatePlatformWindowSurfaceEXT");
+    pfn_vk_cs_ohos fn_cs = (pfn_vk_cs_ohos)vk_icdGetInstanceProcAddr((void *)1, "vkCreateSurfaceOHOS");
+    pfn_vk_cs_ohos fn_cs_open = (pfn_vk_cs_ohos)vk_icdGetInstanceProcAddr((void *)1, "vkCreateSurfaceOpenHarmony");
+    pfn_vk_gdpa_t fb_gdpa = (pfn_vk_gdpa_t)vk_icdGetInstanceProcAddr((void *)1, "vkGetDeviceProcAddr");
+    pfn_vk_su_ohos fb_gipa_su = (pfn_vk_su_ohos)vk_icdGetInstanceProcAddr((void *)1, "vkGetSwapchainGrallocUsageOHOS");
+    assert(dyn_pws != NULL && (void *)dyn_pws != (void *)eglCreatePlatformWindowSurface &&
+           (void *)eglGetProcAddress("eglCreatePlatformWindowSurface") == (void *)eglCreatePlatformWindowSurface &&
+           fn_cs != NULL && fn_cs_open == fn_cs && fb_gdpa != NULL && fb_gipa_su != NULL);
+    pfn_vk_su_ohos fb_su_ohos = (pfn_vk_su_ohos)fb_gdpa((void *)2, "vkGetSwapchainGrallocUsageOHOS");
+    pfn_vk_su_ohos fb_su_open = (pfn_vk_su_ohos)fb_gdpa((void *)2, "vkGetSwapchainGrallocUsageOpenHarmony");
+    assert(fb_su_ohos != NULL && fb_su_open != NULL && fb_gipa_su == fb_su_ohos);
+
+    struct {
+        int32_t sType; uint32_t pad0; const void *pNext; uint32_t flags; uint32_t pad1; void *window;
+    } sci = { 1000685000, 0, NULL, 0, 0, &dummy_ohnw };
+
+    /* 1. Default (unset) & every non-"1" value MUST keep W48-P1 LINEAR gate 100% active */
+    const char *closed_vals[] = { NULL, "", "0", "false", "true", "2", "10", " 1", "1 " };
+    for (size_t i = 0; i < sizeof(closed_vals) / sizeof(closed_vals[0]); ++i) {
+        if (closed_vals[i] == NULL) {
+            unsetenv(DIJUN_PANVK_ALLOW_AFBC_ENV);
+        } else {
+            setenv(DIJUN_PANVK_ALLOW_AFBC_ENV, closed_vals[i], 1);
+        }
+        assert(dijun_panvk_allow_afbc_enabled() == 0);
+
+        g_w48_panvk_nw_usage = base_usage;
+        g_w48_panvk_set_usage_calls = 0;
+        g_w48_panvk_saw_cpu_read_on_create = 0;
+        assert(eglCreateWindowSurface((void *)1, (void *)2, &dummy_ohnw, NULL) == (void *)(uintptr_t)0xCAFE0001ULL);
+        assert(g_w48_panvk_set_usage_calls == 1 && g_w48_panvk_saw_cpu_read_on_create == 1);
+        assert((g_w48_panvk_nw_usage & DIJUN_HBM_USE_CPU_READ) == DIJUN_HBM_USE_CPU_READ);
+
+        g_w48_panvk_nw_usage = DIJUN_HBM_USE_HW_RENDER;
+        assert(dyn_pws((void *)1, (void *)2, &dummy_ohnw, NULL) == (void *)(uintptr_t)0xCAFE0002ULL);
+        assert(g_w48_panvk_set_usage_calls == 2 && g_w48_panvk_saw_cpu_read_on_create == 2);
+        assert((g_w48_panvk_nw_usage & DIJUN_HBM_USE_CPU_READ) == DIJUN_HBM_USE_CPU_READ);
+
+        g_w48_panvk_nw_usage = base_usage;
+        uint64_t vk_surf = 0;
+        assert(fn_cs((void *)1, &sci, NULL, &vk_surf) == 0 && vk_surf == 0x55AA01ULL);
+        assert(g_w48_panvk_set_usage_calls == 3 && g_w48_panvk_saw_cpu_read_on_create == 3);
+        assert((g_w48_panvk_nw_usage & DIJUN_HBM_USE_CPU_READ) == DIJUN_HBM_USE_CPU_READ);
+
+        uint64_t u1 = 0ULL, u2 = 0ULL;
+        assert(fb_su_ohos((void *)2, 37, 0x10U, &u1) == 0 && (u1 & DIJUN_HBM_USE_CPU_READ) == DIJUN_HBM_USE_CPU_READ);
+        assert(fb_su_open((void *)2, 37, 0x10U, &u2) == 0 && (u2 & DIJUN_HBM_USE_CPU_READ) == DIJUN_HBM_USE_CPU_READ);
+    }
+
+    /* 2. Explicit DIJUN_PANVK_ALLOW_AFBC=1 MUST skip injecting DIJUN_HBM_USE_CPU_READ in EGL & VK */
+    setenv(DIJUN_PANVK_ALLOW_AFBC_ENV, "1", 1);
+    assert(dijun_panvk_allow_afbc_enabled() == 1);
+
+    g_w48_panvk_nw_usage = base_usage;
+    g_w48_panvk_set_usage_calls = 0;
+    g_w48_panvk_saw_cpu_read_on_create = 0;
+    assert(eglCreateWindowSurface((void *)1, (void *)2, &dummy_ohnw, NULL) == (void *)(uintptr_t)0xCAFE0001ULL);
+    assert(g_w48_panvk_set_usage_calls == 0 && g_w48_panvk_saw_cpu_read_on_create == 0);
+    assert(g_w48_panvk_nw_usage == base_usage && (g_w48_panvk_nw_usage & DIJUN_HBM_USE_CPU_READ) == 0ULL);
+
+    assert(dyn_pws((void *)1, (void *)2, &dummy_ohnw, NULL) == (void *)(uintptr_t)0xCAFE0002ULL);
+    assert(g_w48_panvk_set_usage_calls == 0 && g_w48_panvk_saw_cpu_read_on_create == 0);
+    assert(g_w48_panvk_nw_usage == base_usage);
+
+    uint64_t vk_surf_afbc = 0;
+    assert(fn_cs((void *)1, &sci, NULL, &vk_surf_afbc) == 0 && vk_surf_afbc == 0x55AA01ULL);
+    assert(g_w48_panvk_set_usage_calls == 0 && g_w48_panvk_saw_cpu_read_on_create == 0);
+    assert(g_w48_panvk_nw_usage == base_usage);
+
+    uint64_t u_afbc1 = 0ULL, u_afbc2 = 0ULL;
+    assert(fb_su_ohos((void *)2, 37, 0x10U, &u_afbc1) == 0 && u_afbc1 == base_usage);
+    assert(fb_su_open((void *)2, 37, 0x10U, &u_afbc2) == 0 && u_afbc2 == base_usage);
+
+    /* 3. 4-thread TSan concurrent read verification under DIJUN_PANVK_ALLOW_AFBC=1 */
+    pthread_t th[4];
+    for (int i = 0; i < 4; ++i) {
+        assert(pthread_create(&th[i], NULL, u2_afbc_vk_usage_reader_thread, (void *)fb_su_ohos) == 0);
+    }
+    for (int i = 0; i < 4; ++i) {
+        assert(pthread_join(th[i], NULL) == 0);
+    }
+
+    /* 4. Unsetting env immediately restores LINEAR protection */
+    unsetenv(DIJUN_PANVK_ALLOW_AFBC_ENV);
+    assert(dijun_panvk_allow_afbc_enabled() == 0);
+    uint64_t u_restored = 0ULL;
+    assert(fb_su_ohos((void *)2, 37, 0x10U, &u_restored) == 0);
+    assert((u_restored & DIJUN_HBM_USE_CPU_READ) == DIJUN_HBM_USE_CPU_READ);
+
+    /* 5. Symmetric fallback: OpenHarmony-only backend resolved via *OHOS queries (GIPA + GDPA) */
+    dijun_vk_test_bind_panvk_fallback(mock_u2_openharmony_only_gipa, mock_w48_panvk_nw_opt);
+    pfn_vk_cs_ohos oh_cs = (pfn_vk_cs_ohos)vk_icdGetInstanceProcAddr((void *)1, "vkCreateSurfaceOHOS");
+    pfn_vk_gdpa_t oh_gdpa = (pfn_vk_gdpa_t)vk_icdGetInstanceProcAddr((void *)1, "vkGetDeviceProcAddr");
+    pfn_vk_su_ohos oh_su_gipa = (pfn_vk_su_ohos)vk_icdGetInstanceProcAddr((void *)1, "vkGetSwapchainGrallocUsageOHOS");
+    assert(oh_cs != NULL && oh_gdpa != NULL && oh_su_gipa != NULL);
+    pfn_vk_su_ohos oh_su_gdpa = (pfn_vk_su_ohos)oh_gdpa((void *)2, "vkGetSwapchainGrallocUsageOHOS");
+    assert(oh_su_gdpa == oh_su_gipa);
+
+    g_w48_panvk_nw_usage = base_usage;
+    g_w48_panvk_set_usage_calls = 0;
+    uint64_t oh_surf = 0, oh_u = 0ULL;
+    assert(oh_cs((void *)1, &sci, NULL, &oh_surf) == 0 && oh_surf == 0x55AA01ULL);
+    assert((g_w48_panvk_nw_usage & DIJUN_HBM_USE_CPU_READ) == DIJUN_HBM_USE_CPU_READ);
+    assert(oh_su_gdpa((void *)2, 37, 0x10U, &oh_u) == 0 && (oh_u & DIJUN_HBM_USE_CPU_READ) == DIJUN_HBM_USE_CPU_READ);
+
+    setenv(DIJUN_PANVK_ALLOW_AFBC_ENV, "1", 1);
+    g_w48_panvk_nw_usage = base_usage;
+    g_w48_panvk_set_usage_calls = 0;
+    oh_u = 0ULL;
+    assert(oh_cs((void *)1, &sci, NULL, &oh_surf) == 0 && g_w48_panvk_set_usage_calls == 0);
+    assert(oh_su_gdpa((void *)2, 37, 0x10U, &oh_u) == 0 && oh_u == base_usage);
+    unsetenv(DIJUN_PANVK_ALLOW_AFBC_ENV);
+
+    dijun_egl_test_bind_panvk_mock(0, NULL, NULL, NULL, NULL);
+    dijun_vk_test_bind_panvk_fallback(NULL, NULL);
+    assert(count_open_fds_w48() == fd_start);
+    printf("[OK] test_u2_panvk_allow_afbc_and_vk_fallback_path (default+8 non-1 LINEAR, ALLOW_AFBC=1 EGL+VK bypass, OpenHarmony symmetric fallback, 4T TSan, restore, fd_delta=0)\n");
+}
+
 int main(void) {
     test_tcb_and_trampolines();
     test_sem_16b_and_signals();
@@ -5592,6 +5759,7 @@ int main(void) {
     test_w49g_t2_vk_swapchain_usage2_6arg_abi();
     test_mod03_r3p5_dmta_tail_ipc_stripped_slice_h();
     test_mod04_afbc_scramble_vendor_default_fallback();
+    test_u2_panvk_allow_afbc_and_vk_fallback_path();
     printf("TEST_HYBRIS_BRIDGE_SUITE=PASS\n");
     return 0;
 }

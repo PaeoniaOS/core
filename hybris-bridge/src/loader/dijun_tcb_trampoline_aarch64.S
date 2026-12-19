@@ -16,7 +16,7 @@
     .equ TCB_RET_LR,     0x0a0
     .equ TCB_RET_TP,     0x2a0
     .equ TCB_MAX_DEPTH,  64
-    .equ MAP_MASK,       2047
+    .equ MAP_MASK,       4095
 
 /* Lookup g_dijun_tcb_map[cur_tp] into x10 (= bionic_tp or 0).
  * Uses GOT indirection so -shared -fPIC requires zero text relocations.
@@ -32,7 +32,7 @@
     cmp x13, \cur_reg
     b.eq 2f
     cbz x13, \miss_label
-    mov w14, #31
+    mov w14, #255
 1:
     add x10, x10, #1
     and x10, x10, #MAP_MASK
@@ -45,7 +45,8 @@
     cbnz w14, 1b
     b \miss_label
 2:
-    ldr x10, [x12, #8]
+    add x12, x12, #8
+    ldar x10, [x12]
     cmp x10, #16, lsl #12
     b.lo \miss_label
 .endm
@@ -58,7 +59,8 @@ dijun_tramp_bionic_dispatch:
 .Lbionic_have_tcb:
     adrp x16, :got:g_dijun_bionic_targets
     ldr x16, [x16, :got_lo12:g_dijun_bionic_targets]
-    ldr x16, [x16, w15, uxtw #3]
+    add x16, x16, w15, uxtw #3
+    ldar x16, [x16]
     cbz x16, .Lfail_null
 
     cmp x9, x10
@@ -152,7 +154,8 @@ dijun_tramp_host_dispatch:
     bti c
     adrp x16, :got:g_dijun_host_targets
     ldr x16, [x16, :got_lo12:g_dijun_host_targets]
-    ldr x16, [x16, w15, uxtw #3]
+    add x16, x16, w15, uxtw #3
+    ldar x16, [x16]
     cbz x16, .Lfail_null
 
     mrs x9, tpidr_el0

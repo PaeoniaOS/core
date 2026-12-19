@@ -1,0 +1,115 @@
+{
+  "schema_version": "1.3",
+  "bundleName": "org.uniohos.device.services",
+  "hap_filename": "UniOHOSDeviceServices.hap",
+  "install_dir": "/system/app/UniOHOSDeviceServices",
+  "ability": "org.uniohos.device.services/SettingsMenuExtAbility",
+  "touch_assist_ability": "org.uniohos.device.services/SettingsUIExtAbility",
+  "routing_param": "section",
+  "launcher_icon_hidden": true,
+  "settings_hap_audit": {
+    "donor_version": "CMM-AL00 207.0.0.130(SP10)",
+    "total_uiextension_modules_scanned": 138,
+    "external_info_entries": 54,
+    "page_info_entries": 301,
+    "wired_native_slots": 1,
+    "retained_hub_slots_with_search_deeplink": 3,
+    "settings_hap_signature_and_4k_align_intact": true,
+    "conclusion": "Exhaustive ark_disasm audit of Settings.hap modules.abc confirms zero dormant safe UIExtensionComponent slots exist under battery, volume_settings, or application_and_service_settings; remaining 3 sections stay in car_rescue_assist_entry hub with direct Settings searchPage.json deep-link routing."
+  },
+  "sections": [
+    {
+      "section": "battery",
+      "parentKey": "battery",
+      "status": "retained_in_hub",
+      "active_entry_key": "car_rescue_assist_entry",
+      "search_deeplink_enabled": true,
+      "candidate_slot_audited": "more_battery_settings",
+      "uiextension_modules_found": [
+        "Setting.Battery.TurboChargePage (com.huawei.batterycare, active PID 2508, 22B < 27B)",
+        "Setting.Battery.view.BatteryHealthManagement (com.huawei.batterycare, active PID 2508, 22B < 27B)"
+      ],
+      "standard_pages_found": [
+        "more_battery_settings",
+        "power_consumption_entry"
+      ],
+      "skip_reason": "PAGE_TYPE_STANDARD (0 UIExtensionComponent); all 2 battery UIExtension modules belong to active/protected com.huawei.batterycare (22B < 27B)",
+      "title": "快充与旁路供电",
+      "title_en": "Charging & Bypass Power"
+    },
+    {
+      "section": "audio_haptics",
+      "parentKey": "volume_settings",
+      "status": "retained_in_hub",
+      "active_entry_key": "car_rescue_assist_entry",
+      "search_deeplink_enabled": true,
+      "candidate_slot_audited": "sound_effect_detail",
+      "uiextension_modules_found": [
+        "Setting.Volume.AlarmRingTonePage (active ringtone picker)",
+        "Setting.Volume.view.MusicServiceComponent (active music service)"
+      ],
+      "standard_pages_found": [
+        "sound_effect_detail",
+        "app_audio_settings",
+        "not_disturb_entry"
+      ],
+      "skip_reason": "PAGE_TYPE_STANDARD (0 UIExtensionComponent); zero dormant UIExtensionComponent under volume_settings",
+      "title": "音频与触感增强",
+      "title_en": "Audio & Haptics"
+    },
+    {
+      "section": "touch_assist",
+      "parentKey": "accessibility_feature",
+      "status": "wired_dedicated_slot",
+      "active_entry_key": "accessibility_text_call",
+      "fallback_hub_entry_key": "car_rescue_assist_entry",
+      "search_deeplink_enabled": true,
+      "ability": "org.uniohos.device.services/SettingsUIExtAbility",
+      "title": "边缘防误触与触控",
+      "title_en": "Edge Mistouch & Touch Assist"
+    },
+    {
+      "section": "privacy_purify",
+      "parentKey": "system_and_updates",
+      "status": "retained_in_hub_by_policy",
+      "active_entry_key": "car_rescue_assist_entry",
+      "search_deeplink_enabled": true,
+      "skip_reason": "privacycenter.hap intentionally untouched to avoid expanding signing surface",
+      "title": "隐私净化",
+      "title_en": "Privacy Purify"
+    },
+    {
+      "section": "android_compat",
+      "parentKey": "application_and_service_settings",
+      "status": "retained_in_hub",
+      "active_entry_key": "car_rescue_assist_entry",
+      "search_deeplink_enabled": true,
+      "candidate_slot_audited": "pad_app_acceleration_service_settings",
+      "uiextension_modules_found": [
+        "ApplicationPermissionSettings (com.huawei.hmos.privacycenter, active)",
+        "ApplicationNetworkingSettings (active network manager)",
+        "PermissionMenuComponent (active permission controller)",
+        "ApplicationRestoreSetting (com.huawei.hmos.restores, active PID 15597, 24B < 27B)"
+      ],
+      "standard_pages_found": [
+        "pad_app_acceleration_service_settings",
+        "more_application_settings",
+        "default_browser_settings",
+        "default_mail_settings"
+      ],
+      "skip_reason": "PAGE_TYPE_STANDARD hidden outside 2-in-1; all 4 app-service UIExtension modules are active/protected (restores PID 15597, 24B < 27B)",
+      "title": "安卓兼容环境",
+      "title_en": "Android Compatibility"
+    },
+    {
+      "section": "system_tools",
+      "parentKey": "system_and_updates",
+      "mirror_parentKey": "developer_options_settings",
+      "status": "retained_in_hub",
+      "active_entry_key": "car_rescue_assist_entry",
+      "search_deeplink_enabled": true,
+      "title": "系统工具与高级重启",
+      "title_en": "System Tools & Advanced Reboot"
+    }
+  ]
+}

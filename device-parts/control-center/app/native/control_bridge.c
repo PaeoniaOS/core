@@ -1,19 +1,19 @@
 /* SPDX-License-Identifier: Apache-2.0
- * control_bridge.c - Thread-Safe Sandboxed AF_UNIX IPC Bridge for DijunControl.
+ * control_bridge.c - Thread-Safe Sandboxed AF_UNIX IPC Bridge for UniOHOSDeviceServices (R4P10-W4).
  *
- * All privileged actions that previously wrote /data/vendor/dijun config files,
- * wrote /dev/block/by-name/misc, or invoked fork()+execv() inside the HAP
- * sandbox are now strictly routed over explicit binary-framed AF_UNIX
- * SOCK_STREAM IPC to the on-demand oneshot agent (SO_PEERCRED verified).
- * Every unreachable / unprivileged / invalid path returns a Fail-Closed
- * negative errno code and populates an explicit UTF-8 error explanation.
+ * All privileged actions traverse binary-framed AF_UNIX SOCK_STREAM IPC to the
+ * on-demand oneshot dijun_ctrl_agent. Zero direct config/misc writes, zero fork/execv.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "control_bridge.h"
 #include "dijun_boot_ctrl.h"
+#include "dijun_game_bridge.h"
 #include "dijun_log_ipc.h"
+#include "dijun_nlp_privacy_conf.h"
+#include "dijun_torch_math.h"
+#include "anco_planb_validate.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -22,23 +22,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 static pthread_mutex_t g_ctrl_mtx = PTHREAD_MUTEX_INITIALIZER;
-static char g_vendor_dir[256]    = "/data/vendor/dijun";
-static char g_misc_path[256]     = "/dev/block/by-name/misc"; /* Retained only for API compatibility; never written! */
-static char g_sysfs_root[256]    = "/sys";
-static char g_log_sock_path[108] = DIJUN_LOG_SOCKET_PATH;
-static char g_ctrl_sock_path[108]= DIJUN_CTRL_SOCKET_PATH;
-static char g_last_err[256]      = "";
-static uint32_t g_djbc_nonce     = 2000U;
-
-static const uint32_t kTorchGearMa[CTRL_TORCH_MAX_GEAR + 1U] = {
-    0U, 80U, 160U, 260U, 380U, 500U
-};
+static char g_vendor_dir[256]     = "/data/vendor/dijun";
+static char g_misc_path[256]      = "/dev/block/by-name/misc"; /* Compatibility only; never written */
+static char g_sysfs_root[256]     = "/sys";
+static char g_log_sock_path[108]  = DIJUN_LOG_SOCKET_PATH;
+static char g_ctrl_sock_path[108] = DIJUN_CTRL_SOCKET_PATH;
+static char g_last_err[256]       = "";
+static uint32_t g_djbc_nonce      = 2000U;
 
 static const char *const kPurityKeys[CTRL_PURITY_MOD_COUNT] = {
     "hiview_telemetry",
@@ -79,6 +76,10 @@ void ctrl_bridge_get_last_error(char *out, size_t cap) {
     pthread_mutex_lock(&g_ctrl_mtx);
     snprintf(out, cap, "%s", g_last_err);
     pthread_mutex_unlock(&g_ctrl_mtx);
+}
+
+int ctrl_bridge_parse_nlp_privacy_text(const char *text, size_t len, int *out_mode) {
+    return dijun_nlp_privacy_parse_text(text, len, out_mode);
 }
 
 static void json_escape_local(const char *src, char *out, size_t cap) {
@@ -180,10 +181,10 @@ static const char *describe_sock_errno(int neg_rc, int is_ctrl) {
     return "按需代理通信失败";
 }
 
-/* Framed AF_UNIX SOCK_STREAM roundtrip to explicit target socket (no global mutex held during I/O!). */
-static int ipc_roundtrip_on(int use_ctrl_sock, uint16_t opcode, const void *payload,
-                            uint32_t payload_len, uint32_t timeout_ms,
-                            char *resp_out, size_t resp_cap) {
+static int ipc_roundtrip_on_ex(int use_ctrl_sock, uint16_t opcode, const void *payload,
+                               uint32_t payload_len, uint32_t timeout_ms,
+                               int update_last_err,
+                               char *resp_out, size_t resp_cap) {
     char spath[108];
     pthread_mutex_lock(&g_ctrl_mtx);
     snprintf(spath, sizeof(spath), "%s", use_ctrl_sock ? g_ctrl_sock_path : g_log_sock_path);
@@ -191,7 +192,7 @@ static int ipc_roundtrip_on(int use_ctrl_sock, uint16_t opcode, const void *payl
 
     if (payload_len > DIJUN_IPC_MAX_REQ_PAYLOAD) {
         const char *m = "IPC 请求负载超出上限 (EMSGSIZE)";
-        set_last_error(m);
+        if (update_last_err) set_last_error(m);
         format_err_json(resp_out, resp_cap, -EMSGSIZE, m);
         return -EMSGSIZE;
     }
@@ -200,7 +201,7 @@ static int ipc_roundtrip_on(int use_ctrl_sock, uint16_t opcode, const void *payl
     if (fd < 0) {
         int rc = -errno;
         const char *m = "创建本地 Unix 套接字失败";
-        set_last_error(m);
+        if (update_last_err) set_last_error(m);
         format_err_json(resp_out, resp_cap, rc, m);
         return rc;
     }
@@ -217,7 +218,7 @@ static int ipc_roundtrip_on(int use_ctrl_sock, uint16_t opcode, const void *payl
     if (strlen(spath) >= sizeof(addr.sun_path)) {
         close(fd);
         const char *m = "Unix 套接字路径过长 (ENAMETOOLONG)";
-        set_last_error(m);
+        if (update_last_err) set_last_error(m);
         format_err_json(resp_out, resp_cap, -ENAMETOOLONG, m);
         return -ENAMETOOLONG;
     }
@@ -227,7 +228,7 @@ static int ipc_roundtrip_on(int use_ctrl_sock, uint16_t opcode, const void *payl
         int rc = -errno;
         close(fd);
         const char *m = describe_sock_errno(rc, use_ctrl_sock);
-        set_last_error(m);
+        if (update_last_err) set_last_error(m);
         format_err_json(resp_out, resp_cap, rc, m);
         return rc;
     }
@@ -250,7 +251,7 @@ static int ipc_roundtrip_on(int use_ctrl_sock, uint16_t opcode, const void *payl
     if (rc != 0) {
         close(fd);
         const char *m = describe_sock_errno(rc, use_ctrl_sock);
-        set_last_error(m);
+        if (update_last_err) set_last_error(m);
         format_err_json(resp_out, resp_cap, rc, m);
         return rc;
     }
@@ -260,7 +261,7 @@ static int ipc_roundtrip_on(int use_ctrl_sock, uint16_t opcode, const void *payl
     if (rc != 0) {
         close(fd);
         const char *m = describe_sock_errno(rc, use_ctrl_sock);
-        set_last_error(m);
+        if (update_last_err) set_last_error(m);
         format_err_json(resp_out, resp_cap, rc, m);
         return rc;
     }
@@ -269,7 +270,7 @@ static int ipc_roundtrip_on(int use_ctrl_sock, uint16_t opcode, const void *payl
     if (dijun_ipc_decode_hdr(resp_raw, &resp_h) != 0) {
         close(fd);
         const char *m = describe_sock_errno(-EBADMSG, use_ctrl_sock);
-        set_last_error(m);
+        if (update_last_err) set_last_error(m);
         format_err_json(resp_out, resp_cap, -EBADMSG, m);
         return -EBADMSG;
     }
@@ -278,7 +279,7 @@ static int ipc_roundtrip_on(int use_ctrl_sock, uint16_t opcode, const void *payl
         (resp_out && resp_cap > 0U && resp_h.payload_len >= resp_cap)) {
         close(fd);
         const char *m = describe_sock_errno(-EMSGSIZE, use_ctrl_sock);
-        set_last_error(m);
+        if (update_last_err) set_last_error(m);
         format_err_json(resp_out, resp_cap, -EMSGSIZE, m);
         return -EMSGSIZE;
     }
@@ -289,7 +290,7 @@ static int ipc_roundtrip_on(int use_ctrl_sock, uint16_t opcode, const void *payl
             if (rc != 0) {
                 close(fd);
                 const char *m = describe_sock_errno(rc, use_ctrl_sock);
-                set_last_error(m);
+                if (update_last_err) set_last_error(m);
                 format_err_json(resp_out, resp_cap, rc, m);
                 return rc;
             }
@@ -311,17 +312,24 @@ static int ipc_roundtrip_on(int use_ctrl_sock, uint16_t opcode, const void *payl
     if (resp_h.status < 0) {
         char emsg[224] = "";
         if (resp_out && extract_json_str(resp_out, "error", emsg, sizeof(emsg)) == 0) {
-            set_last_error(emsg);
+            if (update_last_err) set_last_error(emsg);
         } else {
-            set_last_error("代理拒绝请求 (Fail-Closed)");
+            if (update_last_err) set_last_error("代理拒绝请求 (Fail-Closed)");
             if (resp_out && resp_cap > 0U && resp_out[0] == '\0') {
                 format_err_json(resp_out, resp_cap, resp_h.status, "代理拒绝请求 (Fail-Closed)");
             }
         }
         return resp_h.status;
     }
-    set_last_error("");
+    if (update_last_err) set_last_error("");
     return 0;
+}
+
+static int ipc_roundtrip_on(int use_ctrl_sock, uint16_t opcode, const void *payload,
+                            uint32_t payload_len, uint32_t timeout_ms,
+                            char *resp_out, size_t resp_cap) {
+    return ipc_roundtrip_on_ex(use_ctrl_sock, opcode, payload, payload_len, timeout_ms,
+                               1, resp_out, resp_cap);
 }
 
 static int ipc_roundtrip(uint16_t opcode, const void *payload, uint32_t payload_len,
@@ -331,18 +339,32 @@ static int ipc_roundtrip(uint16_t opcode, const void *payload, uint32_t payload_
                             resp_out, resp_cap);
 }
 
-/* Route config writes through AF_UNIX IPC (ZERO direct O_WRONLY writes in sandbox!) */
-static int write_conf_via_ipc(const char *filename, const char *body) {
+static int write_conf_via_ipc_ex(const char *filename, const char *body,
+                                 uint32_t timeout_ms,
+                                 char *resp_out, size_t resp_cap) {
     if (!filename || !filename[0] || !body) return -EINVAL;
     if (strchr(filename, '/') != NULL || strstr(filename, "..") != NULL) return -EINVAL;
     char req[1024];
     int n = snprintf(req, sizeof(req), "%s\n%s", filename, body);
     if (n <= 0 || (size_t)n >= sizeof(req)) return -EMSGSIZE;
-    char resp[768];
-    return ipc_roundtrip(DIJUN_OP_WRITE_CONF, req, (uint32_t)n, 8000U, resp, sizeof(resp));
+    char local_resp[768];
+    char *dst = (resp_out && resp_cap >= 64U) ? resp_out : local_resp;
+    size_t cap = (resp_out && resp_cap >= 64U) ? resp_cap : sizeof(local_resp);
+    return ipc_roundtrip(DIJUN_OP_WRITE_CONF, req, (uint32_t)n,
+                         timeout_ms ? timeout_ms : 8000U, dst, cap);
 }
 
-/* Read-only config inspection (strictly O_RDONLY | O_NOFOLLOW; returns empty on EACCES) */
+static int write_conf_via_ipc(const char *filename, const char *body) {
+    return write_conf_via_ipc_ex(filename, body, 8000U, NULL, 0U);
+}
+
+static int has_dual_torch_hw_node_locked(void) {
+    char p[384];
+    snprintf(p, sizeof(p), "%s/kernel/xrisp/xrisp_flash/xrisp_flash_torch_dual_curr", g_sysfs_root);
+    struct stat st;
+    return (lstat(p, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+}
+
 static void read_conf_ro_locked(const char *filename, char *out, size_t cap) {
     out[0] = '\0';
     if (!filename || strchr(filename, '/') != NULL || strstr(filename, "..") != NULL) return;
@@ -350,6 +372,11 @@ static void read_conf_ro_locked(const char *filename, char *out, size_t cap) {
     snprintf(full, sizeof(full), "%s/%s", g_vendor_dir, filename);
     int fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return;
+    }
     ssize_t n = read(fd, out, cap - 1U);
     close(fd);
     if (n > 0) out[n] = '\0';
@@ -391,11 +418,40 @@ static int32_t parse_kv_i32(const char *text, const char *key, int32_t def_val) 
     return def_val;
 }
 
+static void parse_kv_str(const char *text, const char *key, char *out, size_t cap, const char *def_val) {
+    if (!out || cap == 0U) return;
+    snprintf(out, cap, "%s", def_val ? def_val : "");
+    if (!text || !key) return;
+    size_t klen = strlen(key);
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        if (llen > klen + 1U && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            size_t vlen = llen - (klen + 1U);
+            if (vlen >= cap) vlen = cap - 1U;
+            memcpy(out, p + klen + 1U, vlen);
+            out[vlen] = '\0';
+            while (vlen > 0U && (out[vlen - 1U] == '\r' || out[vlen - 1U] == ' ')) {
+                out[--vlen] = '\0';
+            }
+            return;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
 static int try_read_sysfs_i32_locked(const char *rel_path, int32_t *out_val) {
     char full[384];
     snprintf(full, sizeof(full), "%s/%s", g_sysfs_root, rel_path);
     int fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
     char buf[32] = {0};
     ssize_t n = read(fd, buf, sizeof(buf) - 1U);
     close(fd);
@@ -407,9 +463,48 @@ static int try_read_sysfs_i32_locked(const char *rel_path, int32_t *out_val) {
     return 0;
 }
 
-static int32_t read_sysfs_i32_locked(const char *rel_path, int32_t def_val) {
-    int32_t v = def_val;
-    return (try_read_sysfs_i32_locked(rel_path, &v) == 0) ? v : def_val;
+static int try_read_sysfs_first_pct_locked(const char *rel_path, uint32_t *out_pct) {
+    if (!rel_path || !out_pct) return -1;
+    *out_pct = 0U;
+    char full[384];
+    int fn = snprintf(full, sizeof(full), "%s/%s", g_sysfs_root, rel_path);
+    if (fn <= 0 || (size_t)fn >= sizeof(full)) return -1;
+    int fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1U);
+    close(fd);
+    if (n <= 0 || memchr(buf, '\0', (size_t)n) != NULL) return -1;
+    buf[n] = '\0';
+    const char *p = buf;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!(*p >= '0' && *p <= '9')) return -1;
+    char *endp = NULL;
+    errno = 0;
+    unsigned long v = strtoul(p, &endp, 10);
+    if (errno != 0 || endp == p ||
+        (*endp != '\0' && *endp != ' ' && *endp != '\t' && *endp != '\r' && *endp != '\n') ||
+        v < 1UL || v > 100UL) {
+        return -1;
+    }
+    *out_pct = (uint32_t)v;
+    return 0;
+}
+
+static uint32_t read_sysfs_batt_health_fallback_locked(void) {
+    int32_t full_uah = 0, des_uah = 0;
+    if (try_read_sysfs_i32_locked("class/power_supply/battery/charge_full", &full_uah) == 0 &&
+        try_read_sysfs_i32_locked("class/power_supply/battery/charge_full_design", &des_uah) == 0 &&
+        des_uah > 100000 && full_uah > 0) {
+        int32_t hpct = (int32_t)(((int64_t)full_uah * 100LL + (des_uah / 2)) / des_uah);
+        return (uint32_t)clamp_i32(hpct, 1, 100);
+    }
+    return 0U;
 }
 
 static uint32_t parse_kv_hex_u32(const char *buf, const char *key, uint32_t def_val) {
@@ -471,6 +566,8 @@ static int read_guard_telemetry_locked(dijun_control_state_t *st) {
             st->bypass_active_live = clamp_u32(parse_kv_u32(buf, "bypass_active", 0U), 0U, 1U);
             st->charge_enable_live = clamp_u32(parse_kv_u32(buf, "charge_enable", 1U), 0U, 1U);
             st->smart_chg_hex_live = parse_kv_hex_u32(buf, "smart_chg_hex", 0x00500010U);
+            int32_t bh = parse_kv_i32(buf, "batt_health_pct", -1);
+            if (bh >= 1 && bh <= 100) st->batt_health_pct = (uint32_t)bh;
             st->guard_online = 1U;
             return 0;
         }
@@ -498,6 +595,12 @@ static int read_guard_telemetry_locked(dijun_control_state_t *st) {
                 st->bypass_armed_live = (barm != 0 || ((shex & 0x11U) == 0x11U)) ? 1U : 0U;
                 st->charge_enable_live = (cen != 0) ? 1U : 0U;
                 st->smart_chg_hex_live = shex;
+                int32_t bh = -1;
+                if ((parse_json_i32(buf, "batt_health_pct", &bh) == 0 ||
+                     parse_json_i32(buf, "battHealthPct", &bh) == 0) &&
+                    bh >= 1 && bh <= 100) {
+                    st->batt_health_pct = (uint32_t)bh;
+                }
                 st->guard_online = 1U;
                 return 0;
             }
@@ -506,39 +609,81 @@ static int read_guard_telemetry_locked(dijun_control_state_t *st) {
     return -1;
 }
 
-static void load_state_locked(dijun_control_state_t *st) {
+static void read_nlp_privacy_direct_locked(uint32_t *mode_out, uint32_t *orphan_out) {
+    *mode_out = 0U;
+    *orphan_out = 0U;
+    int dfd = open(g_vendor_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return;
+
+    struct stat ost;
+    if (fstatat(dfd, DIJUN_LEGACY_GNSS_NLP_CONF_NAME, &ost, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(ost.st_mode)) {
+        *orphan_out = 1U;
+    }
+
+    int fd = openat(dfd, DIJUN_NLP_PRIVACY_CONF_NAME, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    close(dfd);
+    if (fd >= 0) {
+        int m = 0, found = 0;
+        if (dijun_nlp_privacy_read_fd(fd, &m, &found) == 0 && found) {
+            *mode_out = m ? 1U : 0U;
+        }
+        close(fd);
+    }
+}
+
+static int is_sysfs_root_path(const char *sysfs_root) {
+    if (!sysfs_root || sysfs_root[0] != '/') return 0;
+    char norm[256];
+    size_t out = 0U;
+    const char *p = sysfs_root;
+    while (*p) {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        size_t slen = (size_t)(p - seg);
+        if (slen == 1U && seg[0] == '.') continue;
+        if (slen == 2U && seg[0] == '.' && seg[1] == '.') {
+            while (out > 0U && norm[out - 1U] != '/') out--;
+            if (out > 0U && norm[out - 1U] == '/') out--;
+            continue;
+        }
+        if (out + 1U + slen >= sizeof(norm)) return 0;
+        norm[out++] = '/';
+        memcpy(norm + out, seg, slen);
+        out += slen;
+    }
+    if (out == 0U) return 0;
+    norm[out] = '\0';
+    return (out == 4U && memcmp(norm, "/sys", 4U) == 0) ? 1 : 0;
+}
+
+static void load_state_locked(dijun_control_state_t *st, int allow_health_ipc, int *need_health_ipc_out) {
     memset(st, 0, sizeof(*st));
-    char buf[640];
+    if (need_health_ipc_out) *need_health_ipc_out = 0;
+    char buf[768];
 
-    /* Group 1 */
-    read_conf_ro_locked("perf_refresh.conf", buf, sizeof(buf));
-    st->perf_mode = clamp_u32(parse_kv_u32(buf, "perf_mode", 1U), 0U, 3U);
-    st->refresh_mode = clamp_u32(parse_kv_u32(buf, "refresh_mode", 0U), 0U, 2U);
-
-    read_conf_ro_locked("gpu_engine.conf", buf, sizeof(buf));
-    st->gpu_mode = clamp_u32(parse_kv_u32(buf, "gpu_mode", 0U), 0U, 2U);
-
-    read_conf_ro_locked("aod_gesture.conf", buf, sizeof(buf));
-    st->aod_5s_enabled = clamp_u32(parse_kv_u32(buf, "aod_enabled", 1U), 0U, 1U);
-    st->force_aod_off = clamp_u32(parse_kv_u32(buf, "force_aod_off", 0U), 0U, 1U);
-    st->double_tap_wake = clamp_u32(parse_kv_u32(buf, "double_tap_wake", 1U), 0U, 1U);
-
-    read_conf_ro_locked("touch_profile.conf", buf, sizeof(buf));
-    st->game_touch_boost = clamp_u32(parse_kv_u32(buf, "game_touch_boost", 0U), 0U, 1U);
-    st->edge_reject_level = clamp_u32(parse_kv_u32(buf, "edge_reject_level", 2U), 0U, 3U);
-
-    /* Group 2 (default 100% full charge per persist.dijun.unattended_mode=0 policy) */
+    /* Section 1: battery (normal daily bypass strictly decoupled from game bypass) */
     read_conf_ro_locked("charging_policy.conf", buf, sizeof(buf));
     st->charge_limit_pct = clamp_u32(parse_kv_u32(buf, "charge_limit_pct", 100U), 50U, 100U);
-    st->bypass_80_enabled = clamp_u32(parse_kv_u32(buf, "bypass_80_enabled", 0U), 0U, 1U);
+    {
+        uint32_t legacy_b80 = clamp_u32(parse_kv_u32(buf, "bypass_80_enabled", 0U), 0U, 1U);
+        uint32_t norm_bp = clamp_u32(parse_kv_u32(buf, DIJUN_R4P10_KEY_NORMAL_BYPASS_ENABLE, legacy_b80), 0U, 1U);
+        st->normal_bypass_enable = norm_bp;
+        st->bypass_80_enabled = norm_bp;
+    }
+    st->game_bypass_enable = clamp_u32(parse_kv_u32(buf, DIJUN_R4P10_GB_KEY_GAME_BYPASS_ENABLE, 0U), 0U, 1U);
+    st->game_bypass_soc_min = clamp_u32(
+        parse_kv_u32(buf, DIJUN_R4P10_GB_KEY_GAME_BYPASS_SOC_MIN, DIJUN_R4P10_GAME_BYPASS_SOC_DEFAULT),
+        DIJUN_R4P10_GAME_BYPASS_SOC_MIN, DIJUN_R4P10_GAME_BYPASS_SOC_MAX);
     st->pps_full_unlock = clamp_u32(parse_kv_u32(buf, "pps_full_unlock", 1U), 0U, 1U);
     st->power_cap_w = snap_power_cap_w(parse_kv_u32(buf, "power_cap_w", 90U));
     st->night_temp_guard = clamp_u32(parse_kv_u32(buf, "night_temp_guard", 1U), 0U, 1U);
     st->reverse_10w_enabled = clamp_u32(parse_kv_u32(buf, "reverse_10w_enabled", 0U), 0U, 1U);
 
     if (read_guard_telemetry_locked(st) != 0) {
-        int32_t cap = -1;
-        int32_t temp = 260;
+        int32_t cap = -1, temp = 260;
         if (try_read_sysfs_i32_locked("class/power_supply/battery/capacity", &cap) == 0 &&
             cap >= 0 && cap <= 100) {
             st->batt_capacity_pct = (uint32_t)cap;
@@ -552,25 +697,26 @@ static void load_state_locked(dijun_control_state_t *st) {
                                          ? (((st->charge_limit_pct & 0xFFU) << 16) | 0x0011U)
                                          : 0x00500010U;
         } else {
-            st->batt_capacity_pct = 0U;
-            st->batt_temp_deci_c = 0;
             st->guard_online = 0U;
-            st->bypass_armed_live = 0U;
-            st->bypass_active_live = 0U;
             st->charge_enable_live = 1U;
-            st->smart_chg_hex_live = 0U;
         }
     }
-    int32_t full_uah = read_sysfs_i32_locked("class/power_supply/battery/charge_full", 6100000);
-    int32_t des_uah  = read_sysfs_i32_locked("class/power_supply/battery/charge_full_design", 6100000);
-    if (des_uah > 100000 && full_uah > 0) {
-        int32_t hpct = (int32_t)(((int64_t)full_uah * 100LL + (des_uah / 2)) / des_uah);
-        st->batt_health_pct = (uint32_t)clamp_i32(hpct, 50, 100);
-    } else {
-        st->batt_health_pct = 100U;
+    if (allow_health_ipc && st->batt_health_pct == 0U) {
+        if (is_sysfs_root_path(g_sysfs_root)) {
+            /* Under Enforcing=1, system_basic_hap_40 MUST NOT open /sys directly (zero AVC spam);
+             * delegate health probing strictly to dijun_ctrl_agent via DIJUN_OP_GET_STATE. */
+            if (need_health_ipc_out) *need_health_ipc_out = 1;
+        } else {
+            uint32_t ui_soh = 0U;
+            if (try_read_sysfs_first_pct_locked("class/xm_power/fg_master/ui_soh", &ui_soh) == 0) {
+                st->batt_health_pct = ui_soh;
+            } else if (need_health_ipc_out) {
+                *need_health_ipc_out = 1;
+            }
+        }
     }
 
-    /* Group 3 */
+    /* Section 2: audio_haptics */
     read_conf_ro_locked("haptics_cs40l26.conf", buf, sizeof(buf));
     st->haptics_preset = clamp_u32(parse_kv_u32(buf, "preset_id", 0U), 0U, 5U);
     st->haptics_tap_pct = clamp_u32(parse_kv_u32(buf, "tap_pct", 52U), 0U, CTRL_HAPTICS_MAX_PCT);
@@ -581,56 +727,86 @@ static void load_state_locked(dijun_control_state_t *st) {
     st->f0_trim_hz = clamp_i32(parse_kv_i32(buf, "f0_trim_hz", 0), -8, 8);
 
     read_conf_ro_locked("audio_effects.conf", buf, sizeof(buf));
-    st->dual_spk_vocal_200 = clamp_u32(parse_kv_u32(buf, "dual_spk_vocal_200", 0U), 0U, 1U);
-    st->spatial_audio_on = clamp_u32(parse_kv_u32(buf, "spatial_audio_on", 1U), 0U, 1U);
-    st->usb_dac_bitperfect = clamp_u32(parse_kv_u32(buf, "usb_dac_bitperfect", 0U), 0U, 1U);
+    st->usb_dac_bitperfect = clamp_u32(parse_kv_u32(buf, "usb_dac_bitperfect", 1U), 0U, 1U);
+    st->spatial_dap_dax3_profile = clamp_u32(parse_kv_u32(buf, DIJUN_R4P10_AUDIO_KEY_SPATIAL_DAP_PROFILE, 1U), 0U, 4U);
+    st->spatial_dap_dax3_dsp_profile = dijun_r4p10_dax3_ui_to_dsp(st->spatial_dap_dax3_profile);
+    st->a2h_sync_enabled = clamp_u32(parse_kv_u32(buf, "a2h_sync_enabled", 0U), 0U, 1U);
+    st->bt_spatial_audio_enable = clamp_u32(parse_kv_u32(buf, DIJUN_R4P10_AUDIO_KEY_BT_SPATIAL_ENABLE, 0U), 0U, 1U);
+    st->bt_head_tracker_enable = st->bt_spatial_audio_enable
+                                     ? clamp_u32(parse_kv_u32(buf, DIJUN_R4P10_AUDIO_KEY_BT_HEAD_TRACKER_ENABLE, 0U), 0U, 1U)
+                                     : 0U;
+    st->bt_head_tracker_recenter_seq = parse_kv_u32(buf, DIJUN_R4P10_AUDIO_KEY_BT_HT_RECENTER_SEQ, 0U);
 
-    read_conf_ro_locked("torch_level.conf", buf, sizeof(buf));
-    st->torch_gear = clamp_u32(parse_kv_u32(buf, "torch_gear", 0U), 0U, CTRL_TORCH_MAX_GEAR);
-    st->torch_current_ma = kTorchGearMa[st->torch_gear];
+    read_conf_ro_locked("audio_backend_ack.state", buf, sizeof(buf));
+    if (buf[0] != '\0') {
+        st->audio_backend_confirmed = 1U;
+        st->audio_backend_spatial_dap_profile = parse_kv_i32(buf, DIJUN_R4P10_AUDIO_KEY_SPATIAL_DAP_PROFILE, -1);
+        st->audio_backend_bt_spatial = clamp_u32(parse_kv_u32(buf, DIJUN_R4P10_AUDIO_KEY_BT_SPATIAL_ENABLE, 0U), 0U, 1U);
+        st->audio_backend_bt_head_tracker = st->audio_backend_bt_spatial
+                                                ? clamp_u32(parse_kv_u32(buf, DIJUN_R4P10_AUDIO_KEY_BT_HEAD_TRACKER_ENABLE, 0U), 0U, 1U)
+                                                : 0U;
+        st->audio_backend_bt_recenter_seq = parse_kv_u32(buf, DIJUN_R4P10_AUDIO_KEY_BT_HT_RECENTER_SEQ, 0U);
+    } else {
+        st->audio_backend_confirmed = 0U;
+        st->audio_backend_spatial_dap_profile = -1;
+        st->audio_backend_bt_spatial = 0U;
+        st->audio_backend_bt_head_tracker = 0U;
+        st->audio_backend_bt_recenter_seq = 0U;
+    }
 
-    /* Group 4 */
-    read_conf_ro_locked("fp_mode.conf", buf, sizeof(buf));
-    st->fp_blind_unlock = clamp_u32(parse_kv_u32(buf, "blind_unlock", 1U), 0U, 1U);
+    /* Section 3: touch_assist */
+    read_conf_ro_locked("touch_profile.conf", buf, sizeof(buf));
+    st->edge_reject_level = clamp_u32(parse_kv_u32(buf, "edge_reject_level", 2U), 0U, 3U);
+    st->wet_touch_enabled = clamp_u32(parse_kv_u32(buf, "wet_touch_enabled", 1U), 0U, 1U);
+    st->glove_film_enabled = clamp_u32(parse_kv_u32(buf, "glove_film_enabled", 0U), 0U, 1U);
 
-    read_conf_ro_locked("stealth_policy.conf", buf, sizeof(buf));
-    st->dual_stealth_on = clamp_u32(parse_kv_u32(buf, "dual_stealth_on", 1U), 0U, 1U);
-
+    /* Section 4: privacy_purify (privacy_state.conf & nlp_privacy.conf 100% independent) */
     read_conf_ro_locked("privacy_state.conf", buf, sizeof(buf));
     for (size_t i = 0U; i < CTRL_PURITY_MOD_COUNT; ++i) {
         st->purity_flags[i] = clamp_u32(parse_kv_u32(buf, kPurityKeys[i], 1U), 0U, 1U);
     }
+    read_nlp_privacy_direct_locked(&st->offline_nlp_on, &st->legacy_gnss_nlp_orphan);
 
-    read_conf_ro_locked("hotspot_policy.conf", buf, sizeof(buf));
-    st->hotspot_band = clamp_u32(parse_kv_u32(buf, "hotspot_band", 0U), 0U, 2U);
+    /* Section 5: android_compat (P1-01: retired orphan android_compat.conf;
+     * derive honest read-only defaults from live runtime status files when readable) */
+    st->anco_enabled = 0U;
+    st->gms_overlay_ro = 0U;
+    st->anco_hw_accel = 0U;
+    {
+        char nat_raw[2048];
+        read_conf_ro_locked("anco_native_status.json", nat_raw, sizeof(nat_raw));
+        if (nat_raw[0] == '{' && strstr(nat_raw, "\"running\":true") != NULL) {
+            st->anco_enabled = 1U;
+            st->anco_hw_accel = 1U;
+        }
+        char gms_raw[2048];
+        read_conf_ro_locked("anco_gms_overlay_status.json", gms_raw, sizeof(gms_raw));
+        if (gms_raw[0] == '{' && strstr(gms_raw, "\"active\":true") != NULL &&
+            strstr(gms_raw, "\"mode\":\"off\"") == NULL) {
+            st->gms_overlay_ro = 1U;
+        }
+    }
 
-    read_conf_ro_locked("call_assist.conf", buf, sizeof(buf));
-    st->offline_caller_id = clamp_u32(parse_kv_u32(buf, "offline_caller_id", 1U), 0U, 1U);
-    st->silent_call_rec = clamp_u32(parse_kv_u32(buf, "silent_call_rec", 0U), 0U, 1U);
+    /* Section 6: system_tools + torch + game_bridge (P0-09: physical power key ALWAYS stock) */
+    st->power_menu_advanced = 0U;
 
-    read_conf_ro_locked("gnss_nlp.conf", buf, sizeof(buf));
-    st->offline_nlp_on = clamp_u32(parse_kv_u32(buf, "offline_nlp_on", 1U), 0U, 1U);
+    read_conf_ro_locked("torch_capability.conf", buf, sizeof(buf));
+    {
+        uint32_t cfg_dual = clamp_u32(parse_kv_u32(buf, "torch_dual_cct_verified", 0U), 0U, 1U);
+        st->torch_dual_cct_verified = (cfg_dual == 1U && has_dual_torch_hw_node_locked()) ? 1U : 0U;
+    }
 
-    read_conf_ro_locked("euicc_trigger.conf", buf, sizeof(buf));
-    st->esim_wake_seq = parse_kv_u32(buf, "esim_wake_seq", 0U);
+    read_conf_ro_locked("torch_state.conf", buf, sizeof(buf));
+    st->torch_level = clamp_u32(parse_kv_u32(buf, "torch_level", 0U), 0U, CTRL_TORCH_MAX_LEVEL);
+    st->torch_cct = clamp_u32(parse_kv_u32(buf, "torch_cct", 50U), 0U, CTRL_TORCH_MAX_CCT);
+    st->torch_current_ma = clamp_u32(parse_kv_u32(buf, "torch_ma", 0U), 0U, CTRL_TORCH_MAX_MA);
+    st->torch_thermal_state = clamp_u32(parse_kv_u32(buf, "thermal_state", 0U), 0U, 3U);
 
-    /* Group 5 */
-    read_conf_ro_locked("anco_freeze.conf", buf, sizeof(buf));
-    st->anco_auto_freeze = clamp_u32(parse_kv_u32(buf, "anco_auto_freeze", 1U), 0U, 1U);
+    read_conf_ro_locked(DIJUN_GAME_BRIDGE_STATE_FILE, buf, sizeof(buf));
+    st->game_bridge_active = clamp_u32(parse_kv_u32(buf, "active", 0U), 0U, 1U);
+    st->game_bridge_rate_hz = parse_kv_u32(buf, "touch_report_rate_hz", 135U);
+    parse_kv_str(buf, "bundle", st->game_bridge_bundle, sizeof(st->game_bridge_bundle), "none");
 
-    read_conf_ro_locked("oom_flash_swap.conf", buf, sizeof(buf));
-    st->emergency_flash_swap = clamp_u32(parse_kv_u32(buf, "emergency_flash_swap_enabled", 0U), 0U, 1U);
-
-    read_conf_ro_locked("storage_display_ext.conf", buf, sizeof(buf));
-    st->wireless_cast_enabled = clamp_u32(parse_kv_u32(buf, "wireless_cast_enabled", 0U), 0U, 1U);
-    st->usb_eject_seq = parse_kv_u32(buf, "usb_eject_seq", 0U);
-
-    read_conf_ro_locked("dev_connect.conf", buf, sizeof(buf));
-    st->usb_hdc_enabled = clamp_u32(parse_kv_u32(buf, "usb_hdc_enabled", 0U), 0U, 1U);
-    st->wireless_debug_on = clamp_u32(parse_kv_u32(buf, "wireless_debug_on", 0U), 0U, 1U);
-    st->usb_ncm_tether = clamp_u32(parse_kv_u32(buf, "usb_ncm_tether", 0U), 0U, 1U);
-
-    /* Never open /dev/block/by-name/misc directly from HAP sandbox! */
     (void)g_misc_path;
     st->last_reboot_target = 0U;
 }
@@ -638,15 +814,9 @@ static void load_state_locked(dijun_control_state_t *st) {
 void ctrl_bridge_set_paths(const char *vendor_dir, const char *misc_path,
                            const char *sysfs_root) {
     pthread_mutex_lock(&g_ctrl_mtx);
-    if (vendor_dir && vendor_dir[0]) {
-        snprintf(g_vendor_dir, sizeof(g_vendor_dir), "%s", vendor_dir);
-    }
-    if (misc_path && misc_path[0]) {
-        snprintf(g_misc_path, sizeof(g_misc_path), "%s", misc_path);
-    }
-    if (sysfs_root && sysfs_root[0]) {
-        snprintf(g_sysfs_root, sizeof(g_sysfs_root), "%s", sysfs_root);
-    }
+    if (vendor_dir && vendor_dir[0]) snprintf(g_vendor_dir, sizeof(g_vendor_dir), "%s", vendor_dir);
+    if (misc_path && misc_path[0]) snprintf(g_misc_path, sizeof(g_misc_path), "%s", misc_path);
+    if (sysfs_root && sysfs_root[0]) snprintf(g_sysfs_root, sizeof(g_sysfs_root), "%s", sysfs_root);
     pthread_mutex_unlock(&g_ctrl_mtx);
 }
 
@@ -664,38 +834,56 @@ void ctrl_bridge_set_socket_path(const char *sock_path) {
 
 void ctrl_bridge_set_log_socket_path(const char *sock_path) {
     pthread_mutex_lock(&g_ctrl_mtx);
-    if (sock_path && sock_path[0]) {
-        snprintf(g_log_sock_path, sizeof(g_log_sock_path), "%s", sock_path);
-    } else {
-        snprintf(g_log_sock_path, sizeof(g_log_sock_path), "%s", DIJUN_LOG_SOCKET_PATH);
-    }
+    snprintf(g_log_sock_path, sizeof(g_log_sock_path), "%s",
+             (sock_path && sock_path[0]) ? sock_path : DIJUN_LOG_SOCKET_PATH);
     pthread_mutex_unlock(&g_ctrl_mtx);
 }
 
 void ctrl_bridge_set_ctrl_socket_path(const char *sock_path) {
     pthread_mutex_lock(&g_ctrl_mtx);
-    if (sock_path && sock_path[0]) {
-        snprintf(g_ctrl_sock_path, sizeof(g_ctrl_sock_path), "%s", sock_path);
-    } else {
-        snprintf(g_ctrl_sock_path, sizeof(g_ctrl_sock_path), "%s", DIJUN_CTRL_SOCKET_PATH);
-    }
+    snprintf(g_ctrl_sock_path, sizeof(g_ctrl_sock_path), "%s",
+             (sock_path && sock_path[0]) ? sock_path : DIJUN_CTRL_SOCKET_PATH);
     pthread_mutex_unlock(&g_ctrl_mtx);
 }
 
-int ctrl_bridge_load_state(dijun_control_state_t *out_state) {
+static int load_state_internal(dijun_control_state_t *out_state, int allow_health_ipc) {
     if (!out_state) return -EINVAL;
+    int need_health_ipc = 0;
     pthread_mutex_lock(&g_ctrl_mtx);
-    load_state_locked(out_state);
+    load_state_locked(out_state, allow_health_ipc, &need_health_ipc);
     pthread_mutex_unlock(&g_ctrl_mtx);
+
+    if (allow_health_ipc && need_health_ipc && out_state->batt_health_pct == 0U) {
+        char resp[3072];
+        resp[0] = '\0';
+        if (ipc_roundtrip_on_ex(1, DIJUN_OP_GET_STATE, NULL, 0U, 400U, 0,
+                                resp, sizeof(resp)) == 0) {
+            int32_t ihp = 0;
+            if (parse_json_i32(resp, "battHealthPct", &ihp) == 0 &&
+                ihp >= 1 && ihp <= 100) {
+                out_state->batt_health_pct = (uint32_t)ihp;
+            }
+        }
+        if (out_state->batt_health_pct == 0U) {
+            pthread_mutex_lock(&g_ctrl_mtx);
+            if (!is_sysfs_root_path(g_sysfs_root)) {
+                out_state->batt_health_pct = read_sysfs_batt_health_fallback_locked();
+            }
+            pthread_mutex_unlock(&g_ctrl_mtx);
+        }
+    }
     return 0;
+}
+
+int ctrl_bridge_load_state(dijun_control_state_t *out_state) {
+    return load_state_internal(out_state, 1);
 }
 
 int ctrl_bridge_get_rom_version(char *out, size_t cap) {
     if (!out || cap < 8U) return -EINVAL;
     snprintf(out, cap, "HarmonyOS-NEXT-7.0-dijun-alpha");
-
     char resp[1024];
-    if (ipc_roundtrip(DIJUN_OP_PING, NULL, 0U, 2000U, resp, sizeof(resp)) == 0) {
+    if (ipc_roundtrip_on_ex(0, DIJUN_OP_PING, NULL, 0U, 2000U, 0, resp, sizeof(resp)) == 0) {
         char rv[128];
         if (extract_json_str(resp, "romVersion", rv, sizeof(rv)) == 0) {
             snprintf(out, cap, "%s", rv);
@@ -705,216 +893,267 @@ int ctrl_bridge_get_rom_version(char *out, size_t cap) {
     return 0;
 }
 
-int ctrl_bridge_set_group1_perf_display(uint32_t perf_mode, uint32_t refresh_mode,
-                                        uint32_t gpu_mode, uint32_t aod_5s,
-                                        uint32_t force_aod_off, uint32_t dt2w,
-                                        uint32_t game_touch, uint32_t edge_level) {
-    uint32_t pm = clamp_u32(perf_mode, 0U, 3U);
-    uint32_t rm = clamp_u32(refresh_mode, 0U, 2U);
-    uint32_t gm = clamp_u32(gpu_mode, 0U, 2U);
-    uint32_t a5 = aod_5s ? 1U : 0U;
-    uint32_t fo = force_aod_off ? 1U : 0U;
-    uint32_t dw = dt2w ? 1U : 0U;
-    uint32_t gt = game_touch ? 1U : 0U;
-    uint32_t el = clamp_u32(edge_level, 0U, 3U);
+/* ==================== Slimmed 6-Section Setters ==================== */
 
-    static const char *const kPerfDaemonToks[4] = { "powersave", "balance", "performance", "monster" };
-    static const char *const kRefNames[3]       = { "smart", "lock120", "lock60" };
-    static const char *const kGpuNames[3]       = { "dual", "mali", "panvk" };
-
-    char b_pm[64], b_pr[160], b_rf[96], b_gpu[128], b_aod[256], b_aod_leg[64], b_tp[160];
-    snprintf(b_pm, sizeof(b_pm), "%s\n", kPerfDaemonToks[pm]);
-    snprintf(b_pr, sizeof(b_pr), "perf_mode=%u\nperf_profile=%s\nrefresh_mode=%u\n",
-             pm, kPerfDaemonToks[pm], rm);
-    snprintf(b_rf, sizeof(b_rf), "mode=%s\nmode_id=%u\n", kRefNames[rm], rm);
-    snprintf(b_gpu, sizeof(b_gpu), "gpu_mode=%u\ndefault=%s\nhybris_hotbind=%u\n",
-             gm, kGpuNames[gm], (gm == 2U) ? 0U : 1U);
-    snprintf(b_aod, sizeof(b_aod),
-             "aod_enabled=%u\nforce_aod_off=%u\nsingle_tap_aod_5s=%u\n"
-             "double_tap_wake=%u\nlockscreen_dt2s=%u\npocket_guard=1\n"
-             "aod_duration_ms=5000\naod_max_bri_hw=327\npixel_shift_px=8\n",
-             a5, fo, a5, dw, dw);
-    snprintf(b_aod_leg, sizeof(b_aod_leg), "enable=%u\nforce_off=%u\n",
-             (a5 && !fo) ? 1U : 0U, fo);
-    snprintf(b_tp, sizeof(b_tp),
-             "edge_reject_level=%u\ngame_touch_boost=%u\nfastchg_antinoise_auto=1\n",
-             el, gt);
-
-    int rc;
-    if ((rc = write_conf_via_ipc("perf_mode.conf", b_pm)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("perf_refresh.conf", b_pr)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("refresh_mode.conf", b_rf)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("gpu_engine.conf", b_gpu)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("aod_gesture.conf", b_aod)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("aod.conf", b_aod_leg)) != 0) return rc;
-    return write_conf_via_ipc("touch_profile.conf", b_tp);
-}
-
-int ctrl_bridge_set_group2_charging(uint32_t limit_pct, uint32_t bypass_80,
-                                    uint32_t pps_unlock, uint32_t power_cap_w,
-                                    uint32_t night_guard, uint32_t rev_10w) {
+int ctrl_bridge_set_battery_v2(uint32_t limit_pct, uint32_t normal_bypass,
+                               uint32_t pps_unlock, uint32_t power_cap_w,
+                               uint32_t night_guard, uint32_t rev_10w,
+                               uint32_t game_bypass_enable, uint32_t game_bypass_soc_min) {
     uint32_t lim = clamp_u32(limit_pct, 50U, 100U);
-    uint32_t b80 = bypass_80 ? 1U : 0U;
+    uint32_t nb  = normal_bypass ? 1U : 0U;
     uint32_t pps = pps_unlock ? 1U : 0U;
     uint32_t cap_w = snap_power_cap_w(power_cap_w);
     uint32_t ng  = night_guard ? 1U : 0U;
     uint32_t r10 = rev_10w ? 1U : 0U;
-    if (r10) b80 = 0U;
-    if (lim >= 100U) b80 = 0U;
+    uint32_t gb  = game_bypass_enable ? 1U : 0U;
+    uint32_t gsoc = clamp_u32(game_bypass_soc_min,
+                              DIJUN_R4P10_GAME_BYPASS_SOC_MIN,
+                              DIJUN_R4P10_GAME_BYPASS_SOC_MAX);
+    if (r10) nb = 0U;
+    if (lim >= 100U) nb = 0U;
 
-    char body[320];
+    char body[448];
     snprintf(body, sizeof(body),
              "charge_limit_pct=%u\n"
+             DIJUN_R4P10_KEY_NORMAL_BYPASS_ENABLE "=%u\n"
              "bypass_80_enabled=%u\n"
-             "pps_full_unlock=%u\n"
-             "smart_fv=0\n"
-             "power_cap_w=%u\n"
-             "night_temp_guard=%u\n"
-             "reverse_10w_enabled=%u\n"
-             "policy_source=user\n",
-             lim, b80, pps, cap_w, ng, r10);
+             DIJUN_R4P10_GB_KEY_GAME_BYPASS_ENABLE "=%u\n"
+             DIJUN_R4P10_GB_KEY_GAME_BYPASS_SOC_MIN "=%u\n"
+             "pps_full_unlock=%u\nsmart_fv=0\npower_cap_w=%u\n"
+             "night_temp_guard=%u\nreverse_10w_enabled=%u\npolicy_source=user\n",
+             lim, nb, nb, gb, gsoc, pps, cap_w, ng, r10);
 
     char cfg_body[224];
     snprintf(cfg_body, sizeof(cfg_body),
-             "cap_pct=%u\n"
-             "auto_bypass=%u\n"
-             "ui_normalize=0\n"
-             "power_tier=%u\n"
-             "revchg=%u\n"
-             "policy_source=user\n",
-             b80 ? lim : 100U, b80, cap_w, r10);
+             "cap_pct=%u\nauto_bypass=%u\nui_normalize=0\n"
+             "power_tier=%u\nrevchg=%u\npolicy_source=user\n",
+             nb ? lim : 100U, nb, cap_w, r10);
 
     int rc = write_conf_via_ipc("charging_policy.conf", body);
     if (rc != 0) return rc;
     return write_conf_via_ipc("charge_policy.cfg", cfg_body);
 }
 
-int ctrl_bridge_set_group3_haptics_audio(uint32_t preset, uint32_t tap_pct,
-                                         uint32_t kbd_pct, uint32_t ring_pct,
-                                         uint32_t clab_dms, int32_t f0_trim_hz,
-                                         uint32_t vocal_200, uint32_t spatial_on,
-                                         uint32_t usb_dac_bp, uint32_t torch_gear) {
-    uint32_t pr = clamp_u32(preset, 0U, 5U);
-    uint32_t tp = clamp_u32(tap_pct, 0U, CTRL_HAPTICS_MAX_PCT);
-    uint32_t kp = clamp_u32(kbd_pct, 0U, CTRL_HAPTICS_MAX_PCT);
-    uint32_t rp = clamp_u32(ring_pct, 0U, CTRL_HAPTICS_MAX_PCT);
-    uint32_t cb = clamp_u32(clab_dms, CTRL_HAPTICS_MIN_CLAB_DMS, CTRL_HAPTICS_MAX_CLAB_DMS);
-    int32_t  f0 = clamp_i32(f0_trim_hz, -8, 8);
-    uint32_t tg = clamp_u32(torch_gear, 0U, CTRL_TORCH_MAX_GEAR);
-    uint32_t ma = kTorchGearMa[tg];
-
-    char hbody[256], abody[160], tbody[96];
-    snprintf(hbody, sizeof(hbody),
-             "preset_id=%u\ntap_pct=%u\nkbd_pct=%u\nring_pct=%u\ndial_pct=%u\n"
-             "clab_braking_dms=%u\nf0_trim_hz=%d\nvbst_ceiling_pct=64\n",
-             pr, tp, kp, rp, kp, cb, (int)f0);
-    snprintf(abody, sizeof(abody),
-             "dual_spk_vocal_200=%u\nspatial_audio_on=%u\nusb_dac_bitperfect=%u\n",
-             vocal_200 ? 1U : 0U, spatial_on ? 1U : 0U, usb_dac_bp ? 1U : 0U);
-    snprintf(tbody, sizeof(tbody),
-             "torch_gear=%u\ntorch_ma=%u\nmax_ma=500\n", tg, ma);
-
-    int rc;
-    if ((rc = write_conf_via_ipc("haptics_cs40l26.conf", hbody)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("audio_effects.conf", abody)) != 0) return rc;
-    return write_conf_via_ipc("torch_level.conf", tbody);
+int ctrl_bridge_set_battery(uint32_t limit_pct, uint32_t bypass_80,
+                            uint32_t pps_unlock, uint32_t power_cap_w,
+                            uint32_t night_guard, uint32_t rev_10w) {
+    dijun_control_state_t cur;
+    uint32_t gb = 0U, gsoc = DIJUN_R4P10_GAME_BYPASS_SOC_DEFAULT;
+    if (load_state_internal(&cur, 0) == 0) {
+        gb = cur.game_bypass_enable;
+        gsoc = cur.game_bypass_soc_min;
+    }
+    return ctrl_bridge_set_battery_v2(limit_pct, bypass_80, pps_unlock, power_cap_w,
+                                      night_guard, rev_10w, gb, gsoc);
 }
 
-int ctrl_bridge_set_group4_sec_purity_comms(uint32_t fp_blind, uint32_t stealth_on,
-                                            uint32_t purity_mask_6bit, uint32_t hotspot_band,
-                                            uint32_t caller_id, uint32_t call_rec,
-                                            uint32_t offline_nlp, uint32_t wake_esim) {
-    uint32_t fb = fp_blind ? 1U : 0U;
-    uint32_t st = stealth_on ? 1U : 0U;
-    uint32_t hb = clamp_u32(hotspot_band, 0U, 2U);
-    static const char *const kHotspotNames[3] = { "5g", "6g-eht", "relay" };
+int ctrl_bridge_set_audio_haptics_v2(uint32_t preset, uint32_t tap_pct,
+                                     uint32_t kbd_pct, uint32_t ring_pct,
+                                     uint32_t clab_dms, int32_t f0_trim_hz,
+                                     uint32_t usb_dac_bp, uint32_t spatial_dap_dax3_profile,
+                                     uint32_t a2h_sync, uint32_t bt_spatial_enable,
+                                     uint32_t bt_head_tracker_enable,
+                                     uint32_t bt_recenter_seq, uint32_t dirty_mask) {
+    if ((dirty_mask & ~CTRL_AH_FIELD_ALL) != 0U) return -EINVAL;
+    if (dirty_mask == 0U) return 0;
 
-    char fp_b[192], st_b[96], pr_b[288], hs_b[128], ca_b[128], gn_b[96], eu_b[96];
-    snprintf(fp_b, sizeof(fp_b),
-             "blind_unlock=%u\nlow_bat_cutoff_pct=15\nhaptic_ms=12\n"
-             "sensor_center_x_permil=500\nsensor_center_y_permil=782\nsensor_radius_px=92\n",
-             fb);
-    snprintf(st_b, sizeof(st_b), "dual_stealth_on=%u\nhide_dev_traces=%u\n", st, st);
-    snprintf(pr_b, sizeof(pr_b),
-             "hiview_telemetry=%u\n"
-             "oaid_zero_lock=%u\n"
-             "security_guard_cloud=%u\n"
-             "install_cloud_scan=%u\n"
-             "browser_url_check=%u\n"
-             "ad_bidding_sink=%u\n",
-             (purity_mask_6bit & (1U << 0)) ? 1U : 0U,
-             (purity_mask_6bit & (1U << 1)) ? 1U : 0U,
-             (purity_mask_6bit & (1U << 2)) ? 1U : 0U,
-             (purity_mask_6bit & (1U << 3)) ? 1U : 0U,
-             (purity_mask_6bit & (1U << 4)) ? 1U : 0U,
-             (purity_mask_6bit & (1U << 5)) ? 1U : 0U);
-    snprintf(hs_b, sizeof(hs_b), "hotspot_band=%u\nhotspot_profile=%s\n", hb, kHotspotNames[hb]);
-    snprintf(ca_b, sizeof(ca_b),
-             "offline_caller_id=%u\nsilent_call_rec=%u\nprox_ear_lock=1\n",
-             caller_id ? 1U : 0U, call_rec ? 1U : 0U);
-    snprintf(gn_b, sizeof(gn_b), "offline_nlp_on=%u\nbaro_altitude_assist=1\n",
-             offline_nlp ? 1U : 0U);
+    if (dirty_mask & CTRL_AH_FIELD_HAPTICS) {
+        uint32_t pr = clamp_u32(preset, 0U, 5U);
+        uint32_t tp = clamp_u32(tap_pct, 0U, CTRL_HAPTICS_MAX_PCT);
+        uint32_t kp = clamp_u32(kbd_pct, 0U, CTRL_HAPTICS_MAX_PCT);
+        uint32_t rp = clamp_u32(ring_pct, 0U, CTRL_HAPTICS_MAX_PCT);
+        uint32_t cb = clamp_u32(clab_dms, CTRL_HAPTICS_MIN_CLAB_DMS, CTRL_HAPTICS_MAX_CLAB_DMS);
+        int32_t  f0 = clamp_i32(f0_trim_hz, -8, 8);
+        char hbody[288];
+        snprintf(hbody, sizeof(hbody),
+                 "preset_id=%u\ntap_pct=%u\nkbd_pct=%u\nring_pct=%u\ndial_pct=%u\n"
+                 "clab_braking_dms=%u\nf0_trim_hz=%d\nvbst_ceiling_pct=64\na2h_enabled=%u\n",
+                 pr, tp, kp, rp, kp, cb, (int)f0, a2h_sync ? 1U : 0U);
+        int rc = write_conf_via_ipc("haptics_cs40l26.conf", hbody);
+        if (rc != 0) return rc;
+    }
 
-    pthread_mutex_lock(&g_ctrl_mtx);
-    char prev_eu[128];
-    read_conf_ro_locked("euicc_trigger.conf", prev_eu, sizeof(prev_eu));
-    uint32_t eseq = parse_kv_u32(prev_eu, "esim_wake_seq", 0U);
-    pthread_mutex_unlock(&g_ctrl_mtx);
-    if (wake_esim) eseq++;
-    snprintf(eu_b, sizeof(eu_b), "esim_wake_seq=%u\nidle_exit_ms=60000\n", eseq);
-
-    int rc;
-    if ((rc = write_conf_via_ipc("fp_mode.conf", fp_b)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("stealth_policy.conf", st_b)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("privacy_state.conf", pr_b)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("hotspot_policy.conf", hs_b)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("call_assist.conf", ca_b)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("gnss_nlp.conf", gn_b)) != 0) return rc;
-    return write_conf_via_ipc("euicc_trigger.conf", eu_b);
+    if (dirty_mask & CTRL_AH_FIELD_AUDIO) {
+        uint32_t dax = clamp_u32(spatial_dap_dax3_profile, 0U, 4U);
+        uint32_t sp  = bt_spatial_enable ? 1U : 0U;
+        uint32_t ht  = (sp && bt_head_tracker_enable) ? 1U : 0U;
+        uint32_t seq = bt_recenter_seq;
+        char abody[320];
+        snprintf(abody, sizeof(abody),
+                 "usb_dac_bitperfect=%u\n"
+                 DIJUN_R4P10_AUDIO_KEY_SPATIAL_DAP_PROFILE "=%u\n"
+                 "a2h_sync_enabled=%u\n"
+                 DIJUN_R4P10_AUDIO_KEY_BT_SPATIAL_ENABLE "=%u\n"
+                 DIJUN_R4P10_AUDIO_KEY_BT_HEAD_TRACKER_ENABLE "=%u\n"
+                 DIJUN_R4P10_AUDIO_KEY_BT_HT_RECENTER_SEQ "=%u\n",
+                 usb_dac_bp ? 1U : 0U, dax, a2h_sync ? 1U : 0U, sp, ht, seq);
+        int rc = write_conf_via_ipc("audio_effects.conf", abody);
+        if (rc != 0) return rc;
+    }
+    return 0;
 }
 
-int ctrl_bridge_set_group5_system_maint(uint32_t anco_freeze, uint32_t emerg_swap,
-                                        uint32_t wireless_cast, uint32_t trigger_usb_eject,
-                                        uint32_t usb_hdc, uint32_t wireless_dbg,
-                                        uint32_t usb_ncm) {
-    uint32_t af = anco_freeze ? 1U : 0U;
-    uint32_t es = emerg_swap ? 1U : 0U;
+int ctrl_bridge_set_audio_haptics(uint32_t preset, uint32_t tap_pct,
+                                  uint32_t kbd_pct, uint32_t ring_pct,
+                                  uint32_t clab_dms, int32_t f0_trim_hz,
+                                  uint32_t usb_dac_bp, uint32_t spatial_dap_dax3_profile,
+                                  uint32_t a2h_sync, uint32_t dirty_mask) {
+    dijun_control_state_t cur;
+    uint32_t sp = 0U, ht = 0U, seq = 0U;
+    if ((dirty_mask & CTRL_AH_FIELD_AUDIO) && load_state_internal(&cur, 0) == 0) {
+        sp = cur.bt_spatial_audio_enable;
+        ht = cur.bt_head_tracker_enable;
+        seq = cur.bt_head_tracker_recenter_seq;
+    }
+    return ctrl_bridge_set_audio_haptics_v2(preset, tap_pct, kbd_pct, ring_pct,
+                                            clab_dms, f0_trim_hz, usb_dac_bp,
+                                            spatial_dap_dax3_profile, a2h_sync,
+                                            sp, ht, seq, dirty_mask);
+}
 
-    char af_b[96], sw_b[128], sd_b[128], dc_b[128];
-    snprintf(af_b, sizeof(af_b), "anco_auto_freeze=%u\nalarm_exempt=1\n", af);
-    snprintf(sw_b, sizeof(sw_b),
-             "emergency_flash_swap_enabled=%u\nemergency_swap_mb=%u\nzram_size_mb=8192\n",
-             es, es ? 4096U : 0U);
-    snprintf(dc_b, sizeof(dc_b),
-             "usb_hdc_enabled=%u\nwireless_debug_on=%u\nusb_ncm_tether=%u\n",
-             usb_hdc ? 1U : 0U, wireless_dbg ? 1U : 0U, usb_ncm ? 1U : 0U);
+int ctrl_bridge_set_touch_assist(uint32_t edge_level, uint32_t wet_touch,
+                                 uint32_t glove_film) {
+    uint32_t el = clamp_u32(edge_level, 0U, 3U);
+    char tbuf[128];
+    snprintf(tbuf, sizeof(tbuf),
+             "edge_reject_level=%u\nwet_touch_enabled=%u\nglove_film_enabled=%u\n",
+             el, wet_touch ? 1U : 0U, glove_film ? 1U : 0U);
+    return write_conf_via_ipc("touch_profile.conf", tbuf);
+}
 
-    pthread_mutex_lock(&g_ctrl_mtx);
-    char prev_sd[192];
-    read_conf_ro_locked("storage_display_ext.conf", prev_sd, sizeof(prev_sd));
-    uint32_t ej_seq = parse_kv_u32(prev_sd, "usb_eject_seq", 0U);
-    pthread_mutex_unlock(&g_ctrl_mtx);
-    if (trigger_usb_eject) ej_seq++;
-    snprintf(sd_b, sizeof(sd_b),
-             "wireless_cast_enabled=%u\nusb_eject_seq=%u\n",
-             wireless_cast ? 1U : 0U, ej_seq);
+int ctrl_bridge_set_privacy_purify_ex(uint32_t purity_mask_6bit, uint32_t offline_nlp,
+                                      uint32_t dirty_mask,
+                                      char *json_out, size_t json_cap) {
+    if ((dirty_mask & ~CTRL_PRIV_FIELD_ALL) != 0U) return -EINVAL;
+    if (dirty_mask == 0U) {
+        if (json_out && json_cap >= 32U) {
+            snprintf(json_out, json_cap, "{\"ok\":true,\"configSaved\":false,\"privacyApplied\":false}");
+        }
+        return 0;
+    }
 
-    int rc;
-    if ((rc = write_conf_via_ipc("anco_freeze.conf", af_b)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("oom_flash_swap.conf", sw_b)) != 0) return rc;
-    if ((rc = write_conf_via_ipc("storage_display_ext.conf", sd_b)) != 0) return rc;
-    return write_conf_via_ipc("dev_connect.conf", dc_b);
+    if (dirty_mask & CTRL_PRIV_FIELD_PURITY) {
+        char pr_b[288];
+        snprintf(pr_b, sizeof(pr_b),
+                 "hiview_telemetry=%u\noaid_zero_lock=%u\nsecurity_guard_cloud=%u\n"
+                 "install_cloud_scan=%u\nbrowser_url_check=%u\nad_bidding_sink=%u\n",
+                 (purity_mask_6bit & (1U << 0)) ? 1U : 0U,
+                 (purity_mask_6bit & (1U << 1)) ? 1U : 0U,
+                 (purity_mask_6bit & (1U << 2)) ? 1U : 0U,
+                 (purity_mask_6bit & (1U << 3)) ? 1U : 0U,
+                 (purity_mask_6bit & (1U << 4)) ? 1U : 0U,
+                 (purity_mask_6bit & (1U << 5)) ? 1U : 0U);
+        int rc = write_conf_via_ipc_ex("privacy_state.conf", pr_b, 20000U, json_out, json_cap);
+        if (rc != 0) return rc;
+    }
+    if (dirty_mask & CTRL_PRIV_FIELD_NLP) {
+        char nlp_b[192];
+        int nn = dijun_nlp_privacy_format_body(offline_nlp ? 1U : 0U, nlp_b, sizeof(nlp_b));
+        if (nn <= 0) return -ENOSPC;
+        char nlp_resp[512];
+        char *dst = (dirty_mask == CTRL_PRIV_FIELD_NLP && json_out && json_cap >= 64U) ? json_out : nlp_resp;
+        size_t cap = (dirty_mask == CTRL_PRIV_FIELD_NLP && json_out && json_cap >= 64U) ? json_cap : sizeof(nlp_resp);
+        int rc = write_conf_via_ipc_ex(DIJUN_NLP_PRIVACY_CONF_NAME, nlp_b, 8000U, dst, cap);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+int ctrl_bridge_set_privacy_purify(uint32_t purity_mask_6bit, uint32_t offline_nlp,
+                                   uint32_t dirty_mask) {
+    return ctrl_bridge_set_privacy_purify_ex(purity_mask_6bit, offline_nlp, dirty_mask, NULL, 0U);
+}
+
+int ctrl_bridge_set_android_compat(uint32_t anco_enabled, uint32_t gms_overlay_ro,
+                                   uint32_t hw_accel) {
+    /* P1-01: Retired orphan android_compat.conf fake switches (Fail-Closed). */
+    (void)anco_enabled;
+    (void)gms_overlay_ro;
+    (void)hw_accel;
+    set_last_error("android_compat.conf 孤立假开关已废除 (P1-01)，请使用安卓方案真实生命周期与覆层接口");
+    return -ENOTSUP;
+}
+
+int ctrl_bridge_set_power_menu_advanced(uint32_t enabled) {
+    if (enabled != 0U) {
+        set_last_error("已禁止劫持物理电源键关机界面 (P0-09)，请在设置内使用高级重启");
+        return -EPERM;
+    }
+    char pbuf[64];
+    snprintf(pbuf, sizeof(pbuf), "power_menu_advanced=0\n");
+    return write_conf_via_ipc("power_menu_policy.conf", pbuf);
+}
+
+int ctrl_bridge_set_torch(uint32_t level_0_255, uint32_t cct_0_100,
+                          char *json_out, size_t json_cap) {
+    if (level_0_255 > CTRL_TORCH_MAX_LEVEL || cct_0_100 > CTRL_TORCH_MAX_CCT) {
+        const char *m = "手电筒挡位或色温超出范围 (Fail-Closed)";
+        set_last_error(m);
+        if (json_out && json_cap >= 32U) format_err_json(json_out, json_cap, -ERANGE, m);
+        return -ERANGE;
+    }
+    char req[64];
+    int n = snprintf(req, sizeof(req), "SET_TORCH %u %u\n", level_0_255, cct_0_100);
+    if (n <= 0 || (size_t)n >= sizeof(req)) return -EMSGSIZE;
+    char local_resp[512];
+    char *dst = (json_out && json_cap >= 64U) ? json_out : local_resp;
+    size_t cap = (json_out && json_cap >= 64U) ? json_cap : sizeof(local_resp);
+    return ipc_roundtrip(DIJUN_OP_SET_TORCH, req, (uint32_t)n, 8000U, dst, cap);
+}
+
+int ctrl_bridge_set_torch_gear(uint32_t gear_0_5, char *json_out, size_t json_cap) {
+    if (gear_0_5 > CTRL_TORCH_MAX_GEAR) {
+        const char *m = "手电筒兼容挡位超出 [0,5] 范围";
+        set_last_error(m);
+        if (json_out && json_cap >= 32U) format_err_json(json_out, json_cap, -ERANGE, m);
+        return -ERANGE;
+    }
+    char req[48];
+    int n = snprintf(req, sizeof(req), "SET_TORCH_GEAR %u\n", gear_0_5);
+    if (n <= 0 || (size_t)n >= sizeof(req)) return -EMSGSIZE;
+    char local_resp[512];
+    char *dst = (json_out && json_cap >= 64U) ? json_out : local_resp;
+    size_t cap = (json_out && json_cap >= 64U) ? json_cap : sizeof(local_resp);
+    return ipc_roundtrip(DIJUN_OP_SET_TORCH, req, (uint32_t)n, 8000U, dst, cap);
+}
+
+int ctrl_bridge_exec_power_action(const char *action, int confirmed,
+                                  char *json_out, size_t json_cap) {
+    if (!action || !action[0] || confirmed != 1) {
+        const char *m = "电源动作无效或未二次确认 (Fail-Closed)";
+        set_last_error(m);
+        if (json_out && json_cap >= 32U) format_err_json(json_out, json_cap, -EACCES, m);
+        return -EACCES;
+    }
+    if (strcmp(action, "shutdown") != 0 && strcmp(action, "reboot") != 0 &&
+        strcmp(action, "recovery") != 0 && strcmp(action, "fastbootd") != 0 &&
+        strcmp(action, "bootloader") != 0) {
+        const char *m = "未知电源目标动作";
+        set_last_error(m);
+        if (json_out && json_cap >= 32U) format_err_json(json_out, json_cap, -EINVAL, m);
+        return -EINVAL;
+    }
+    char req[96];
+    int n = snprintf(req, sizeof(req), "action=%s\nconfirm=1\n", action);
+    if (n <= 0 || (size_t)n >= sizeof(req)) return -EMSGSIZE;
+    char local_resp[512];
+    char *dst = (json_out && json_cap >= 64U) ? json_out : local_resp;
+    size_t cap = (json_out && json_cap >= 64U) ? json_cap : sizeof(local_resp);
+    return ipc_roundtrip(DIJUN_OP_POWER_ACTION, req, (uint32_t)n, 8000U, dst, cap);
 }
 
 int ctrl_bridge_arm_reboot_target(uint32_t target_mode, const char *ota_pkg_path,
                                   char *err_buf, size_t err_cap) {
+    /* HARD REDLINE: Bootloader MUST NEVER write DJBC! */
     if (target_mode != DJBC_MODE_RECOVERY &&
         target_mode != DJBC_MODE_FASTBOOTD &&
         target_mode != DJBC_MODE_AUTO_OTA) {
-        const char *m = "无效的重启目标模式";
+        const char *m = (target_mode == 4U)
+            ? "BLOCKED: Bootloader 严禁写入 DJBC，必须走 DoRebootExt(bootloader)"
+            : "无效的 DJBC 重启目标模式";
         set_last_error(m);
         if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "%s", m);
-        return -EINVAL;
+        return (target_mode == 4U) ? -EPERM : -EINVAL;
     }
     const char *pkg = ota_pkg_path ? ota_pkg_path : "";
     if (strstr(pkg, "..") != NULL) {
@@ -937,7 +1176,6 @@ int ctrl_bridge_arm_reboot_target(uint32_t target_mode, const char *ota_pkg_path
     uint32_t nonce = ++g_djbc_nonce;
     pthread_mutex_unlock(&g_ctrl_mtx);
 
-    /* Never write /dev/block/by-name/misc inside HAP sandbox; route via IPC */
     char req[256];
     int n = snprintf(req, sizeof(req), "mode=%u\nnonce=%u\npath=%s\n",
                      target_mode, nonce, pkg);
@@ -952,6 +1190,22 @@ int ctrl_bridge_arm_reboot_target(uint32_t target_mode, const char *ota_pkg_path
     }
     return rc;
 }
+
+int ctrl_bridge_sync_game_bridge(const char *kv_payload, char *json_out, size_t json_cap) {
+    if (!kv_payload || !kv_payload[0]) {
+        const char *m = "游戏桥接负载为空";
+        set_last_error(m);
+        if (json_out && json_cap >= 32U) format_err_json(json_out, json_cap, -EINVAL, m);
+        return -EINVAL;
+    }
+    char local_resp[768];
+    char *dst = (json_out && json_cap >= 64U) ? json_out : local_resp;
+    size_t cap = (json_out && json_cap >= 64U) ? json_cap : sizeof(local_resp);
+    return ipc_roundtrip(DIJUN_OP_GAME_BRIDGE_SYNC, kv_payload, (uint32_t)strlen(kv_payload),
+                         5000U, dst, cap);
+}
+
+/* ==================== URI Sanitization & Package Direct Install ==================== */
 
 static int ends_with_ci_local(const char *s, const char *suf) {
     size_t sl = strlen(s), fl = strlen(suf);
@@ -973,10 +1227,6 @@ static int hex_nibble_local(unsigned char c) {
     return -1;
 }
 
-/* Single-pass strict RFC 3986 percent-decoding.
- * Rejects malformed %XX, decoded NUL (%00), decoded backslash (%5C),
- * decoded control bytes (<0x20 or 0x7F), and residual encoded traversal
- * patterns (%252e/%252f/%255c/%2500 -> %2e/%2f/%5c/%00 after single pass). */
 static int uri_percent_decode_strict(const char *src, char *dst, size_t dst_cap) {
     if (!src || !dst || dst_cap < 2U) return -EINVAL;
     size_t oi = 0U;
@@ -1001,17 +1251,13 @@ static int uri_percent_decode_strict(const char *src, char *dst, size_t dst_cap)
         dst[oi++] = (char)out_b;
     }
     dst[oi] = '\0';
-
-    /* Reject double-encoded traversal/NUL sequences that survived as literal %XX */
     for (size_t i = 0U; dst[i] != '\0'; ++i) {
         if (dst[i] == '%' && dst[i + 1U] != '\0' && dst[i + 2U] != '\0') {
             int hi = hex_nibble_local((unsigned char)dst[i + 1U]);
             int lo = hex_nibble_local((unsigned char)dst[i + 2U]);
             if (hi >= 0 && lo >= 0) {
                 unsigned char b = (unsigned char)((hi << 4) | lo);
-                if (b == 0x00U || b == '.' || b == '/' || b == '\\' || b == '%') {
-                    return -EACCES;
-                }
+                if (b == 0x00U || b == '.' || b == '/' || b == '\\' || b == '%') return -EACCES;
             }
         }
     }
@@ -1023,17 +1269,14 @@ static int path_has_traversal_or_bad_segments(const char *path) {
     const char *p = path;
     while (*p) {
         if (*p == '/') {
-            if (p[1] == '/') return 1; /* Reject unnormalized '//' */
+            if (p[1] == '/') return 1;
             p++;
             continue;
         }
         const char *seg = p;
         while (*p && *p != '/') p++;
         size_t slen = (size_t)(p - seg);
-        if ((slen == 1U && seg[0] == '.') ||
-            (slen == 2U && seg[0] == '.' && seg[1] == '.')) {
-            return 1;
-        }
+        if ((slen == 1U && seg[0] == '.') || (slen == 2U && seg[0] == '.' && seg[1] == '.')) return 1;
     }
     if (strstr(path, "..") != NULL) return 1;
     return 0;
@@ -1046,8 +1289,6 @@ static int sanitize_uri_to_local_path(const char *uri, char *out_path, size_t ou
     char decoded[1024];
     int wn = -1;
     if (strncmp(uri, "file://", 7U) == 0) {
-        /* Parse & validate raw authority BEFORE percent-decoding the path component
-         * so encoded slashes (%2f) in authority cannot mutate URI structure! */
         const char *raw = uri + 7U;
         if (raw[0] == '/') {
             int drc = uri_percent_decode_strict(raw, decoded, sizeof(decoded));
@@ -1066,14 +1307,12 @@ static int sanitize_uri_to_local_path(const char *uri, char *out_path, size_t ou
                     return -EINVAL;
                 }
             }
-            if ((auth_len == 1U && raw[0] == '.') ||
-                (auth_len == 2U && raw[0] == '.' && raw[1] == '.')) {
+            if ((auth_len == 1U && raw[0] == '.') || (auth_len == 2U && raw[0] == '.' && raw[1] == '.')) {
                 return -EACCES;
             }
             for (size_t i = 0U; i + 1U < auth_len; ++i) {
                 if (raw[i] == '.' && raw[i + 1U] == '.') return -EACCES;
             }
-
             int drc = uri_percent_decode_strict(raw_sl, decoded, sizeof(decoded));
             if (drc != 0) return drc;
 
@@ -1088,9 +1327,8 @@ static int sanitize_uri_to_local_path(const char *uri, char *out_path, size_t ou
             } else if (auth_len == 4U && memcmp(raw, "docs", 4U) == 0) {
                 const char *rest = decoded;
                 while (*rest == '/') rest++;
-                if (strncmp(rest, "storage/Users/currentUser/", 26U) == 0) {
-                    wn = snprintf(out_path, out_cap, "/%s", rest);
-                } else if (strncmp(rest, "storage/media/100/local/files/", 30U) == 0) {
+                if (strncmp(rest, "storage/Users/currentUser/", 26U) == 0 ||
+                    strncmp(rest, "storage/media/100/local/files/", 30U) == 0) {
                     wn = snprintf(out_path, out_cap, "/%s", rest);
                 } else {
                     wn = snprintf(out_path, out_cap, "/storage/Users/currentUser/%s", rest);
@@ -1103,7 +1341,6 @@ static int sanitize_uri_to_local_path(const char *uri, char *out_path, size_t ou
         size_t ulen = strlen(uri);
         if (ulen >= sizeof(decoded)) return -ENAMETOOLONG;
         memcpy(decoded, uri, ulen + 1U);
-        /* Also block encoded traversal smuggled in raw paths */
         for (size_t i = 0U; decoded[i] != '\0'; ++i) {
             if (decoded[i] == '\\') return -EACCES;
             if (decoded[i] == '%' && decoded[i + 1U] != '\0' && decoded[i + 2U] != '\0') {
@@ -1111,9 +1348,7 @@ static int sanitize_uri_to_local_path(const char *uri, char *out_path, size_t ou
                 int lo = hex_nibble_local((unsigned char)decoded[i + 2U]);
                 if (hi >= 0 && lo >= 0) {
                     unsigned char b = (unsigned char)((hi << 4) | lo);
-                    if (b == 0x00U || b == '.' || b == '/' || b == '\\' || b == '%') {
-                        return -EACCES;
-                    }
+                    if (b == 0x00U || b == '.' || b == '/' || b == '\\' || b == '%') return -EACCES;
                 }
             }
         }
@@ -1166,32 +1401,538 @@ int ctrl_bridge_dispatch_package_install(const char *pkg_uri_or_path,
         if (summary_out && summary_cap > 0U) snprintf(summary_out, summary_cap, "%s", m);
         return s_rc;
     }
-
-    /* Fail-Closed IPC dispatch to on-demand dijun_ctrl_agent:
-     * NEVER fork()+execv() inside HAP sandbox, NEVER write state directly.
-     * Timeout 120000ms accommodates container cold start + 4 GiB streaming APK install. */
-    char resp[1024];
+    char resp[1536];
     int rc = ipc_roundtrip(DIJUN_OP_INSTALL_PKG, local_p, (uint32_t)strlen(local_p),
                            120000U, resp, sizeof(resp));
     if (rc != 0) {
-        char emsg[224] = "";
+        char emsg[512] = "";
         ctrl_bridge_get_last_error(emsg, sizeof(emsg));
         if (summary_out && summary_cap > 0U) {
-            snprintf(summary_out, summary_cap, "安装失败 (rc=%d): %s",
-                     rc, emsg[0] ? emsg : "特权安装代理不可用 (Fail-Closed 已拒绝)");
+            if (rc == -ENODEV || strstr(emsg, "CONTAINER_NOT_RUNNING") != NULL) {
+                snprintf(summary_out, summary_cap, "%s",
+                         emsg[0] ? emsg
+                                 : "CONTAINER_NOT_RUNNING: 安卓方案容器未启动，请先开启容器后再安装 APK");
+            } else {
+                snprintf(summary_out, summary_cap, "安装失败 (rc=%d): %s",
+                         rc, emsg[0] ? emsg : "特权安装代理不可用 (Fail-Closed 已拒绝)");
+            }
         }
         return rc;
     }
-
-    char msg[224] = "";
+    char msg[512] = "";
     if (extract_json_str(resp, "message", msg, sizeof(msg)) != 0) {
-        snprintf(msg, sizeof(msg), "已完成安装包校验与分发");
+        snprintf(msg, sizeof(msg), "已完成安装包校验与提交");
     }
-    if (summary_out && summary_cap > 0U) {
-        snprintf(summary_out, summary_cap, "%s", msg);
+    if (summary_out && summary_cap > 0U) snprintf(summary_out, summary_cap, "%s", msg);
+    return 0;
+}
+
+static int ctrl_bridge_has_wmfw_ci(const char *s) {
+    if (!s) return 0;
+    for (const char *p = s; p[0] && p[1] && p[2] && p[3]; ++p) {
+        unsigned char c0 = (unsigned char)p[0];
+        unsigned char c1 = (unsigned char)p[1];
+        unsigned char c2 = (unsigned char)p[2];
+        unsigned char c3 = (unsigned char)p[3];
+        if ((c0 == 'w' || c0 == 'W') && (c1 == 'm' || c1 == 'M') &&
+            (c2 == 'f' || c2 == 'F') && (c3 == 'w' || c3 == 'W')) {
+            return 1;
+        }
     }
     return 0;
 }
+
+int ctrl_bridge_f2f3_lut_ctl(const char *action, const char *preset,
+                             const char *lut_format,
+                             char *json_out, size_t json_cap) {
+    if (!action || !action[0] || !json_out || json_cap < 64U) return -EINVAL;
+    char req[256];
+    int n = 0;
+    if (strcmp(action, "enable") == 0) {
+        if (!preset || !preset[0]) return -EINVAL;
+        for (const char *p = preset; *p != '\0'; ++p) {
+            unsigned char c = (unsigned char)*p;
+            if (c < 0x20U || c == 0x7FU) return -EINVAL;
+        }
+        if (strchr(preset, '/') != NULL || strchr(preset, '\\') != NULL ||
+            strstr(preset, "..") != NULL || ctrl_bridge_has_wmfw_ci(preset)) {
+            return -EACCES;
+        }
+        const char *fmt = (lut_format && lut_format[0]) ? lut_format : "cube";
+        if (strcmp(fmt, "cube") != 0 && strcmp(fmt, "raw") != 0) return -EINVAL;
+        n = snprintf(req, sizeof(req), "action=enable\npreset=%s\nformat=%s\n", preset, fmt);
+    } else if (strcmp(action, "rollback") == 0 || strcmp(action, "status") == 0) {
+        if ((preset && preset[0]) || (lut_format && lut_format[0])) return -EINVAL;
+        n = snprintf(req, sizeof(req), "action=%s\n", action);
+    } else {
+        return -EACCES;
+    }
+    if (n <= 0 || (size_t)n >= sizeof(req)) return -EMSGSIZE;
+    return ipc_roundtrip(DIJUN_OP_F2F3_LUT_CTL, req, (uint32_t)n, 8000U, json_out, json_cap);
+}
+
+/* ==================== AnCo Plan B (WO-P2-03) Bridge & Security Validators ==================== */
+
+int ctrl_bridge_anco_validate_apk_uri(const char *uri_or_path,
+                                      char *norm_out, size_t norm_cap,
+                                      char *err_out, size_t err_cap) {
+    if (norm_out && norm_cap > 0U) norm_out[0] = '\0';
+    if (err_out && err_cap > 0U) err_out[0] = '\0';
+    if (!uri_or_path || !uri_or_path[0] || !norm_out || norm_cap < 32U) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "APK 路径参数无效");
+        return -EINVAL;
+    }
+    char local_p[1024];
+    int s_rc = sanitize_uri_to_local_path(uri_or_path, local_p, sizeof(local_p));
+    if (s_rc != 0) {
+        if (err_out && err_cap) {
+            if (s_rc == -EACCES) {
+                snprintf(err_out, err_cap, "拒绝包含目录穿越或非法编码的 APK 路径");
+            } else if (s_rc == -ENAMETOOLONG) {
+                snprintf(err_out, err_cap, "APK 路径超长");
+            } else {
+                snprintf(err_out, err_cap, "APK 路径包含非法字符或后缀不合规");
+            }
+        }
+        return s_rc;
+    }
+    int v_rc = anco_validate_apk_path_strict(local_p, err_out, err_cap);
+    if (v_rc != 0) return v_rc;
+    if (strlen(local_p) >= norm_cap) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "规范化 APK 路径超出缓冲区上限");
+        return -ENAMETOOLONG;
+    }
+    snprintf(norm_out, norm_cap, "%s", local_p);
+    return 0;
+}
+
+typedef struct {
+    char *json_buf;
+    size_t json_len;
+    const char *state; /* "ok" | "absent" | "invalid" | "symlink" | "oversized" | "denied" */
+    long long mtime_ms;
+    int need_ipc;
+} anco_json_read_t;
+
+static void anco_read_vendor_json_ro(const char *vendor_dir, const char *filename,
+                                     anco_json_read_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->state = "absent";
+    if (!vendor_dir || !vendor_dir[0] || !filename || !filename[0]) return;
+
+    int dfd = open(vendor_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        if (errno == EACCES || errno == EPERM) {
+            out->state = "denied";
+            out->need_ipc = 1;
+        } else if (errno == ELOOP) {
+            out->state = "symlink";
+        }
+        return;
+    }
+    int fd = openat(dfd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int oerr = (fd < 0) ? errno : 0;
+    close(dfd);
+    if (fd < 0) {
+        if (oerr == EACCES || oerr == EPERM) {
+            out->state = "denied";
+            out->need_ipc = 1;
+        } else if (oerr == ELOOP) {
+            out->state = "symlink";
+        } else if (oerr != ENOENT) {
+            out->state = "invalid";
+        }
+        return;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        out->state = "invalid";
+        return;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)ANCO_PLANB_MAX_STATUS_BYTES) {
+        close(fd);
+        out->state = "oversized";
+        return;
+    }
+
+    char *buf = (char *)malloc((size_t)ANCO_PLANB_MAX_STATUS_BYTES + 2U);
+    if (!buf) {
+        close(fd);
+        out->state = "invalid";
+        return;
+    }
+    size_t got = 0U;
+    int oversized = 0;
+    for (;;) {
+        if (got >= ANCO_PLANB_MAX_STATUS_BYTES) {
+            char extra = 0;
+            ssize_t er = read(fd, &extra, 1U);
+            if (er > 0) oversized = 1;
+            break;
+        }
+        ssize_t r = read(fd, buf + got, ANCO_PLANB_MAX_STATUS_BYTES - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            out->state = "invalid";
+            return;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    buf[got] = '\0';
+
+    if (oversized) {
+        free(buf);
+        out->state = "oversized";
+        return;
+    }
+    if (!anco_is_valid_json_object_bounded(buf, got)) {
+        free(buf);
+        out->state = "invalid";
+        return;
+    }
+    out->mtime_ms = (long long)st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000;
+    out->json_buf = buf;
+    out->json_len = got;
+    out->state = "ok";
+}
+
+int ctrl_bridge_anco_get_status(char *json_out, size_t json_cap) {
+    if (!json_out || json_cap < 256U) return -EINVAL;
+
+    char vdir[256];
+    char af_buf[256];
+    uint32_t auto_freeze = 1U;
+    pthread_mutex_lock(&g_ctrl_mtx);
+    snprintf(vdir, sizeof(vdir), "%s", g_vendor_dir);
+    read_conf_ro_locked("anco_freeze.conf", af_buf, sizeof(af_buf));
+    auto_freeze = clamp_u32(parse_kv_u32(af_buf, "anco_auto_freeze", 1U), 0U, 1U);
+    pthread_mutex_unlock(&g_ctrl_mtx);
+
+    anco_json_read_t nat_r, frz_r, gms_r;
+    anco_read_vendor_json_ro(vdir, "anco_native_status.json", &nat_r);
+    anco_read_vendor_json_ro(vdir, "anco_freezer_status.json", &frz_r);
+    anco_read_vendor_json_ro(vdir, "anco_gms_overlay_status.json", &gms_r);
+
+    if (nat_r.need_ipc || frz_r.need_ipc || gms_r.need_ipc) {
+        free(nat_r.json_buf);
+        free(frz_r.json_buf);
+        free(gms_r.json_buf);
+        const char *req = "action=status\n";
+        int irc = ipc_roundtrip_on_ex(1, DIJUN_OP_ANCO_CTL, req, (uint32_t)strlen(req),
+                                      8000U, 0, json_out, json_cap);
+        if (irc == 0) return 0;
+        int fn = snprintf(json_out, json_cap,
+                          "{\"ok\":true,\"source\":\"direct_denied\",\"autoFreeze\":%s,"
+                          "\"nativeStatusState\":\"denied\",\"freezerStatusState\":\"denied\","
+                          "\"gmsOverlayStatusState\":\"denied\","
+                          "\"nativeStatus\":null,\"freezerStatus\":null,\"gmsOverlayStatus\":null}",
+                          auto_freeze ? "true" : "false");
+        return (fn > 0 && (size_t)fn < json_cap) ? 0 : -ENOSPC;
+    }
+
+    const char *nat_json = (nat_r.json_buf && nat_r.json_len > 0U) ? nat_r.json_buf : "null";
+    const char *frz_json = (frz_r.json_buf && frz_r.json_len > 0U) ? frz_r.json_buf : "null";
+    const char *gms_json = (gms_r.json_buf && gms_r.json_len > 0U) ? gms_r.json_buf : "null";
+    int n = snprintf(json_out, json_cap,
+                     "{\"ok\":true,\"source\":\"direct\",\"autoFreeze\":%s,"
+                     "\"nativeStatusMtimeMs\":%lld,\"nativeStatusState\":\"%s\",\"freezerStatusState\":\"%s\","
+                     "\"gmsOverlayStatusState\":\"%s\","
+                     "\"nativeStatus\":%s,\"freezerStatus\":%s,\"gmsOverlayStatus\":%s}",
+                     auto_freeze ? "true" : "false",
+                     nat_r.mtime_ms, nat_r.state, frz_r.state, gms_r.state,
+                     nat_json, frz_json, gms_json);
+    free(nat_r.json_buf);
+    free(frz_r.json_buf);
+    free(gms_r.json_buf);
+    if (n <= 0 || (size_t)n >= json_cap) {
+        format_err_json(json_out, json_cap, -ENOSPC, "容器状态 JSON 超过输出缓冲上限");
+        return -ENOSPC;
+    }
+    return 0;
+}
+
+static int anco_parse_epoch_arg(const char *arg, unsigned long long *out_epoch) {
+    if (!arg || !out_epoch || strncmp(arg, "epoch=", 6U) != 0) return -EINVAL;
+    const char *p = arg + 6U;
+    size_t len = strlen(p);
+    if (len == 0U || len > 18U) return -EINVAL;
+    unsigned long long val = 0ULL;
+    for (size_t i = 0U; i < len; ++i) {
+        if (p[i] < '0' || p[i] > '9') return -EINVAL;
+        val = val * 10ULL + (unsigned long long)(p[i] - '0');
+    }
+    if (val == 0ULL) return -EINVAL;
+    *out_epoch = val;
+    return 0;
+}
+
+int ctrl_bridge_anco_ctl(const char *action, const char *arg,
+                         char *json_out, size_t json_cap) {
+    if (!json_out || json_cap < 128U) return -EINVAL;
+    if (!action || !action[0]) {
+        format_err_json(json_out, json_cap, -EINVAL, "安卓容器操作类型为空");
+        return -EINVAL;
+    }
+
+    char req[512];
+    int n = 0;
+    uint32_t timeout_ms = 10000U;
+
+    if (strcmp(action, "enable") == 0 || strcmp(action, "disable") == 0) {
+        if (arg && arg[0]) {
+            unsigned long long ep = 0ULL;
+            if (anco_parse_epoch_arg(arg, &ep) != 0) {
+                format_err_json(json_out, json_cap, -EINVAL, "非法的容器启停代次参数");
+                return -EINVAL;
+            }
+            n = snprintf(req, sizeof(req), "action=%s\nepoch=%llu\n", action, ep);
+        } else {
+            n = snprintf(req, sizeof(req), "action=%s\n", action);
+        }
+    } else if (strcmp(action, "status") == 0 ||
+        strcmp(action, "mitee_pay_enable") == 0 ||
+        strcmp(action, "mitee_pay_disable") == 0 || strcmp(action, "freeze") == 0 ||
+        strcmp(action, "thaw") == 0 || strcmp(action, "list_apks") == 0 ||
+        strcmp(action, "gms_off") == 0 || strcmp(action, "gms_microg") == 0 ||
+        strcmp(action, "gms_gms") == 0 || strcmp(action, "gms_rollback") == 0 ||
+        strcmp(action, "gms_probe") == 0) {
+        if (arg && arg[0]) {
+            format_err_json(json_out, json_cap, -EINVAL, "该安卓方案操作不接受额外参数");
+            return -EINVAL;
+        }
+        n = snprintf(req, sizeof(req), "action=%s\n", action);
+        if (strncmp(action, "gms_", 4U) == 0) {
+            timeout_ms = 15000U;
+        }
+    } else if (strcmp(action, "restart") == 0) {
+        if (arg && arg[0]) {
+            format_err_json(json_out, json_cap, -EINVAL, "重启操作不接受额外参数");
+            return -EINVAL;
+        }
+        n = snprintf(req, sizeof(req), "action=restart\n");
+        timeout_ms = 35000U;
+    } else if (strcmp(action, "uninstall") == 0) {
+        char verr[160] = "";
+        int vrc = anco_validate_android_pkg_name(arg, verr, sizeof(verr));
+        if (vrc != 0) {
+            set_last_error(verr);
+            format_err_json(json_out, json_cap, vrc, verr);
+            return vrc;
+        }
+        n = snprintf(req, sizeof(req), "action=uninstall\npkg=%s\n", arg);
+        timeout_ms = 35000U;
+    } else {
+        format_err_json(json_out, json_cap, -EACCES, "未知或未授权的安卓容器控制指令");
+        return -EACCES;
+    }
+
+    if (n <= 0 || (size_t)n >= sizeof(req)) {
+        format_err_json(json_out, json_cap, -EMSGSIZE, "容器控制请求报文超长");
+        return -EMSGSIZE;
+    }
+    return ipc_roundtrip(DIJUN_OP_ANCO_CTL, req, (uint32_t)n, timeout_ms, json_out, json_cap);
+}
+
+/* Only consume exact installer tokens before the free-form warning. */
+static int install_flag(const char *msg, const char *key, int pair) {
+    int value = -1;
+    size_t k = strlen(key);
+    while (*msg) {
+        msg += strspn(msg, " \r\n\t");
+        size_t n = strcspn(msg, " \r\n\t");
+        if (!n || !strncmp(msg, "warn=", 5)) break;
+        if (n > k && !memcmp(msg,key,k) && msg[k] == '=') {
+            const char *p = msg+k+1;
+            if (value >= 0 || n != k+(pair ? 4U : 2U) || (*p != '0' && *p != '1') ||
+                (pair && (p[1] != '/' || (p[2] != '0' && p[2] != '1')))) return -2;
+            value = *p-'0';
+        }
+        msg += n;
+    }
+    return value;
+}
+
+int ctrl_bridge_anco_install_apk(const char *apk_uri_or_path,
+                                 char *json_out, size_t json_cap) {
+    if (!json_out || json_cap < 128U) return -EINVAL;
+    char norm_p[1024];
+    char verr[192] = "";
+    int vrc = ctrl_bridge_anco_validate_apk_uri(apk_uri_or_path, norm_p, sizeof(norm_p),
+                                                verr, sizeof(verr));
+    if (vrc != 0) {
+        set_last_error(verr);
+        format_err_json(json_out, json_cap, vrc, verr);
+        return vrc;
+    }
+
+    /* Pre-check local APK magic & EOCD when readable in sandbox;
+     * strictly Fail-Closed on symlink (-ELOOP) or corrupted ZIP/APK (-EBADMSG).
+     * Only EACCES/EPERM/ENOENT defers file-open to privileged dijun_ctrl_agent. */
+    int fd = open(norm_p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+        int mrc = anco_verify_zip_apk_magic_fd(fd, 1, verr, sizeof(verr));
+        close(fd);
+        if (mrc != 0) {
+            set_last_error(verr);
+            format_err_json(json_out, json_cap, mrc, verr);
+            return mrc;
+        }
+    } else if (errno == ELOOP) {
+        snprintf(verr, sizeof(verr), "拒绝符号链接 APK 安装包");
+        set_last_error(verr);
+        format_err_json(json_out, json_cap, -ELOOP, verr);
+        return -ELOOP;
+    } else if (errno != EACCES && errno != EPERM && errno != ENOENT) {
+        int e = -errno;
+        snprintf(verr, sizeof(verr), "APK 文件无法打开校验 (rc=%d)", e);
+        set_last_error(verr);
+        format_err_json(json_out, json_cap, e, verr);
+        return e;
+    }
+
+    char msg[512] = "";
+    int irc = ctrl_bridge_dispatch_package_install(norm_p, msg, sizeof(msg));
+    int not_running = (irc == -ENODEV || strstr(msg, "CONTAINER_NOT_RUNNING") != NULL) ? 1 : 0;
+    int no_space = (irc == -ENOSPC || strstr(msg, "INSUFFICIENT_SPACE") != NULL) ? 1 : 0;
+
+    /* P1-22: Parse honest sub-status tokens emitted by dijun_pkg_direct_install;
+     * NEVER fabricate freezer/lease/PMS/BMS/cleanup/record success when unconfirmed,
+     * and NEVER infer pmsInstalled from pm_invocations. */
+    const char *receipt = strstr(msg, "INSTALL_OK ");
+    int has_detail = receipt && (receipt == msg || receipt[-1] == ' ' || receipt[-1] == '\n');
+    const char *tokens = has_detail ? receipt : msg;
+    int unfrozen = install_flag(tokens,"unfrozen",0) == 1;
+    int explicit_lease = install_flag(tokens,"freezer_lease",0);
+    int summary_lease = install_flag(tokens,"lease",1);
+    int conflict = explicit_lease == -2 || summary_lease == -2 ||
+        (explicit_lease >= 0 && summary_lease >= 0 && explicit_lease != summary_lease);
+    int freezer_lease = !conflict && (explicit_lease == 1 || summary_lease == 1);
+    int cont_run = install_flag(tokens,"container_running",0) == 1;
+    int pms_ok = has_detail && install_flag(tokens,"pms",0) == 1;
+    int rec_ok = install_flag(tokens,"rec_written",0) == 1;
+    int clean_ok = install_flag(tokens,"cleaned",0) == 1;
+    int sa_synced = install_flag(tokens,"sa66816",0) == 1;
+    int has_warn = install_flag(tokens,"warnings",0) == 1;
+    if (conflict) {
+        irc = -EBADMSG;
+        set_last_error("安装回执的冷冻租约字段无效或冲突");
+    }
+    char bms_state[32] = "pending_bms_sync";
+    const char *bp = strstr(msg, " bms_sync=");
+    if (bp) {
+        bp += 10;
+        size_t bi = 0U;
+        while (bp[bi] != '\0' && bp[bi] != ' ' && bp[bi] != '\t' &&
+               bp[bi] != '\r' && bp[bi] != '\n' && bi + 1U < sizeof(bms_state)) {
+            bms_state[bi] = bp[bi];
+            bi++;
+        }
+        bms_state[bi] = '\0';
+        if (!bms_state[0]) snprintf(bms_state, sizeof(bms_state), "pending_bms_sync");
+    } else if (sa_synced) {
+        snprintf(bms_state, sizeof(bms_state), "verified_synced");
+    }
+    char warn_str[192] = "";
+    const char *wp = strstr(msg, " warn=");
+    if (wp) {
+        wp += 6;
+        size_t wi = 0U;
+        while (wp[wi] != '\0' && wp[wi] != '\r' && wp[wi] != '\n' && wi + 1U < sizeof(warn_str)) {
+            if (wp[wi] == ':' && wp[wi + 1U] == ' ') break;
+            warn_str[wi] = wp[wi];
+            wi++;
+        }
+        while (wi > 0U && (warn_str[wi - 1U] == ' ' || warn_str[wi - 1U] == '\t')) {
+            wi--;
+        }
+        warn_str[wi] = '\0';
+    }
+
+    if (irc == 0 && (!has_detail || !pms_ok)) {
+        irc = -EBADMSG;
+    }
+
+    char esc_msg[768], esc_path[512], esc_bms[64], esc_warn[384];
+    const char *fallback_msg = (irc == 0)
+        ? "容器内 PMS 安装完成，宿主 BMS 桌面同步状态待核验 (pending_bms_sync)"
+        : (not_running
+               ? "安卓方案容器未启动，请先开启容器后再安装 APK"
+               : (no_space
+                      ? "存储空间不足，已拒绝暂存并终止 APK 安装 (ENOSPC)"
+                      : (irc == -EBADMSG
+                             ? "APK 安装缺少有效的容器 PMS 成功结构化回执 (Fail-Closed)"
+                             : "APK 安装失败")));
+    json_escape_local(msg[0] ? msg : fallback_msg, esc_msg, sizeof(esc_msg));
+    json_escape_local(norm_p, esc_path, sizeof(esc_path));
+    json_escape_local(bms_state, esc_bms, sizeof(esc_bms));
+    json_escape_local(warn_str, esc_warn, sizeof(esc_warn));
+
+    int n = 0;
+    if (irc == 0) {
+        n = snprintf(
+            json_out, json_cap,
+            "{\"ok\":true,\"code\":0,\"path\":\"%s\",\"message\":\"%s\","
+            "\"installDetail\":{"
+            "\"freezerUnfrozen\":%s,\"freezerLeaseAcquired\":%s,\"containerRunning\":%s,\"pmsInstalled\":%s,"
+            "\"installedRecordWritten\":%s,\"stagingCleaned\":%s,"
+            "\"bmsSyncState\":\"%s\",\"sa66816Synced\":%s,\"hasWarnings\":%s,\"cleanupError\":\"%s\"}}",
+            esc_path, esc_msg,
+            unfrozen ? "true" : "false",
+            freezer_lease ? "true" : "false",
+            cont_run ? "true" : "false",
+            pms_ok ? "true" : "false",
+            rec_ok ? "true" : "false",
+            clean_ok ? "true" : "false",
+            esc_bms,
+            sa_synced ? "true" : "false",
+            has_warn ? "true" : "false",
+            esc_warn);
+    } else {
+        int out_code = not_running ? -ENODEV : (no_space ? -ENOSPC : irc);
+        const char *ecode = not_running ? "CONTAINER_NOT_RUNNING"
+                                        : (no_space ? "INSUFFICIENT_SPACE"
+                                                    : (irc == -EBADMSG ? "PMS_INSTALL_UNCONFIRMED" : "INSTALL_FAILED"));
+        n = snprintf(
+            json_out, json_cap,
+            "{\"ok\":false,\"code\":%d,\"errorCode\":\"%s\",\"containerNotRunning\":%s,"
+            "\"path\":\"%s\",\"message\":\"%s\","
+            "\"installDetail\":{"
+            "\"freezerUnfrozen\":%s,\"freezerLeaseAcquired\":%s,\"containerRunning\":%s,\"pmsInstalled\":false,"
+            "\"installedRecordWritten\":false,\"stagingCleaned\":%s,"
+            "\"bmsSyncState\":\"not_started\",\"sa66816Synced\":false,\"hasWarnings\":%s,\"cleanupError\":\"%s\"}}",
+            out_code,
+            ecode,
+            not_running ? "true" : "false",
+            esc_path, esc_msg,
+            unfrozen ? "true" : "false",
+            freezer_lease ? "true" : "false",
+            cont_run ? "true" : "false",
+            clean_ok ? "true" : "false",
+            (has_warn || !clean_ok || warn_str[0]) ? "true" : "false",
+            esc_warn);
+    }
+    if (n <= 0 || (size_t)n >= json_cap) {
+        format_err_json(json_out, json_cap, irc ? irc : -ENOSPC, "安装回执序列化溢出");
+        return irc ? irc : -ENOSPC;
+    }
+    return irc;
+}
+
+int ctrl_bridge_anco_uninstall_apk(const char *pkg_name,
+                                   char *json_out, size_t json_cap) {
+    return ctrl_bridge_anco_ctl("uninstall", pkg_name, json_out, json_cap);
+}
+
+int ctrl_bridge_anco_list_apks(char *json_out, size_t json_cap) {
+    return ctrl_bridge_anco_ctl("list_apks", NULL, json_out, json_cap);
+}
+
 
 int ctrl_bridge_log_ping(char *json_out, size_t json_cap) {
     if (!json_out || json_cap < 64U) return -EINVAL;
@@ -1206,7 +1947,6 @@ int ctrl_bridge_log_estimate(const char *tier, char *json_out, size_t json_cap) 
 
 int ctrl_bridge_log_export(const char *tier, char *json_out, size_t json_cap) {
     if (!tier || !tier[0] || !json_out || json_cap < 256U) return -EINVAL;
-    /* Full tier may sanitize & compress many MB; allow up to 120s over async worker */
     return ipc_roundtrip(DIJUN_OP_EXPORT_LOGS, tier, (uint32_t)strlen(tier),
                          120000U, json_out, json_cap);
 }
@@ -1232,7 +1972,7 @@ int ctrl_bridge_log_cancel_record(char *json_out, size_t json_cap) {
 }
 
 int ctrl_bridge_state_to_json(char *json_out, size_t json_cap) {
-    if (!json_out || json_cap < 768U) return -EINVAL;
+    if (!json_out || json_cap < 1024U) return -EINVAL;
     dijun_control_state_t st;
     (void)ctrl_bridge_load_state(&st);
 
@@ -1240,36 +1980,40 @@ int ctrl_bridge_state_to_json(char *json_out, size_t json_cap) {
     for (uint32_t i = 0U; i < CTRL_PURITY_MOD_COUNT; ++i) {
         if (st.purity_flags[i]) pmask |= (1U << i);
     }
+    char gb_esc[192];
+    json_escape_local(st.game_bridge_bundle[0] ? st.game_bridge_bundle : "none", gb_esc, sizeof(gb_esc));
 
     int n = snprintf(
         json_out, json_cap,
         "{"
-        "\"perfMode\":%u,\"refreshMode\":%u,\"gpuMode\":%u,"
-        "\"aod5s\":%s,\"forceAodOff\":%s,\"dt2w\":%s,"
-        "\"gameTouch\":%s,\"edgeLevel\":%u,"
-        "\"chargeLimit\":%u,\"bypass80\":%s,\"ppsUnlock\":%s,\"powerCapW\":%u,"
+        "\"chargeLimit\":%u,\"bypass80\":%s,\"normalBypassEnable\":%s,"
+        "\"gameBypassEnable\":%s,\"gameBypassSocMin\":%u,"
+        "\"ppsUnlock\":%s,\"powerCapW\":%u,"
         "\"nightGuard\":%s,\"reverse10w\":%s,"
         "\"battPct\":%u,\"battTempDeciC\":%d,\"battHealthPct\":%u,"
         "\"guardOnline\":%s,\"bypassArmedLive\":%s,\"bypassActiveLive\":%s,"
         "\"chargeEnableLive\":%s,\"smartChgHex\":\"0x%08x\","
         "\"hapPreset\":%u,\"tapPct\":%u,\"kbdPct\":%u,\"ringPct\":%u,"
         "\"clabDms\":%u,\"f0TrimHz\":%d,"
-        "\"vocal200\":%s,\"spatialAudio\":%s,\"usbDacBp\":%s,"
-        "\"torchGear\":%u,\"torchMa\":%u,"
-        "\"fpBlind\":%s,\"stealthOn\":%s,\"purityMask\":%u,"
-        "\"hotspotBand\":%u,\"callerId\":%s,\"callRec\":%s,"
-        "\"offlineNlp\":%s,\"esimWakeSeq\":%u,"
-        "\"ancoFreeze\":%s,\"emergSwap\":%s,\"wirelessCast\":%s,\"usbEjectSeq\":%u,"
-        "\"usbHdc\":%s,\"wirelessDebug\":%s,\"usbNcm\":%s,\"rebootTarget\":%u"
+        "\"usbDacBp\":%s,\"spatial_dapDax3Profile\":%u,\"spatial_dapDax3DspProfile\":%d,\"a2hSync\":%s,"
+        "\"btSpatialAudioEnable\":%s,\"btHeadTrackerEnable\":%s,\"btHeadTrackerRecenterSeq\":%u,"
+        "\"audioBackendConfirmed\":%s,\"audioBackendSpatialDapDax3Profile\":%d,"
+        "\"audioBackendBtSpatialEnable\":%s,\"audioBackendBtHeadTrackerEnable\":%s,"
+        "\"audioBackendBtRecenterSeq\":%u,"
+        "\"edgeLevel\":%u,\"wetTouch\":%s,\"gloveFilm\":%s,"
+        "\"purityMask\":%u,\"offlineNlp\":%s,\"legacyGnssNlpOrphan\":%s,"
+        "\"ancoEnabled\":%s,\"gmsOverlayRo\":%s,\"ancoHwAccel\":%s,"
+        "\"powerMenuAdvanced\":false,\"physicalPowerKeyStock\":true,"
+        "\"torchLevel\":%u,\"torchCct\":%u,\"torchMa\":%u,"
+        "\"torchDualCctVerified\":%s,\"torchThermalState\":%u,"
+        "\"gameBridgeActive\":%s,\"gameBridgeBundle\":\"%s\",\"gameBridgeRateHz\":%u,"
+        "\"rebootTarget\":%u"
         "}",
-        st.perf_mode, st.refresh_mode, st.gpu_mode,
-        st.aod_5s_enabled ? "true" : "false",
-        st.force_aod_off ? "true" : "false",
-        st.double_tap_wake ? "true" : "false",
-        st.game_touch_boost ? "true" : "false",
-        st.edge_reject_level,
         st.charge_limit_pct,
-        st.bypass_80_enabled ? "true" : "false",
+        st.normal_bypass_enable ? "true" : "false",
+        st.normal_bypass_enable ? "true" : "false",
+        st.game_bypass_enable ? "true" : "false",
+        st.game_bypass_soc_min,
         st.pps_full_unlock ? "true" : "false",
         st.power_cap_w,
         st.night_temp_guard ? "true" : "false",
@@ -1282,25 +2026,31 @@ int ctrl_bridge_state_to_json(char *json_out, size_t json_cap) {
         st.smart_chg_hex_live,
         st.haptics_preset, st.haptics_tap_pct, st.haptics_kbd_pct, st.haptics_ring_pct,
         st.clab_braking_dms, (int)st.f0_trim_hz,
-        st.dual_spk_vocal_200 ? "true" : "false",
-        st.spatial_audio_on ? "true" : "false",
         st.usb_dac_bitperfect ? "true" : "false",
-        st.torch_gear, st.torch_current_ma,
-        st.fp_blind_unlock ? "true" : "false",
-        st.dual_stealth_on ? "true" : "false",
+        st.spatial_dap_dax3_profile, (int)st.spatial_dap_dax3_dsp_profile,
+        st.a2h_sync_enabled ? "true" : "false",
+        st.bt_spatial_audio_enable ? "true" : "false",
+        st.bt_head_tracker_enable ? "true" : "false",
+        st.bt_head_tracker_recenter_seq,
+        st.audio_backend_confirmed ? "true" : "false",
+        (int)st.audio_backend_spatial_dap_profile,
+        st.audio_backend_bt_spatial ? "true" : "false",
+        st.audio_backend_bt_head_tracker ? "true" : "false",
+        st.audio_backend_bt_recenter_seq,
+        st.edge_reject_level,
+        st.wet_touch_enabled ? "true" : "false",
+        st.glove_film_enabled ? "true" : "false",
         pmask,
-        st.hotspot_band,
-        st.offline_caller_id ? "true" : "false",
-        st.silent_call_rec ? "true" : "false",
         st.offline_nlp_on ? "true" : "false",
-        st.esim_wake_seq,
-        st.anco_auto_freeze ? "true" : "false",
-        st.emergency_flash_swap ? "true" : "false",
-        st.wireless_cast_enabled ? "true" : "false",
-        st.usb_eject_seq,
-        st.usb_hdc_enabled ? "true" : "false",
-        st.wireless_debug_on ? "true" : "false",
-        st.usb_ncm_tether ? "true" : "false",
+        st.legacy_gnss_nlp_orphan ? "true" : "false",
+        st.anco_enabled ? "true" : "false",
+        st.gms_overlay_ro ? "true" : "false",
+        st.anco_hw_accel ? "true" : "false",
+        st.torch_level, st.torch_cct, st.torch_current_ma,
+        st.torch_dual_cct_verified ? "true" : "false",
+        st.torch_thermal_state,
+        st.game_bridge_active ? "true" : "false",
+        gb_esc, st.game_bridge_rate_hz,
         st.last_reboot_target);
     return (n > 0 && (size_t)n < json_cap) ? 0 : -ENOSPC;
 }

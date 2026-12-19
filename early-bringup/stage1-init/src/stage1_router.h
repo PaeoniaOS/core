@@ -84,6 +84,11 @@ int stage1_decide_route(const char *misc_path, int volup_pressed,
                         int usb_attached,
                         stage1_route_plan_t *out_plan);
 
+/* Verify unpacked recovery /init type (regular file or in-root symlink), non-empty,
+ * executable permission bits, and ELF/shebang header before root switch. */
+int stage1_verify_recovery_init(const char *dest_root_dir,
+                                char *err_buf, size_t err_cap);
+
 /* Unpack ANDROID! v4 (kernel_size=0, LZ4-legacy 02214c18, newc cpio) recovery_b image */
 int stage1_unpack_recovery_bootimg(const char *recovery_img_path,
                                    const char *dest_root_dir,

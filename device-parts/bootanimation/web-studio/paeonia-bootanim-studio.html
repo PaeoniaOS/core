@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Zero-CDN flat 3-color peony 120Hz OLED preview studio for PaeoniaOS (zero bundled fonts) -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PaeoniaOS 120Hz OLED Bootanimation Studio</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #000000;
+      color: #EEEEEE;
+      font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', sans-serif;
+      overflow: hidden;
+      height: 100vh;
+      width: 100vw;
+    }
+    #stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      background: #000000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #lockup {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: clamp(14px, 2.2vw, 32px);
+      will-change: transform, opacity, filter;
+    }
+    #peony-wrap {
+      width: clamp(92px, 14vw, 180px);
+      height: clamp(92px, 14vw, 180px);
+      flex-shrink: 0;
+      will-change: transform, opacity;
+      transform-origin: center center;
+    }
+    #peony-wrap svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    #wordmark {
+      display: flex;
+      align-items: baseline;
+      color: #EEEEEE;
+      font-size: clamp(32px, 5.8vw, 76px);
+      font-weight: 500;
+      letter-spacing: -0.02em;
+      line-height: 1;
+      pointer-events: none;
+      user-select: none;
+      white-space: nowrap;
+      will-change: opacity, transform;
+    }
+    #wordmark span {
+      display: inline-block;
+      will-change: opacity, transform, filter;
+    }
+    #hud {
+      position: fixed;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 12px;
+      backdrop-filter: blur(8px);
+      z-index: 10;
+    }
+    button {
+      background: rgba(255, 255, 255, 0.10);
+      color: #FFFFFF;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      border-radius: 999px;
+      padding: 4px 10px;
+      cursor: pointer;
+      font-size: 12px;
+      font-family: inherit;
+    }
+    button:hover {
+      background: #D62846;
+      border-color: #D62846;
+    }
+    #phase {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      opacity: 0.88;
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <div id="lockup">
+      <div id="peony-wrap" aria-label="PaeoniaOS Peony Emblem">
+        <svg id="peony" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+          <path class="petal-main" d="M 184.32 485.14 C 175.78 495.9 166.33 506.2 161.75 519.72 C 148.66 558.4 169.67 595.28 198.2 620.42 C 226.55 645.4 262.85 661.65 299.11 671.29 C 332.67 680.2 367.19 684.19 399.79 696.7 C 425.48 706.56 448.08 721.61 472.22 734.07 C 462.02 712.42 450.21 691.68 441.45 669.23 C 422.45 620.48 412.68 564.16 423.21 512.35 C 432.54 466.47 465.02 425.47 515.26 425.38 C 523.93 425.37 532.59 426.56 540.87 429.14 C 560.91 435.41 574.1 448.48 588.62 462.42 C 587.44 448.9 584.57 436.53 578.81 424.1 C 573.99 413.72 567.68 404.43 559.69 396.23 C 511.13 346.4 430.17 356.77 384 403.87 C 341.87 446.84 329.67 514.08 339.61 571.78 C 343.37 593.68 351.99 613.55 358.15 634.51 C 341.75 620.2 328.45 602.14 316.96 583.62 C 288.38 537.56 271.9 484.94 268.43 430.87 C 266.88 406.75 269.19 383.11 270.69 359.13 C 225.35 353.36 176.67 380.72 171.57 429.42 C 169.48 449.3 176.1 467.43 184.32 485.14 Z" fill="#D62846"/>
+          <path class="petal-main" d="M 464.12 230.37 C 448.46 224.48 433.56 218.07 416.39 217.64 C 373.34 216.57 340.73 248.35 322.18 284.32 C 288.43 349.77 285.2 437.47 309.7 506.4 C 315.05 487.73 317.43 467.81 324.55 449.25 C 340.51 407.65 370.66 370.79 411.36 351.4 C 423.98 345.39 437.43 340.91 451.21 338.54 C 458.66 337.27 467.92 338.2 474.91 335.48 C 480.17 333.43 485.04 328.48 489.83 325.46 C 499.45 319.4 509.69 314.54 520.42 310.79 C 555.07 298.69 594.17 299.58 627.68 314.94 C 641 321.05 652.51 330.08 664.45 338.2 C 663.33 325.66 660.58 313.46 656.75 301.35 C 639 245.22 594.57 180.12 527.06 191.08 C 517.19 192.68 507.58 195.87 498.76 200.59 C 484.96 207.99 474.42 218.81 464.12 230.37 Z" fill="#D62846"/>
+          <path class="petal-main" d="M 465.72 652.7 C 468.52 670.64 478.32 688.86 487.15 705.16 C 513.04 752.92 553.8 799.49 604.27 821.81 C 642.48 838.72 691.65 838.15 719.33 802.6 C 727.8 791.72 732.26 779.74 736.19 766.69 C 754.74 764.06 772.77 762.53 789.47 752.56 C 796.33 748.46 802.51 743.21 807.86 737.28 C 840.11 701.45 830.35 652.52 806.88 615.13 C 795.52 620.94 785.03 629.52 773.93 636.61 C 758.2 646.67 741.74 655.53 724.57 662.9 C 664.24 688.78 593.14 699.25 529.03 681.68 C 505.95 675.35 486.11 664.88 465.72 652.7 Z" fill="#D62846"/>
+          <path class="petal-main" d="M 683.8 291.26 C 685.64 309.82 691.72 328.63 693.49 347.74 C 694.23 355.72 694.63 363.71 694.61 371.71 C 694.6 375.97 693.41 381.58 694.6 385.69 C 696.62 392.67 704.33 399.06 708.37 405.12 C 715.35 415.6 721 427.23 725.56 438.95 C 746.93 493.91 739 558.61 705.08 606.88 C 691.81 625.77 675.22 640.53 657.44 654.99 C 677.67 653.84 698.78 645.41 717.52 636.95 C 767.55 614.39 816.18 578.68 845.41 531.49 C 867.23 496.26 875.69 449.8 845.66 416.45 C 836.93 406.76 826.29 400.65 814.96 394.51 C 816.73 377.21 819.55 360.47 814.54 343.21 C 812.32 335.55 808.98 328.14 804.63 321.44 C 778.12 280.58 725.96 279.06 683.8 291.26 Z" fill="#D62846"/>
+          <path class="petal-main" d="M 697 444.33 C 691.08 465.71 685.79 486.5 674.34 505.92 C 650.19 546.89 608.37 578.81 562.76 591.92 C 537.91 599.06 510.49 600.56 486.11 590.92 C 470.58 584.79 459.31 574.75 447.12 563.81 C 448.35 573.87 450.83 582.84 455.07 592.24 C 480.11 647.64 543.73 669.56 600.17 652.81 C 683.13 628.19 738.66 524.46 697 444.33 Z" fill="#D62846"/>
+          <path class="petal-blush" d="M 520.27 342.07 C 531.63 346.27 542.77 350.2 553.05 356.75 C 595.35 383.67 620.18 429.84 616.53 480.28 C 614.79 504.18 605.54 524.85 596.78 546.53 C 645 518.53 680.65 458.19 667.33 401.48 C 655.68 351.94 607.72 325.8 559.01 330.17 C 548.24 331.14 531.14 332.46 522.29 339.38 C 521.41 340.07 521.19 341.44 520.27 342.07 Z" fill="#F38FA3"/>
+          <path class="petal-leaf" d="M 210.22 713.06 C 223.05 724.57 236.39 735.63 249.07 747.4 C 270.15 766.95 290.71 786.77 315.33 801.93 C 360.74 829.88 414.97 838.8 467.25 829.12 C 485.96 825.66 505.27 820.54 521.66 811.23 C 460.52 744.1 372.39 701.68 280.98 703.14 C 257.28 703.52 232.71 705.85 210.22 713.06 Z" fill="#23644C"/>
+        </svg>
+      </div>
+      <div id="wordmark" aria-label="PaeoniaOS"></div>
+    </div>
+  </div>
+  <div id="hud">
+    <span id="phase">0.00s | PaeoniaOS | 120Hz</span>
+    <button type="button" onclick="replay()">Replay</button>
+    <button type="button" onclick="cyclePalette()">Palette</button>
+    <button type="button" onclick="toggleSpeed()" id="speed-btn">1.0x</button>
+    <button type="button" onclick="triggerExit()">Exit Fade</button>
+  </div>
+  <script>
+    const lockupEl = document.getElementById('lockup');
+    const peonyWrap = document.getElementById('peony-wrap');
+    const wmEl = document.getElementById('wordmark');
+    const phaseEl = document.getElementById('phase');
+    const speedBtn = document.getElementById('speed-btn');
+    const mainPaths = Array.from(document.querySelectorAll('.petal-main'));
+    const blushPaths = Array.from(document.querySelectorAll('.petal-blush'));
+    const leafPaths = Array.from(document.querySelectorAll('.petal-leaf'));
+    const CHARS = ['P', 'a', 'e', 'o', 'n', 'i', 'a', 'O', 'S'];
+    const spans = CHARS.map(ch => {
+      const s = document.createElement('span');
+      s.textContent = ch;
+      s.style.opacity = '0';
+      wmEl.appendChild(s);
+      return s;
+    });
+    const PALS = [
+      { name: 'Crimson', main: '#D62846', blush: '#F38FA3', leaf: '#23644C', text: '#EEEEEE' },
+      { name: 'Jade',    main: '#23644C', blush: '#52A684', leaf: '#D62846', text: '#EEEEEE' },
+      { name: 'Mono',    main: '#EEEEEE', blush: '#CBD5E1', leaf: '#94A3B8', text: '#FFFFFF' },
+    ];
+    let palIdx = 0, storyT = 0, exitT = -1, lastTs = 0, speed = 1.0;
+
+    const clamp01 = v => Math.max(0, Math.min(1, v));
+    const lerp = (a, b, k) => a + (b - a) * k;
+    const smoother = (a, b, x) => {
+      const u = clamp01((x - a) / (b - a));
+      return u * u * u * (u * (u * 6 - 15) + 10);
+    };
+    const easeOutCubic = v => 1 - Math.pow(1 - clamp01(v), 3);
+
+    function applyPalette(pal) {
+      mainPaths.forEach(p => p.setAttribute('fill', pal.main));
+      blushPaths.forEach(p => p.setAttribute('fill', pal.blush));
+      leafPaths.forEach(p => p.setAttribute('fill', pal.leaf));
+      wmEl.style.color = pal.text;
+    }
+
+    function replay() {
+      storyT = 0;
+      exitT = -1;
+    }
+
+    function cyclePalette() {
+      palIdx = (palIdx + 1) % PALS.length;
+      applyPalette(PALS[palIdx]);
+      replay();
+    }
+
+    function toggleSpeed() {
+      speed = speed === 1.0 ? 0.5 : 1.0;
+      speedBtn.textContent = speed.toFixed(1) + 'x';
+    }
+
+    function triggerExit() {
+      if (storyT < 2.95) storyT = 2.95;
+      exitT = 0;
+    }
+
+    applyPalette(PALS[palIdx]);
+
+    function tick(ts) {
+      if (!lastTs) lastTs = ts;
+      const dt = Math.min(0.05, Math.max(0, (ts - lastTs) * 0.001));
+      lastTs = ts;
+      storyT += dt * speed;
+
+      let exitAlpha = 1.0, exitScale = 1.0, exitBlur = 0.0;
+      if (exitT >= 0) {
+        exitT += dt * speed;
+        const p = smoother(0.0, 0.45, exitT);
+        exitAlpha = Math.pow(1.0 - p, 1.15);
+        if (exitAlpha < 0.003) exitAlpha = 0.0;
+        exitScale = 1.0 - 0.05 * p;
+        exitBlur = 6.0 * p;
+        if (exitT > 0.95) {
+          exitT = -1;
+          storyT = 0;
+        }
+      }
+
+      const bloomP = easeOutCubic(storyT / 1.06);
+      const slideP = smoother(1.06, 1.86, storyT);
+      const inLoop = storyT >= 2.95;
+      let breath = 1.0;
+      if (inLoop) {
+        const pLoop = ((storyT - 2.95) % 3.20) / 3.20;
+        const s = Math.sin(Math.PI * clamp01(pLoop / 0.56));
+        breath = 1.0 + 0.048 * s * s;
+      }
+
+      const gapPx = parseFloat(getComputedStyle(lockupEl).columnGap) || 24;
+      const centerOffset = wmEl.offsetWidth * 0.5 + gapPx * 0.5;
+      const txPeony = lerp(centerOffset, 0, slideP);
+      const scPeony = lerp(0.18, 1.48, bloomP);
+      const scLock = lerp(scPeony, 1.0, slideP) * breath;
+      const rotDeg = lerp(-18, 0, bloomP);
+
+      peonyWrap.style.opacity = (clamp01(storyT / 0.36)).toFixed(4);
+      peonyWrap.style.transform = `translateX(${txPeony.toFixed(2)}px) rotate(${rotDeg.toFixed(2)}deg) scale(${scLock.toFixed(4)})`;
+
+      spans.forEach((sp, i) => {
+        const t0 = 1.66 + i * 0.044;
+        const u = clamp01((storyT - t0) / 0.72);
+        if (u <= 0.001) {
+          sp.style.opacity = '0';
+          return;
+        }
+        const e = easeOutCubic(u);
+        const dx = -(20 + i * 4.5) * (1 - e);
+        const dy = 14 * (1 - e);
+        const blur = 4.0 * Math.pow(1 - e, 1.35);
+        sp.style.opacity = smoother(0.0, 0.40, u).toFixed(4);
+        sp.style.transform = `translate(${dx.toFixed(2)}px, ${dy.toFixed(2)}px) scale(${(0.88 + 0.12 * e).toFixed(4)})`;
+        sp.style.filter = blur > 0.05 ? `blur(${blur.toFixed(2)}px)` : 'none';
+      });
+
+      lockupEl.style.opacity = exitAlpha.toFixed(4);
+      lockupEl.style.transform = `scale(${exitScale.toFixed(4)})`;
+      lockupEl.style.filter = exitBlur > 0.05 ? `blur(${exitBlur.toFixed(2)}px)` : 'none';
+
+      const stage = exitT >= 0 ? 'Exit' : (inLoop ? 'Loop' : (storyT >= 1.66 ? 'Wordmark' : (storyT >= 1.06 ? 'Lockup' : 'Bloom')));
+      phaseEl.textContent = `${storyT.toFixed(2)}s | ${PALS[palIdx].name} | ${stage}`;
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>

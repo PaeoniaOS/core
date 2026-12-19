@@ -26,7 +26,7 @@ typedef int (*dijun_get_peer_cred_fn)(int client_fd, dijun_peer_cred_t *out, voi
 
 typedef struct {
     char     proc_root[256];              /* Default "/proc" */
-    char     allowed_cmdline[128];        /* Default "com.dijun.control" */
+    char     allowed_cmdline[128];        /* Default "org.uniohos.device.services" */
     int      allow_root_uid;              /* Default 1 (uid 0 local diagnostics) */
     int      require_cmdline_for_root;    /* Default 0 */
     int      allow_ohos_app_uid_range;    /* Default 1 (user*200000 + 10000..65535) */

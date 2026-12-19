@@ -1,0 +1,14 @@
+{
+  "bundleName": "org.uniohos.device.services",
+  "pkg_integrity": [
+    "1709834500321156967"
+  ],
+  "allowAppDesktopIconHide": true,
+  "allowAppUsePrivilegeExtension": true,
+  "allowAbilityExcludeFromMissions": true,
+  "allowAppRunWhenDeviceFirstLocked": true,
+  "allowCommonEvent": [
+    "usual.event.gameservice.GAME_STATUS_CHANGE_UNI",
+    "usual.event.gameservice.GAME_STATUS_PROPERTY_CHANGE_UNI"
+  ]
+}
