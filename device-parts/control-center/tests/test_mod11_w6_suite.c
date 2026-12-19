@@ -1100,6 +1100,184 @@ static void test_suite_c6_p4_torch_eio(const char *base_tmp) {
     pthread_mutex_destroy(&mctx.mtx);
 }
 
+/* ==================== Suite C8: PlanC-7B Torch Lock O_RDONLY Fallback & Powered-Here 2ms Retry ==================== */
+static void test_suite_c8_planc7b_torch_lock_and_retry(const char *base_tmp) {
+    char tdir[200], vdir[240], ddir[240], sdir[240], fdir[280], thdir[280];
+    snprintf(tdir, sizeof(tdir), "%s/tc8_planc7b", base_tmp);
+    snprintf(vdir, sizeof(vdir), "%s/v", tdir);
+    snprintf(ddir, sizeof(ddir), "%s/d", tdir);
+    snprintf(sdir, sizeof(sdir), "%s/s", tdir);
+    snprintf(fdir, sizeof(fdir), "%s/kernel/xrisp/xrisp_flash", sdir);
+    snprintf(thdir, sizeof(thdir), "%s/class/thermal/thermal_zone0", sdir);
+    (void)mkdir_p(vdir);
+    (void)mkdir_p(ddir);
+    (void)mkdir_p(fdir);
+    (void)mkdir_p(thdir);
+
+    char curr_p[320], pwr_p[320], en_p[320], type_p[320], temp_p[320];
+    snprintf(curr_p, sizeof(curr_p), "%s/xrisp_flash_torch_curr", fdir);
+    snprintf(pwr_p, sizeof(pwr_p), "%s/xrisp_flash_power", fdir);
+    snprintf(en_p, sizeof(en_p), "%s/xrisp_flash_torch_en", fdir);
+    snprintf(type_p, sizeof(type_p), "%s/type", thdir);
+    snprintf(temp_p, sizeof(temp_p), "%s/temp", thdir);
+    (void)write_str(curr_p, "0\n");
+    (void)write_str(pwr_p, "0\n");
+    (void)write_str(en_p, "1 0 2 0\n");
+    (void)write_str(type_p, "flash_therm\n");
+    (void)write_str(temp_p, "35000\n");
+
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", vdir);
+    snprintf(cfg.default_conf_dir, sizeof(cfg.default_conf_dir), "%s", ddir);
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", sdir);
+
+    dijun_torch_solution_t sol;
+    char err[192] = "";
+
+    /* C8a: Fresh lock creation under umask(0022) uses mode 0664 -> 0644 (cross-UID readable) */
+    char lock_new[260];
+    snprintf(lock_new, sizeof(lock_new), "%s/new_torch.lock", tdir);
+    (void)unlink(lock_new);
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", lock_new);
+    mode_t old_um = umask(0022);
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 120U, 50U, &sol, err, sizeof(err)) == 0,
+          "C8a fresh lock creation torch ON succeeds");
+    (void)umask(old_um);
+    struct stat lst;
+    CHECK(lstat(lock_new, &lst) == 0 && (lst.st_mode & 0777) == 0644,
+          "C8a fresh dijun_torch.lock created with 0644 under umask 0022 (0664 requested)");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0,
+          "C8a fresh lock torch OFF succeeds");
+
+    /* C8b: Pre-existing 0444 read-only regular lock file succeeds via O_RDONLY fallback
+     * and enforces real cross-fd BSD flock mutual exclusion (-ETIMEDOUT while held). */
+    char lock_ro[260];
+    snprintf(lock_ro, sizeof(lock_ro), "%s/ro_torch.lock", tdir);
+    (void)unlink(lock_ro);
+    CHECK(write_str(lock_ro, "") == 0 && chmod(lock_ro, 0444) == 0,
+          "C8b create 0444 read-only regular lock file");
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", lock_ro);
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 160U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.eff_total_ma > 0U,
+          "C8b 0444 read-only regular lock file succeeds via O_RDONLY fallback");
+    int hold_ro = open(lock_ro, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    CHECK(hold_ro >= 0 && flock(hold_ro, LOCK_EX | LOCK_NB) == 0,
+          "C8b acquire external flock on 0444 lock file");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 200U, 50U, &sol, err, sizeof(err)) == -ETIMEDOUT,
+          "C8b O_RDONLY fallback still enforces mutual exclusion (-ETIMEDOUT)");
+    if (hold_ro >= 0) { (void)flock(hold_ro, LOCK_UN); close(hold_ro); }
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0,
+          "C8b torch OFF succeeds on 0444 lock file after external unlock");
+
+    /* C8c: Symlink, directory (0755 & 0555), and FIFO at torch_lock_path MUST return -ELOOP */
+    char decoy_p[260], lock_sym[260], lock_dir[260], lock_dir_ro[260], lock_fifo[260];
+    snprintf(decoy_p, sizeof(decoy_p), "%s/decoy_target", tdir);
+    snprintf(lock_sym, sizeof(lock_sym), "%s/sym_torch.lock", tdir);
+    snprintf(lock_dir, sizeof(lock_dir), "%s/dir_torch.lock", tdir);
+    snprintf(lock_dir_ro, sizeof(lock_dir_ro), "%s/dir_ro_torch.lock", tdir);
+    snprintf(lock_fifo, sizeof(lock_fifo), "%s/fifo_torch.lock", tdir);
+    (void)write_str(decoy_p, "keep\n");
+    (void)unlink(lock_sym);
+    CHECK(symlink(decoy_p, lock_sym) == 0, "C8c create symlink lock");
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", lock_sym);
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 120U, 50U, &sol, err, sizeof(err)) == -ELOOP,
+          "C8c symlink lock file rejected -ELOOP");
+
+    (void)mkdir_p(lock_dir);
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", lock_dir);
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 120U, 50U, &sol, err, sizeof(err)) == -ELOOP,
+          "C8c 0755 directory lock path rejected -ELOOP");
+
+    (void)mkdir_p(lock_dir_ro);
+    CHECK(chmod(lock_dir_ro, 0555) == 0, "C8c chmod 0555 directory lock");
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", lock_dir_ro);
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 120U, 50U, &sol, err, sizeof(err)) == -ELOOP,
+          "C8c 0555 directory lock path rejected -ELOOP");
+
+    (void)unlink(lock_fifo);
+    CHECK(mkfifo(lock_fifo, 0444) == 0, "C8c create 0444 FIFO lock");
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", lock_fifo);
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 120U, 50U, &sol, err, sizeof(err)) == -ELOOP,
+          "C8c 0444 FIFO lock path rejected -ELOOP without blocking");
+
+    /* C8d: Unwritable parent dir for non-existent lock preserves -EACCES (non-root host) */
+    if (geteuid() != 0) {
+        char ro_parent[260], missing_lock[290];
+        snprintf(ro_parent, sizeof(ro_parent), "%s/ro_parent_dir", tdir);
+        snprintf(missing_lock, sizeof(missing_lock), "%s/absent.lock", ro_parent);
+        (void)mkdir_p(ro_parent);
+        CHECK(chmod(ro_parent, 0555) == 0, "C8d chmod 0555 ro parent dir");
+        snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", missing_lock);
+        err[0] = '\0';
+        int mrc = dijun_ctrl_apply_torch_256(&cfg, 120U, 50U, &sol, err, sizeof(err));
+        CHECK(mrc == -EACCES && strstr(err, "rc=-13") != NULL,
+              "C8d missing lock in 0555 dir returns -EACCES and surfaces rc=-13");
+        (void)chmod(ro_parent, 0755);
+    }
+    (void)chmod(lock_dir_ro, 0755);
+    (void)chmod(lock_ro, 0644);
+
+    /* C8e: powered_here==1 bounded 2ms retry on -EINVAL/-EAGAIN (never double-writes power="1\n") */
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", lock_new);
+    mock_p4_eio_ctx_t mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    pthread_mutex_init(&mctx.mtx, NULL);
+    cfg.torch_write_node_hook = mock_p4_torch_write_hook;
+    cfg.torch_write_node_hook_ctx = &mctx;
+
+    /* (1) Fresh power=1 + curr_node transient -EINVAL -> retries once, succeeds, power_on_writes==1 */
+    mctx.fail_torch_curr_once_rc = -EINVAL;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 180U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.power_on_writes == 1 && mctx.power_off_writes == 0 &&
+          mctx.curr_writes == 2 && mctx.hw_power_cnt == 1,
+          "C8e(1) powered_here curr_node -EINVAL retries once with single power=1");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.power_off_writes == 1 && mctx.hw_power_cnt == 0,
+          "C8e(1) clean OFF balances power_cnt==0");
+
+    /* (2) Fresh power=1 + curr_node transient -EAGAIN -> retries once, succeeds, power_on_writes==1 */
+    mctx.power_on_writes = mctx.power_off_writes = mctx.curr_writes = mctx.en_writes = 0;
+    mctx.fail_torch_curr_once_rc = -EAGAIN;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 180U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.power_on_writes == 1 && mctx.power_off_writes == 0 &&
+          mctx.curr_writes == 2 && mctx.hw_power_cnt == 1,
+          "C8e(2) powered_here curr_node -EAGAIN retries once with single power=1");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 0,
+          "C8e(2) clean OFF balances power_cnt==0");
+
+    /* (3) Fresh power=1 + torch_en transient -EINVAL -> retries once, succeeds, power_on_writes==1 */
+    mctx.power_on_writes = mctx.power_off_writes = mctx.curr_writes = mctx.en_writes = 0;
+    mctx.fail_torch_en_once_rc = -EINVAL;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 180U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.power_on_writes == 1 && mctx.power_off_writes == 0 &&
+          mctx.en_writes == 2 && mctx.hw_power_cnt == 1,
+          "C8e(3) powered_here torch_en -EINVAL retries once with single power=1");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0 &&
+          mctx.hw_power_cnt == 0,
+          "C8e(3) clean OFF balances power_cnt==0");
+
+    /* (4) Fresh power=1 + persistent curr_node -EINVAL -> max 1 retry (2 writes), clean rollback */
+    mctx.power_on_writes = mctx.power_off_writes = mctx.curr_writes = mctx.en_writes = 0;
+    mctx.fail_torch_curr_rc = -EINVAL;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 180U, 50U, &sol, err, sizeof(err)) == -EINVAL &&
+          mctx.power_on_writes == 1 && mctx.power_off_writes == 1 &&
+          mctx.curr_writes == 2 && mctx.hw_power_cnt == 0,
+          "C8e(4) persistent curr_node -EINVAL stops after 1 retry and rolls back power_cnt==0");
+    mctx.fail_torch_curr_rc = 0;
+
+    /* (5) Fresh power=1 + curr_node -EIO -> no 2ms retry (1 write), clean rollback */
+    mctx.power_on_writes = mctx.power_off_writes = mctx.curr_writes = mctx.en_writes = 0;
+    mctx.fail_torch_curr_once_rc = -EIO;
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 180U, 50U, &sol, err, sizeof(err)) == -EIO &&
+          mctx.power_on_writes == 1 && mctx.power_off_writes == 1 &&
+          mctx.curr_writes == 1 && mctx.hw_power_cnt == 0,
+          "C8e(5) powered_here curr_node -EIO does not retry and rolls back power_cnt==0");
+
+    pthread_mutex_destroy(&mctx.mtx);
+}
+
 /* ==================== Suite D: Advanced Reboot Contract (Bootloader != DJBC + P1-20 Failure Revoke) ==================== */
 typedef struct {
     int         calls;
@@ -2116,6 +2294,8 @@ int main(int argc, char **argv) {
     printf("[SUITE_PASS] Suite_C7_BattHealthUiSoh checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
     p0 = g_pass; f0 = g_fail; test_suite_c6_p4_torch_eio(argv[1]);
     printf("[SUITE_PASS] Suite_C6_P4_EIO_And_C6e_PowerCnt5 checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_c8_planc7b_torch_lock_and_retry(argv[1]);
+    printf("[SUITE_PASS] Suite_C8_PlanC7B_TorchLock_And_Retry checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
     p0 = g_pass; f0 = g_fail; test_suite_d_power_reboot_contract(argv[1]);
     printf("[SUITE_PASS] Suite_D_RebootContract checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
     p0 = g_pass; f0 = g_fail; test_suite_d2_djbc_revoke_io_fail(argv[1]);

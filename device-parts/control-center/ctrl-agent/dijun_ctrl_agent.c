@@ -1654,12 +1654,34 @@ int dijun_ctrl_read_flash_therm_mc(const dijun_ctrl_cfg_t *cfg, int32_t *temp_mc
     return named_err ? named_err : -ENOENT;
 }
 
+static void sleep_2ms_bounded(void) {
+    struct timespec req = { 0, 2000000L };
+    struct timespec rem = { 0, 0L };
+    for (int i = 0; i < 4; ++i) {
+        if (nanosleep(&req, &rem) == 0 || errno != EINTR) break;
+        req = rem;
+    }
+}
+
 static int acquire_torch_flock_bounded(const dijun_ctrl_cfg_t *cfg, int *out_lfd) {
     if (!cfg || !out_lfd) return -EINVAL;
     *out_lfd = -1;
     const char *lpath = cfg->torch_lock_path[0] ? cfg->torch_lock_path : "/data/vendor/dijun_torch.lock";
-    int fd = open(lpath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0660);
-    if (fd < 0) return -errno;
+    /* Prefer 0664 so cross-UID CameraDaemon and dijun_ctrl_agent share the lock file.
+     * Under caps=[] without CAP_DAC_OVERRIDE, a lock file created 0644 by another UID
+     * rejects O_RDWR with EACCES; fall back to O_RDONLY (valid for BSD flock(2)) while
+     * preserving O_NOFOLLOW, O_NONBLOCK (prevent FIFO hang), and fstat S_ISREG checks. */
+    int fd = open(lpath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0664);
+    if (fd < 0 && (errno == EACCES || errno == EROFS)) {
+        int saved_err = errno;
+        fd = open(lpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) {
+            int fb_err = errno;
+            if (fb_err == ELOOP || fb_err == EISDIR) return -ELOOP;
+            return (fb_err == ENOENT) ? -saved_err : -fb_err;
+        }
+    }
+    if (fd < 0) return (errno == EISDIR) ? -ELOOP : -errno;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
@@ -2073,12 +2095,13 @@ int dijun_ctrl_apply_torch_256(const dijun_ctrl_cfg_t *cfg,
     if (lrc != 0) {
         close(fdir_fd);
         if (err_out && err_cap) {
-            snprintf(err_out, err_cap, "%s",
-                     (lrc == -ELOOP)
-                         ? "补光灯锁文件检测到符号链接 (ELOOP)"
-                         : ((lrc == -ETIMEDOUT)
-                                ? "等待补光灯互斥锁超时 (ETIMEDOUT)"
-                                : "获取补光灯互斥锁失败"));
+            if (lrc == -ELOOP) {
+                snprintf(err_out, err_cap, "补光灯锁文件检测到符号链接 (ELOOP)");
+            } else if (lrc == -ETIMEDOUT) {
+                snprintf(err_out, err_cap, "等待补光灯互斥锁超时 (ETIMEDOUT)");
+            } else {
+                snprintf(err_out, err_cap, "获取补光灯互斥锁失败 (rc=%d)", lrc);
+            }
         }
         return lrc;
     }
@@ -2145,6 +2168,13 @@ int dijun_ctrl_apply_torch_256(const dijun_ctrl_cfg_t *cfg,
         }
         if (rc == 0) {
             rc = write_flash_node_cfg(cfg, fdir_fd, curr_node, cbuf);
+            /* Defense-in-depth with PlanC-7A kernel fix: immediately after writing
+             * xrisp_flash_power="1\n", allow 1 bounded 2 ms retry on transient -EINVAL/-EAGAIN
+             * without rewriting power="1\n" (prevents power_cnt leak). */
+            if (powered_here && (rc == -EINVAL || rc == -EAGAIN)) {
+                sleep_2ms_bounded();
+                rc = write_flash_node_cfg(cfg, fdir_fd, curr_node, cbuf);
+            }
             /* SGM37864 power_cnt contract (xrisp_flash_sgm37864_dev.c:147,173):
              * NEVER write xrisp_flash_power="1\n" while already powered (would atomically
              * increment power_cnt to 2 and leak power). Balance with power="0\n" FIRST;
@@ -2169,6 +2199,10 @@ int dijun_ctrl_apply_torch_256(const dijun_ctrl_cfg_t *cfg,
         }
         if (rc == 0) {
             rc = write_flash_node_cfg(cfg, fdir_fd, "xrisp_flash_torch_en", enbuf);
+            if (powered_here && (rc == -EINVAL || rc == -EAGAIN)) {
+                sleep_2ms_bounded();
+                rc = write_flash_node_cfg(cfg, fdir_fd, "xrisp_flash_torch_en", enbuf);
+            }
             if (rc != 0 && !powered_here && hw_powered) {
                 (void)write_flash_node_cfg(cfg, fdir_fd, "xrisp_flash_torch_en", "1 0 2 0\n");
                 int off_rc = write_flash_node_cfg(cfg, fdir_fd, "xrisp_flash_power", "0\n");

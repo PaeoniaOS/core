@@ -1,18 +1,30 @@
 ;; SPDX-License-Identifier: Apache-2.0
-;; R8-r10 Stage 1E (R10-P0-4): Dedicated minimal SELinux CIL delta for DDGR
-;; PersistentCache & PipelineCache zero-failure initialization.
+;; PlanC-2 / R8-r10 Stage 1E (P0-3 / T27): Dedicated minimal SELinux CIL delta
+;; for DDGR runtime cache directory initialization and app-sandbox RO bind-mount.
 ;;
 ;; Required vendor_file_contexts entry:
 ;;   /vendor/bin/dijun_ddgr_cache_seed    u:object_r:dijun_ddgr_seed_exec:s0
 ;;
+;; Required /data/*/shader_cache file_contexts (already present verbatim in .130
+;; system_file_contexts:434-438 & vendor_file_contexts:17-21, matching BKY-W20N):
+;;   /data/local/shader_cache(/.*)?                                 u:object_r:data_local_shadercache:s0
+;;   /data/app/el1/public/shader_cache(/.*)?                        u:object_r:data_app_el1_shadercache:s0
+;;   /data/app/el1/[0-9]+/shader_cache(/.*)?                        u:object_r:data_app_el1_shadercache:s0
+;;   /data/app/el1/[0-9]+/system_optimize/.+/shader_cache(/.*)?     u:object_r:data_app_el1_shadercache:s0
+;;   /data/service/el1/public/shader_cache(/.*)?                    u:object_r:data_service_el1_shadercache:s0
+;;
 ;; Security invariants:
 ;;   - Dedicated unprivileged oneshot domain dijun_ddgr_seed (uid=graphics, gid=graphics).
-;;   - STRICTLY NO sh_exec_40, NO data_file write, NO CAP_CHOWN / CAP_DAC_OVERRIDE.
+;;   - STRICTLY NO sh_exec_40, NO data_file write, NO CAP_CHOWN / CAP_DAC_OVERRIDE,
+;;     NO chip_prod_file_40 grant (32B /chip_prod presets removed), NO chipset_init expansion.
+;;   - Minimal appspawn_40 dir { getattr mounton search } on data_service_el0_file_40
+;;     (mirrors stock appspawn rules on data_*_shadercache) so appdata-sandbox.json
+;;     rdonly bind-mount of /data/service/el0/render_service succeeds under Enforcing=1.
 ;;   - Read-only least-privilege grant for sceneboard_hap_40 (com.ohos.sceneboard and its
-;;     "common" extension) to read seeded/runtime DDGR cache files in data_service_el0_file_40.
-;;   - render_service_40 already has RW on data_service_el0_file_40 and RO on chip_prod_file_40;
-;;     sceneboard_hap_40 (in system_basic_hap_attr) already has RO on chip_prod_file_40.
-;;   - Zero retail/developer neverallow delta (delta_na == 0, delta_nx == 0, delta_allow_hits == 0).
+;;     "common" extension) to read real runtime DDGR cache files in data_service_el0_file_40.
+;;   - render_service_40 already has RW on data_service_el0_file_40, data_local_shadercache_40,
+;;     and data_service_el1_shadercache_40, plus RO on data_app_el1_shadercache_40.
+;;   - Zero retail/developer neverallow delta (delta_na == 0, delta_nx == 0).
 
 (type dijun_ddgr_seed)
 (type dijun_ddgr_seed_exec)
@@ -33,7 +45,7 @@
 (allow dijun_ddgr_seed rootfs_40 (dir (getattr search)))
 (allow dijun_ddgr_seed dev_file_40 (dir (getattr search)))
 (allow dijun_ddgr_seed dev_null_file_40 (chr_file (getattr ioctl open read write)))
-;; P1-5: Minimal read-only /dev/__parameters__ & musl_param access for non-domain OHOS musl PIE
+;; Minimal read-only /dev/__parameters__ & musl_param access for non-domain OHOS musl PIE
 (allow dijun_ddgr_seed dev_parameters_file_40 (dir (getattr search)))
 (allow dijun_ddgr_seed dev_parameters_file_40 (file (getattr map open read)))
 (allow dijun_ddgr_seed musl_param_40 (file (getattr map open read)))
@@ -48,12 +60,14 @@
 (allow dijun_ddgr_seed etc_file_40 (lnk_file (getattr read)))
 (allow dijun_ddgr_seed system_etc_file_40 (dir (getattr search)))
 (allow dijun_ddgr_seed system_etc_musl_file_40 (file (getattr map open read)))
-(allow dijun_ddgr_seed chip_prod_file_40 (dir (getattr open read search)))
-(allow dijun_ddgr_seed chip_prod_file_40 (file (getattr open read)))
 (allow dijun_ddgr_seed data_file_40 (dir (getattr search)))
 (allow dijun_ddgr_seed data_service_file_40 (dir (getattr search)))
 (allow dijun_ddgr_seed data_service_el0_file_40 (dir (add_name create getattr open read remove_name search setattr write)))
 (allow dijun_ddgr_seed data_service_el0_file_40 (file (create getattr open read rename setattr unlink write)))
+
+;; Allow appspawn to stat/traverse/mounton /data/service/el0/render_service for the
+;; com.ohos.sceneboard rdonly bind-mount (matches stock data_*_shadercache dir perms).
+(allow appspawn_40 data_service_el0_file_40 (dir (getattr mounton search)))
 
 ;; Read-only DDGR cache access for sceneboard_hap_40 (com.ohos.sceneboard + common extension)
 (allow sceneboard_hap_40 data_service_el0_file_40 (dir (getattr search)))
