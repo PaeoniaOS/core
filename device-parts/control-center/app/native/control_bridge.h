@@ -1,18 +1,16 @@
 /* SPDX-License-Identifier: Apache-2.0
- * control_bridge.h - Sandboxed IPC Client Bridge for Desktop-Invisible
- * DijunControl.hap (com.dijun.control).
+ * control_bridge.h - Sandboxed IPC Client Bridge for UniOHOSDeviceServices.hap (org.uniohos.device.services).
  *
  * Security & Hard Invariants:
- *   - Zero home launcher icon, zero resident background daemon
  *   - ZERO direct fork()+execv() inside HAP sandbox
  *   - ZERO direct writes to /data/vendor/dijun config files or /dev/block/by-name/misc
- *   - All privileged & log-collection operations traverse framed AF_UNIX
- *     SOCK_STREAM IPC with SO_PEERCRED verification on the on-demand agent
- *   - Strict Fail-Closed negative error codes (zero fake-success returns!)
+ *   - All privileged & log-collection operations traverse framed AF_UNIX SOCK_STREAM IPC
+ *   - Slimmed to 6 real-consumer Settings sections (zero 0-consumer shell configs)
  *   - Hardware safety clamps preserved:
- *       * CS40L26A VBST <= 64%, CLAB braking >= 4.5ms (45 deci-ms), F0 trim [-8, +8] Hz
- *       * Torch <= 500 mA (5 gears)
- *       * Charge limit [50, 100]%, Power cap {30, 45, 67, 90} W
+ *       * CS40L26A VBST <= 64%, CLAB braking [45, 120] dms, F0 trim [-8, +8] Hz
+ *       * Torch 256-level Weber-Fechner gamma <= 500 mA + conditional dual-CCT gate
+ *       * Charge limit [50, 100]%, Power cap {30, 45, 67, 90} W, 10W reverse mutex
+ *       * Advanced Reboot: Recovery/Fastbootd -> DJBC; Bootloader -> NEVER DJBC
  */
 #ifndef DIJUN_CONTROL_BRIDGE_H
 #define DIJUN_CONTROL_BRIDGE_H
@@ -25,138 +23,184 @@ extern "C" {
 #endif
 
 #define CTRL_HAPTICS_MAX_PCT        64U
-#define CTRL_HAPTICS_MIN_CLAB_DMS   45U   /* >= 4.5 ms rapid braking floor */
-#define CTRL_HAPTICS_MAX_CLAB_DMS   120U  /* <= 12.0 ms */
+#define CTRL_HAPTICS_MIN_CLAB_DMS   45U
+#define CTRL_HAPTICS_MAX_CLAB_DMS   120U
 #define CTRL_TORCH_MAX_GEAR         5U
+#define CTRL_TORCH_MAX_LEVEL        255U
+#define CTRL_TORCH_MAX_CCT          100U
 #define CTRL_TORCH_MAX_MA           500U
 #define CTRL_PURITY_MOD_COUNT       6U
 
-typedef struct {
-    /* Group 1: Performance, Display, Touch/AOD & Dual Skin Thermal Wall */
-    uint32_t perf_mode;             /* 0=saver, 1=balance, 2=gaming(44.5C), 3=monster(47.0C) */
-    uint32_t refresh_mode;          /* 0=ltpo_1_120, 1=high_120, 2=std_60 */
-    uint32_t gpu_mode;              /* 0=dual_auto, 1=mali_prefer, 2=panvk_safe */
-    uint32_t aod_5s_enabled;        /* 0 or 1 (single-tap 5s 1Hz AOD) */
-    uint32_t force_aod_off;         /* 0 or 1 (hard post-test BRI=0 lock) */
-    uint32_t double_tap_wake;       /* 0 or 1 (0x04 DT2W + lockscreen DT2S) */
-    uint32_t game_touch_boost;      /* 0 or 1 */
-    uint32_t edge_reject_level;     /* 0..3 */
+/* Audio/Haptics section dirty masks */
+#define CTRL_AH_FIELD_HAPTICS       (1U << 0)
+#define CTRL_AH_FIELD_AUDIO         (1U << 1)
+#define CTRL_AH_FIELD_ALL           0x03U
 
-    /* Group 2: Charging, PPS Full Unlock, Auto-Bypass & Battery Health */
+/* Privacy section dirty masks (keep privacy_state.conf & nlp_privacy.conf 100% decoupled) */
+#define CTRL_PRIV_FIELD_PURITY      (1U << 0)
+#define CTRL_PRIV_FIELD_NLP         (1U << 1)
+#define CTRL_PRIV_FIELD_ALL         0x03U
+
+typedef struct {
+    /* Section 1: battery (pd_jeita_guard + PPS telemetry + 10W reverse + decoupled game bypass) */
     uint32_t charge_limit_pct;      /* 50..100 (default 100) */
-    uint32_t bypass_80_enabled;     /* 0 or 1 (default 0) */
-    uint32_t pps_full_unlock;       /* 0 or 1 (DIV_4 + smart_fv=0) */
+    uint32_t bypass_80_enabled;     /* legacy alias of normal_bypass_enable */
+    uint32_t normal_bypass_enable;  /* Contract A orthogonal daily bypass switch (0 or 1) */
+    uint32_t game_bypass_enable;    /* Contract A orthogonal game bypass preference (0 or 1) */
+    uint32_t game_bypass_soc_min;   /* Contract A game bypass threshold [20, 95], default 80 */
+    uint32_t pps_full_unlock;       /* 0 or 1 */
     uint32_t power_cap_w;           /* 30, 45, 67, 90 */
     uint32_t night_temp_guard;      /* 0 or 1 */
     uint32_t reverse_10w_enabled;   /* 0 or 1 */
-    uint32_t batt_capacity_pct;     /* live real SOC from pd_jeita_guard / sysfs */
-    int32_t  batt_temp_deci_c;      /* live battery temp in 0.1 C */
-    uint32_t batt_health_pct;       /* read-only telemetry (real cycle health) */
-    uint32_t guard_online;          /* 1 iff live telemetry read from guard state or sysfs */
-    uint32_t bypass_armed_live;     /* 1 iff kernel smart_chg endurance_pro is armed (bit 0==1) */
-    uint32_t bypass_active_live;    /* 1 iff zero-current bypass stop-charge is actively engaged */
-    uint32_t charge_enable_live;    /* live charge_enable vote (0=stopped, 1=charging) */
-    uint32_t smart_chg_hex_live;    /* live smart_chg hex (e.g. 0x00500011 ON / 0x00500010 OFF) */
+    uint32_t batt_capacity_pct;
+    int32_t  batt_temp_deci_c;
+    uint32_t batt_health_pct;
+    uint32_t guard_online;
+    uint32_t bypass_armed_live;
+    uint32_t bypass_active_live;
+    uint32_t charge_enable_live;
+    uint32_t smart_chg_hex_live;
 
-    /* Group 3: CS40L26A Haptics Studio (6 Presets + 4 Knobs), Audio & 5-Gear Torch */
+    /* Section 2: audio_haptics (USB DAC + SpatialDap DAX3 + BT Spatial/HT Contract B + CS40L26A) */
     uint32_t haptics_preset;        /* 0..5 */
     uint32_t haptics_tap_pct;       /* 0..64 */
     uint32_t haptics_kbd_pct;       /* 0..64 */
     uint32_t haptics_ring_pct;      /* 0..64 */
-    uint32_t clab_braking_dms;      /* 45..120 (4.5ms..12.0ms) */
-    int32_t  f0_trim_hz;            /* -8..+8 Hz */
-    uint32_t dual_spk_vocal_200;    /* 0 or 1 */
-    uint32_t spatial_audio_on;      /* 0 or 1 */
+    uint32_t clab_braking_dms;      /* 45..120 */
+    int32_t  f0_trim_hz;            /* -8..+8 */
     uint32_t usb_dac_bitperfect;    /* 0 or 1 */
-    uint32_t torch_gear;            /* 0..5 */
-    uint32_t torch_current_ma;      /* derived 0..500 mA */
+    uint32_t spatial_dap_dax3_profile;    /* 0=off, 1=dynamic, 2=movie, 3=music, 4=voice */
+    int32_t  spatial_dap_dax3_dsp_profile;/* -1=off, 0..3 DSP profile */
+    uint32_t a2h_sync_enabled;      /* 0 or 1 */
+    uint32_t bt_spatial_audio_enable;      /* Contract B: 0 or 1 */
+    uint32_t bt_head_tracker_enable;       /* Contract B: 0 or 1 (forced 0 when spatial==0) */
+    uint32_t bt_head_tracker_recenter_seq; /* Contract B: monotonic uint32 */
+    uint32_t audio_backend_confirmed;      /* 1 iff audio_backend_ack.state read back */
+    int32_t  audio_backend_spatial_dap_profile;
+    uint32_t audio_backend_bt_spatial;
+    uint32_t audio_backend_bt_head_tracker;
+    uint32_t audio_backend_bt_recenter_seq;
 
-    /* Group 4: Ultrasonic FP, Stealth, 6-Module Zero-Ad Purity & Comms */
-    uint32_t fp_blind_unlock;       /* 0 or 1 */
-    uint32_t dual_stealth_on;       /* 0 or 1 */
-    uint32_t purity_flags[CTRL_PURITY_MOD_COUNT]; /* default all 1 */
-    uint32_t hotspot_band;          /* 0=5g_compat, 1=6g_eht, 2=wifi_relay */
-    uint32_t offline_caller_id;     /* 0 or 1 */
-    uint32_t silent_call_rec;       /* 0 or 1 */
-    uint32_t offline_nlp_on;        /* 0 or 1 */
-    uint32_t esim_wake_seq;         /* monotonic on-demand eSIM wake counter */
+    /* Section 3: touch_assist (4-tier edge 12..96px + wet + glove/film) */
+    uint32_t edge_reject_level;     /* 0..3 */
+    uint32_t wet_touch_enabled;     /* 0 or 1 */
+    uint32_t glove_film_enabled;    /* 0 or 1 */
 
-    /* Group 5: 16GB Freeze Keepalive, Container, Storage & Smooth Reboot */
-    uint32_t anco_auto_freeze;      /* 0 or 1 (default 1) */
-    uint32_t emergency_flash_swap;  /* 0 or 1 (default 0 = zero flash wear) */
-    uint32_t wireless_cast_enabled; /* 0 or 1 */
-    uint32_t usb_eject_seq;         /* monotonic safe-eject counter */
-    uint32_t usb_hdc_enabled;       /* 0 or 1 */
-    uint32_t wireless_debug_on;     /* 0 or 1 */
-    uint32_t usb_ncm_tether;        /* 0 or 1 */
+    /* Section 4: privacy_purify (6-module dual-stack purify + safe-default-0 offline NLP) */
+    uint32_t purity_flags[CTRL_PURITY_MOD_COUNT];
+    uint32_t offline_nlp_on;        /* default 0 (safe online GNSS/NLP) */
+    uint32_t legacy_gnss_nlp_orphan;/* 1 iff regular-file legacy gnss_nlp.conf exists */
+
+    /* Section 5: android_compat (Android container environment status/controls) */
+    uint32_t anco_enabled;          /* 0 or 1 */
+    uint32_t gms_overlay_ro;        /* 0 or 1 */
+    uint32_t anco_hw_accel;         /* 0 or 1 */
+
+    /* Section 6: system_tools + 256-level Torch + Game Assistant Bridge telemetry */
+    uint32_t power_menu_advanced;   /* 0=transparent stock SceneBoard, 1=advanced menu */
+    uint32_t torch_level;           /* 0..255 */
+    uint32_t torch_cct;             /* 0..100 */
+    uint32_t torch_current_ma;      /* 0..500 */
+    uint32_t torch_dual_cct_verified;/* read-only board capability gate (default 0) */
+    uint32_t torch_thermal_state;   /* 0=normal, 1=55C derate, 2=65C clamp */
+    uint32_t game_bridge_active;    /* 0 or 1 */
+    char     game_bridge_bundle[96];
+    uint32_t game_bridge_rate_hz;   /* 135, 240, or 300 */
     uint32_t last_reboot_target;    /* 0=none, 1=recovery, 2=fastbootd, 3=auto_ota */
 } dijun_control_state_t;
 
 void ctrl_bridge_set_paths(const char *vendor_dir, const char *misc_path,
                            const char *sysfs_root);
-
-/* Override Unix Domain Socket paths.
- * - ctrl_bridge_set_socket_path(p): legacy combined override (sets both when non-empty;
- *   resets log -> dijun_log_agent and ctrl -> dijun_ctrl_agent when NULL/empty).
- * - ctrl_bridge_set_log_socket_path(p): overrides read-only log agent socket only.
- * - ctrl_bridge_set_ctrl_socket_path(p): overrides on-demand control agent socket only. */
 void ctrl_bridge_set_socket_path(const char *sock_path);
 void ctrl_bridge_set_log_socket_path(const char *sock_path);
 void ctrl_bridge_set_ctrl_socket_path(const char *sock_path);
 
-/* Sanitize & percent-decode a file:// or local package URI into a canonical local path.
- * Deduplicates HarmonyOS FileManager prefixes, rejects double-encoding, NUL, and '..'. */
-int ctrl_bridge_sanitize_uri(const char *uri, char *out_path, size_t out_cap);
-
-/* Ping on-demand privileged control agent (DIJUN_OP_PING on dijun_ctrl_agent) */
-int ctrl_bridge_ctrl_ping(char *json_out, size_t json_cap);
-
-/* Fetch live state JSON directly from on-demand privileged control agent (DIJUN_OP_GET_STATE) */
-int ctrl_bridge_fetch_state_via_ipc(char *json_out, size_t json_cap);
-
-/* Copy most recent Fail-Closed error message (UTF-8) */
+int  ctrl_bridge_sanitize_uri(const char *uri, char *out_path, size_t out_cap);
+int  ctrl_bridge_ctrl_ping(char *json_out, size_t json_cap);
+int  ctrl_bridge_fetch_state_via_ipc(char *json_out, size_t json_cap);
 void ctrl_bridge_get_last_error(char *out, size_t cap);
+int  ctrl_bridge_get_rom_version(char *out, size_t cap);
+int  ctrl_bridge_parse_nlp_privacy_text(const char *text, size_t len, int *out_mode);
 
-/* Read ROM version (via agent PING or read-only para fallback) */
-int ctrl_bridge_get_rom_version(char *out, size_t cap);
+int  ctrl_bridge_load_state(dijun_control_state_t *out_state);
+int  ctrl_bridge_state_to_json(char *json_out, size_t json_cap);
 
-int ctrl_bridge_load_state(dijun_control_state_t *out_state);
+/* Slimmed 6-section setters (all routed over AF_UNIX IPC; zero direct sandbox writes) */
+int ctrl_bridge_set_battery(uint32_t limit_pct, uint32_t bypass_80,
+                            uint32_t pps_unlock, uint32_t power_cap_w,
+                            uint32_t night_guard, uint32_t rev_10w);
+int ctrl_bridge_set_battery_v2(uint32_t limit_pct, uint32_t normal_bypass,
+                               uint32_t pps_unlock, uint32_t power_cap_w,
+                               uint32_t night_guard, uint32_t rev_10w,
+                               uint32_t game_bypass_enable, uint32_t game_bypass_soc_min);
 
-int ctrl_bridge_set_group1_perf_display(uint32_t perf_mode, uint32_t refresh_mode,
-                                        uint32_t gpu_mode, uint32_t aod_5s,
-                                        uint32_t force_aod_off, uint32_t dt2w,
-                                        uint32_t game_touch, uint32_t edge_level);
+int ctrl_bridge_set_audio_haptics(uint32_t preset, uint32_t tap_pct,
+                                  uint32_t kbd_pct, uint32_t ring_pct,
+                                  uint32_t clab_dms, int32_t f0_trim_hz,
+                                  uint32_t usb_dac_bp, uint32_t spatial_dap_dax3_profile,
+                                  uint32_t a2h_sync, uint32_t dirty_mask);
+int ctrl_bridge_set_audio_haptics_v2(uint32_t preset, uint32_t tap_pct,
+                                     uint32_t kbd_pct, uint32_t ring_pct,
+                                     uint32_t clab_dms, int32_t f0_trim_hz,
+                                     uint32_t usb_dac_bp, uint32_t spatial_dap_dax3_profile,
+                                     uint32_t a2h_sync, uint32_t bt_spatial_enable,
+                                     uint32_t bt_head_tracker_enable,
+                                     uint32_t bt_recenter_seq, uint32_t dirty_mask);
 
-int ctrl_bridge_set_group2_charging(uint32_t limit_pct, uint32_t bypass_80,
-                                    uint32_t pps_unlock, uint32_t power_cap_w,
-                                    uint32_t night_guard, uint32_t rev_10w);
+int ctrl_bridge_set_touch_assist(uint32_t edge_level, uint32_t wet_touch,
+                                 uint32_t glove_film);
 
-int ctrl_bridge_set_group3_haptics_audio(uint32_t preset, uint32_t tap_pct,
-                                         uint32_t kbd_pct, uint32_t ring_pct,
-                                         uint32_t clab_dms, int32_t f0_trim_hz,
-                                         uint32_t vocal_200, uint32_t spatial_on,
-                                         uint32_t usb_dac_bp, uint32_t torch_gear);
+int ctrl_bridge_set_privacy_purify(uint32_t purity_mask_6bit, uint32_t offline_nlp,
+                                   uint32_t dirty_mask);
+int ctrl_bridge_set_privacy_purify_ex(uint32_t purity_mask_6bit, uint32_t offline_nlp,
+                                      uint32_t dirty_mask,
+                                      char *json_out, size_t json_cap);
 
-int ctrl_bridge_set_group4_sec_purity_comms(uint32_t fp_blind, uint32_t stealth_on,
-                                            uint32_t purity_mask_6bit, uint32_t hotspot_band,
-                                            uint32_t caller_id, uint32_t call_rec,
-                                            uint32_t offline_nlp, uint32_t wake_esim);
+int ctrl_bridge_set_android_compat(uint32_t anco_enabled, uint32_t gms_overlay_ro,
+                                   uint32_t hw_accel);
 
-int ctrl_bridge_set_group5_system_maint(uint32_t anco_freeze, uint32_t emerg_swap,
-                                        uint32_t wireless_cast, uint32_t trigger_usb_eject,
-                                        uint32_t usb_hdc, uint32_t wireless_dbg,
-                                        uint32_t usb_ncm);
+int ctrl_bridge_set_power_menu_advanced(uint32_t enabled);
 
-/* Request one-shot 'DJBC' command via privileged IPC (Fail-Closed negative rc; zero direct misc write) */
+/* 256-level stepless torch + backward-compatible 0..5 gear IPC */
+int ctrl_bridge_set_torch(uint32_t level_0_255, uint32_t cct_0_100,
+                          char *json_out, size_t json_cap);
+int ctrl_bridge_set_torch_gear(uint32_t gear_0_5, char *json_out, size_t json_cap);
+
+/* Advanced power actions (Bootloader strictly NEVER writes DJBC) */
+int ctrl_bridge_exec_power_action(const char *action, int confirmed,
+                                  char *json_out, size_t json_cap);
+
+/* One-shot DJBC arming (Recovery=1 / Fastbootd=2 / AutoOTA=3 ONLY; rejects Bootloader) */
 int ctrl_bridge_arm_reboot_target(uint32_t target_mode, const char *ota_pkg_path,
                                   char *err_buf, size_t err_cap);
 
-/* Request native package install (.hap/.hsp/.app/.apk) via IPC (Fail-Closed negative rc; zero fork/execv) */
+/* Zero-extra-daemon Game Assistant bridge state sync */
+int ctrl_bridge_sync_game_bridge(const char *kv_payload, char *json_out, size_t json_cap);
+
+/* Direct package install (.hap/.hsp/.app/.apk) via IPC */
 int ctrl_bridge_dispatch_package_install(const char *pkg_uri_or_path,
                                          char *summary_out, size_t summary_cap);
 
-/* Format full state as compact JSON (<= 1536B) for N-API -> ArkTS consumption */
-int ctrl_bridge_state_to_json(char *json_out, size_t json_cap);
+/* Strict streaming parser for nlp_privacy.conf bytes (safe default 0 when no valid key). */
+int ctrl_bridge_parse_nlp_privacy_text(const char *text, size_t len, int *out_mode);
+
+/* Request allowlisted F-2/F-3 custom LUT preset/rollback/status via privileged dijun_ctrl_agent IPC. */
+int ctrl_bridge_f2f3_lut_ctl(const char *action, const char *preset,
+                             const char *lut_format,
+                             char *json_out, size_t json_cap);
+
+/* AnCo Plan B (WO-P2-03) sandbox-safe status reader, strict .apk validator, and IPC controls */
+int ctrl_bridge_anco_validate_apk_uri(const char *uri_or_path,
+                                      char *norm_out, size_t norm_cap,
+                                      char *err_out, size_t err_cap);
+int ctrl_bridge_anco_get_status(char *json_out, size_t json_cap);
+int ctrl_bridge_anco_ctl(const char *action, const char *arg,
+                         char *json_out, size_t json_cap);
+int ctrl_bridge_anco_install_apk(const char *apk_uri_or_path,
+                                 char *json_out, size_t json_cap);
+int ctrl_bridge_anco_uninstall_apk(const char *pkg_name,
+                                   char *json_out, size_t json_cap);
+int ctrl_bridge_anco_list_apks(char *json_out, size_t json_cap);
 
 /* On-demand read-only log collector & mandatory sanitizer IPC calls */
 int ctrl_bridge_log_ping(char *json_out, size_t json_cap);

@@ -13,6 +13,11 @@
 extern "C" {
 #endif
 
+/* P1-20: Unified 4095 MiB (4,293,918,720 B) upper bound across all APK/HAP validators */
+#define PKG_DIRECT_MAX_APK_BYTES (4095ULL * 1024ULL * 1024ULL)
+#define PKG_DIRECT_ERR_CONTAINER_NOT_RUNNING (-35)
+#define PKG_DIRECT_EXIT_CONTAINER_STOPPED    (4)
+
 typedef enum {
     PKG_KIND_INVALID             = 0,
     PKG_KIND_HMOS_COMMERCIAL_HAP = 1, /* Valid non-dijun v3.2 signed .hap/.hsp -> direct bm install */
@@ -35,6 +40,8 @@ typedef struct {
     uint8_t           signed_by_dijun_ca;
     uint32_t          apk_sig_scheme;     /* 0=none/v1, 2=APK v2, 3=APK v3 */
     uint64_t          archive_size_bytes; /* Streaming 64-bit size up to 4 GiB */
+    char              bundle_type[32];    /* "app", "atomicService", "shared", or "" */
+    uint8_t           has_code_protect_enc; /* 1 if encrypt/metadata.info (codeProtect) present */
 } pkg_direct_info_t;
 
 typedef struct {
@@ -49,10 +56,19 @@ typedef struct {
     uint8_t           lease_acquired;
     uint8_t           lease_released;
     uint8_t           sa66816_parcel_ready;
+    /* P1-22: Explicit honest sub-status fields (zero unconditional fabrication) */
+    uint8_t           container_running;
+    uint8_t           pms_installed;
+    uint8_t           installed_record_written;
+    uint8_t           staging_cleaned;
+    uint8_t           has_warnings;
+    char              bms_sync_state[32];    /* "pending_bms_sync" | "verified_synced" | "unknown" */
+    char              warning_detail[256];
     uint32_t          apk_sig_scheme;
     char              apk_sha256[65];
     char              staged_output_path[384];
     char              sa66816_record_path[384];
+    uint32_t          passthrough_modules; /* Pre-signed modules passed directly to bm without re-signing */
 } pkg_direct_result_t;
 
 typedef int (*pkg_exec_hook_t)(const char *const argv[], void *user_ctx);
@@ -65,17 +81,19 @@ typedef struct {
     const char     *signing_time_utc;  /* fixed 13-char YYMMDDHHMMSSZ or NULL for wallclock */
     pkg_exec_hook_t exec_hook;         /* NULL = fork+execv on device; non-NULL = host test mock */
     void           *exec_user;
-    /* MOD11-W6 Route 5 streaming 4 GiB + lease + real SA 66816 sync overrides (NULL = device defaults) */
-    const char     *lease_ctl_bin;     /* Default /vendor/bin/dijun_anco_lease_ctl */
-    const char     *anco_ctl_bin;      /* Default /vendor/bin/dijun-anco-ctl */
-    const char     *anco_stage_host_dir;/* Default /data/virt_service/anco_data/local/tmp */
-    const char     *sa66816_broker_db; /* Default /data/service/el1/public/bundle_framework_broker/bundle_framework_broker.db */
-    const char     *sa66816_res_db;    /* Default /data/service/el1/public/bms/bundle_resources/bundleResource.db */
-    const char     *sa66816_res_slave_db;/* Default /data/service/el1/public/bms/bundle_resources/bundleResource_slave.db */
-    const char     *installed_reg_dir; /* Default /data/virt_service/installed */
-    const char     *sqlite3_bin;       /* Default /system/bin/sqlite3 */
-    const char     *cem_bin;           /* Default /system/bin/cem */
+    /* Option 1 Native Android Container (rgm_hmos) APK sideload overrides (NULL = device defaults).
+     * Replaces defunct LXC dijun-anco-ctl / dijun_anco_lease_ctl / direct sqlite3 hack
+     * with /vendor/bin/dijun_anco_opt1_pkg_ctl -> native isulad /ContainerService/Exec ->
+     * Android PackageManagerService -> AncoBmsBrokerAdapter -> host bms_broker (SA 66816). */
+    const char     *opt1_pkg_ctl_bin;    /* Default /vendor/bin/dijun_anco_opt1_pkg_ctl */
+    const char     *isulad_sock_path;    /* Default /data/service/el1/public/rgm_engine/isula/isulad.sock */
+    const char     *anco_freezer_sock;   /* Default /data/vendor/dijun/anco_freezer.sock */
+    const char     *anco_stage_host_dir; /* Default /data/virt_service/rgm_hmos/anco_hmos_data/local/tmp/dijun_pkg_stage */
+    const char     *anco_stage_cont_dir; /* Default /data/local/tmp/dijun_pkg_stage */
+    const char     *anco_container_name; /* Default rgm_hmos */
+    const char     *installed_reg_dir;   /* Default /data/virt_service/installed */
     uint8_t         require_apk_v2v3_sig;/* 1 = reject APKs lacking v2/v3 signing block */
+    uint32_t        opt1_timeout_ms; /* zero selects the 110 s production deadline */
 } pkg_direct_cfg_t;
 
 int pkg_direct_inspect(const char *pkg_path, const char *cert_dir_opt,

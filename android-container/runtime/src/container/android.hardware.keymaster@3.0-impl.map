@@ -1,0 +1,6 @@
+{
+    global:
+        HIDL_FETCH_IKeymasterDevice;
+    local:
+        *;
+};

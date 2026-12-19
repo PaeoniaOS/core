@@ -952,16 +952,17 @@ static void test_suite_c_peercred_and_bridge(const char *base_tmp) {
     snprintf(mproc, sizeof(mproc), "%s/mock_proc", base_tmp);
     (void)mkdir_p_test(mproc);
 
-    create_mock_proc_pid(mproc, 4201, 20010042U, "com.dijun.control", 998877ULL);
-    create_mock_proc_pid(mproc, 4202, 20010043U, "com.dijun.control.evil", 998878ULL);
-    create_mock_proc_pid(mproc, 4203, 20010099U, "com.dijun.control", 998879ULL); /* PID reuse: status uid != cred uid */
-    create_mock_proc_pid(mproc, 4204, 12345U, "com.dijun.control", 998880ULL);     /* Non-OHOS rogue uid */
-    create_mock_proc_pid(mproc, 4205, 20017U, "com.dijun.control", 998881ULL);     /* Real OHOS user-0 singleton system app UID */
-    create_mock_proc_pid(mproc, 4206, 20020042U, "com.dijun.control:SettingsMenuExtAbility", 998882ULL); /* Stage-model ext process */
-    create_mock_proc_pid(mproc, 4207, 20020042U, "com.dijun.control:", 998883ULL); /* Empty ext suffix */
-    create_mock_proc_pid(mproc, 4208, 20020042U, "com.dijun.control:bad/path", 998884ULL); /* Invalid ext chars */
-    create_mock_proc_pid(mproc, 4209, 2000U, "com.dijun.control", 998885ULL);      /* shell UID */
-    create_mock_proc_pid(mproc, 4210, 1000U, "com.dijun.control", 998886ULL);      /* system UID */
+    create_mock_proc_pid(mproc, 4201, 20010042U, "org.uniohos.device.services", 998877ULL);
+    create_mock_proc_pid(mproc, 4202, 20010043U, "org.uniohos.device.services.evil", 998878ULL);
+    create_mock_proc_pid(mproc, 4203, 20010099U, "org.uniohos.device.services", 998879ULL); /* PID reuse: status uid != cred uid */
+    create_mock_proc_pid(mproc, 4204, 12345U, "org.uniohos.device.services", 998880ULL);     /* Non-OHOS rogue uid */
+    create_mock_proc_pid(mproc, 4205, 20017U, "org.uniohos.device.services", 998881ULL);     /* Real OHOS user-0 singleton system app UID */
+    create_mock_proc_pid(mproc, 4206, 20020042U, "org.uniohos.device.services:SettingsMenuExtAbility", 998882ULL); /* Stage-model ext process */
+    create_mock_proc_pid(mproc, 4207, 20020042U, "org.uniohos.device.services:", 998883ULL); /* Empty ext suffix */
+    create_mock_proc_pid(mproc, 4208, 20020042U, "org.uniohos.device.services:bad/path", 998884ULL); /* Invalid ext chars */
+    create_mock_proc_pid(mproc, 4209, 2000U, "org.uniohos.device.services", 998885ULL);      /* shell UID */
+    create_mock_proc_pid(mproc, 4210, 1000U, "org.uniohos.device.services", 998886ULL);      /* system UID */
+    create_mock_proc_pid(mproc, 4211, 20010044U, "com.dijun.control", 998887ULL);            /* Retired legacy bundle MUST be rejected */
 
     int sv[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0, "C1 socketpair created");
@@ -975,10 +976,10 @@ static void test_suite_c_peercred_and_bridge(const char *base_tmp) {
     dijun_peer_cred_t outc;
     char reason[128];
 
-    /* Valid com.dijun.control */
+    /* Valid org.uniohos.device.services */
     mctx.cred = (dijun_peer_cred_t){ 4201, 20010042U, 20010042U };
     CHECK(dijun_verify_peer_socket(sv[0], &pol, &outc, reason, sizeof(reason)) == 0,
-          "C1 valid com.dijun.control authorized");
+          "C1 valid org.uniohos.device.services authorized");
 
     /* Spoofed suffix cmdline */
     mctx.cred = (dijun_peer_cred_t){ 4202, 20010043U, 20010043U };
@@ -1008,7 +1009,7 @@ static void test_suite_c_peercred_and_bridge(const char *base_tmp) {
     /* Stage-model extension process <bundle>:<ext> */
     mctx.cred = (dijun_peer_cred_t){ 4206, 20020042U, 20020042U };
     CHECK(dijun_verify_peer_socket(sv[0], &pol, &outc, reason, sizeof(reason)) == 0,
-          "C1 Stage-model extension process com.dijun.control:SettingsMenuExtAbility authorized");
+          "C1 Stage-model extension process org.uniohos.device.services:SettingsMenuExtAbility authorized");
 
     /* Malformed extension suffixes & shell/system UIDs rejected */
     mctx.cred = (dijun_peer_cred_t){ 4207, 20020042U, 20020042U };
@@ -1023,6 +1024,9 @@ static void test_suite_c_peercred_and_bridge(const char *base_tmp) {
     mctx.cred = (dijun_peer_cred_t){ 4210, 1000U, 1000U };
     CHECK(dijun_verify_peer_socket(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
           "C1 system UID 1000 rejected -EACCES");
+    mctx.cred = (dijun_peer_cred_t){ 4211, 20010044U, 20010044U };
+    CHECK(dijun_verify_peer_socket(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
+          "C1 retired legacy com.dijun.control rejected -EACCES");
 
     close(sv[0]);
     close(sv[1]);
@@ -1046,8 +1050,8 @@ static void test_suite_c_peercred_and_bridge(const char *base_tmp) {
     CHECK(ctrl_bridge_dispatch_package_install("/data/not_a_pkg.sh", msg, sizeof(msg)) < 0,
           "C2 non-package extension rejected");
 
-    CHECK(ctrl_bridge_set_group1_perf_display(2, 1, 0, 1, 0, 1, 1, 2) < 0,
-          "C2 set_group1 fails closed when socket absent (zero direct .conf write)");
+    CHECK(ctrl_bridge_set_battery(80, 1, 1, 90, 1, 0) < 0,
+          "C2 set_battery fails closed when socket absent (zero direct .conf write)");
     CHECK(ctrl_bridge_arm_reboot_target(1, "", msg, sizeof(msg)) < 0,
           "C2 arm_reboot fails closed when socket absent (zero direct misc write)");
 
@@ -1092,7 +1096,7 @@ static void test_suite_c_peercred_and_bridge(const char *base_tmp) {
           "C3 bridge log_export(full) ok");
 
     /* Read-only agent MUST reject privileged write/reboot/install with -ENOTSUP */
-    CHECK(ctrl_bridge_set_group2_charging(80, 1, 1, 90, 1, 0) == -ENOTSUP,
+    CHECK(ctrl_bridge_set_battery(80, 1, 1, 90, 1, 0) == -ENOTSUP,
           "C3 read-only agent rejects WRITE_CONF with -ENOTSUP");
     CHECK(ctrl_bridge_arm_reboot_target(1, "", msg, sizeof(msg)) == -ENOTSUP,
           "C3 read-only agent rejects ARM_REBOOT with -ENOTSUP");
@@ -1220,6 +1224,11 @@ static void test_suite_d_concurrent_stress(const char *base_tmp) {
     CHECK(fd_before >= 0 && fd_after == fd_before, "D1 fd_delta == 0 (zero file descriptor leaks)");
 }
 
+static void *log_tsan_warmup_fn(void *arg) {
+    (void)arg;
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     const char *base_tmp = (argc > 1 && argv[1][0]) ? argv[1] : NULL;
     if (!base_tmp) {
@@ -1228,11 +1237,24 @@ int main(int argc, char **argv) {
     }
     (void)mkdir_p_test(base_tmp);
 
+    {
+        pthread_t wt;
+        if (pthread_create(&wt, NULL, log_tsan_warmup_fn, NULL) == 0) {
+            (void)pthread_join(wt, NULL);
+        }
+    }
+    int fd_before = count_open_fds();
+
     test_suite_a_sanitizer();
     test_suite_b_collector(base_tmp);
     test_suite_c_peercred_and_bridge(base_tmp);
     test_suite_d_concurrent_stress(base_tmp);
 
-    printf("ALPHA_DIJUN_CONTROL_TESTS PASS=%d FAIL=%d\n", g_pass, g_fail);
-    return (g_fail == 0) ? 0 : 1;
+    int fd_after = count_open_fds();
+    int fd_delta = (fd_before >= 0 && fd_after >= 0) ? (fd_after - fd_before) : -1;
+    CHECK(fd_delta == 0, "Final whole-process fd_delta == 0");
+
+    printf("ALPHA_DIJUN_CONTROL_TESTS PASS=%d FAIL=%d fd_before=%d fd_after=%d fd_delta=%d\n",
+           g_pass, g_fail, fd_before, fd_after, fd_delta);
+    return (g_fail == 0 && fd_delta == 0) ? 0 : 1;
 }

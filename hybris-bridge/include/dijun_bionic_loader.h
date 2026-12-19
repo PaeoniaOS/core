@@ -90,6 +90,7 @@ int dijun_loader_audit_elf_closure(const char **dso_paths,
 const char *dijun_bionic_dso_soname(const dijun_bionic_dso_t *dso);
 uintptr_t dijun_bionic_dso_base(const dijun_bionic_dso_t *dso);
 dijun_bionic_dso_t *dijun_bionic_ns_find_by_name(dijun_bionic_namespace_t *ns, const char *name);
+int dijun_bionic_ns_contains_dso(dijun_bionic_namespace_t *ns, const void *cand);
 
 /* Active namespace registry for isolated dlopen/dlsym/dl_iterate_phdr callbacks */
 void dijun_bionic_ns_set_active(dijun_bionic_namespace_t *ns);

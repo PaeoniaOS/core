@@ -56,10 +56,15 @@ typedef enum {
 
     /* Privileged control operations routed away from HAP sandbox;
      * strictly rejected (-ENOTSUP) by the read-only log collector agent. */
-    DIJUN_OP_GET_STATE      = 10U,
-    DIJUN_OP_WRITE_CONF     = 11U,
-    DIJUN_OP_ARM_REBOOT     = 12U,
-    DIJUN_OP_INSTALL_PKG    = 13U
+    DIJUN_OP_GET_STATE        = 10U,
+    DIJUN_OP_WRITE_CONF       = 11U,
+    DIJUN_OP_ARM_REBOOT       = 12U,
+    DIJUN_OP_INSTALL_PKG      = 13U,
+    DIJUN_OP_F2F3_LUT_CTL     = 14U,
+    DIJUN_OP_ANCO_CTL         = 15U,
+    DIJUN_OP_SET_TORCH        = 16U,
+    DIJUN_OP_POWER_ACTION     = 17U,
+    DIJUN_OP_GAME_BRIDGE_SYNC = 18U
 } dijun_ipc_opcode_t;
 
 typedef struct {

@@ -1,0 +1,145 @@
+{
+  "version": {
+    "curVersion": "1.0.0"
+  },
+  "searchPages": [
+    {
+      "pageTitle": "$string:app_name",
+      "pageDescription": "$string:module_desc",
+      "entryKey": "car_rescue_assist_entry",
+      "params": "",
+      "path": [
+        "$string:SearchPathSystem_label",
+        "$string:app_name"
+      ],
+      "searchItems": [
+        {
+          "itemName": "uniohos_device_enhancement_hub",
+          "itemTitle": "$string:app_name",
+          "itemDescription": "$string:module_desc",
+          "icon": "",
+          "alias": "设备增强|设备增强服务|shebeizengqiang|shebei|zengqiang|device enhancement|device services"
+        }
+      ]
+    },
+    {
+      "pageTitle": "$string:SectionBattery_label",
+      "pageDescription": "$string:SectionBattery_summary",
+      "entryKey": "car_rescue_assist_entry",
+      "params": "battery",
+      "path": [
+        "$string:SearchPathSystem_label",
+        "$string:app_name",
+        "$string:SectionBattery_label"
+      ],
+      "searchItems": [
+        {
+          "itemName": "uniohos_section_battery",
+          "itemTitle": "$string:SectionBattery_label",
+          "itemDescription": "$string:SectionBattery_summary",
+          "icon": "",
+          "alias": "快充|旁路供电|充电上限|功率上限|电池|更多电池设置|无线充电|50W|PPS|无线反充|kuaichong|panglu|chongdian|dianchi|battery|bypass|watt"
+        }
+      ]
+    },
+    {
+      "pageTitle": "$string:SectionAudioHaptics_label",
+      "pageDescription": "$string:SectionAudioHaptics_summary",
+      "entryKey": "car_rescue_assist_entry",
+      "params": "audio_haptics",
+      "path": [
+        "$string:SearchPathSystem_label",
+        "$string:app_name",
+        "$string:SectionAudioHaptics_label"
+      ],
+      "searchItems": [
+        {
+          "itemName": "uniohos_section_audio_haptics",
+          "itemTitle": "$string:SectionAudioHaptics_label",
+          "itemDescription": "$string:SectionAudioHaptics_summary",
+          "icon": "",
+          "alias": "音频|触感|声音|音效|声道|震动|空间音效|DAX3|USB DAC|空间音频|头部追踪|马达|振感|yinpin|shengyin|dubi|mada|zhendong|audio|spatial_dap|haptics"
+        }
+      ]
+    },
+    {
+      "pageTitle": "$string:SectionTouchAssist_label",
+      "pageDescription": "$string:SectionTouchAssist_summary",
+      "entryKey": "accessibility_text_call",
+      "params": "touch_assist",
+      "path": [
+        "$string:SearchPathAccessibility_label",
+        "$string:SectionTouchAssist_short"
+      ],
+      "searchItems": [
+        {
+          "itemName": "uniohos_section_touch_assist",
+          "itemTitle": "$string:SectionTouchAssist_label",
+          "itemDescription": "$string:SectionTouchAssist_summary",
+          "icon": "",
+          "alias": "触控辅助|边缘防误触|湿手触控|手套模式|厚膜|防误触|chukongfuzhu|fangwuchu|shishou|shoutao|touch|mistouch"
+        }
+      ]
+    },
+    {
+      "pageTitle": "$string:SectionPrivacyPurify_label",
+      "pageDescription": "$string:SectionPrivacyPurify_summary",
+      "entryKey": "car_rescue_assist_entry",
+      "params": "privacy_purify",
+      "path": [
+        "$string:SearchPathSystem_label",
+        "$string:app_name",
+        "$string:SectionPrivacyPurify_label"
+      ],
+      "searchItems": [
+        {
+          "itemName": "uniohos_section_privacy_purify",
+          "itemTitle": "$string:SectionPrivacyPurify_label",
+          "itemDescription": "$string:SectionPrivacyPurify_summary",
+          "icon": "",
+          "alias": "隐私净化|离线定位|广告净化|OAID|遥测|yinsi|jinghua|privacy|purify"
+        }
+      ]
+    },
+    {
+      "pageTitle": "$string:SectionAndroidCompat_label",
+      "pageDescription": "$string:SectionAndroidCompat_summary",
+      "entryKey": "car_rescue_assist_entry",
+      "params": "android_compat",
+      "path": [
+        "$string:SearchPathSystem_label",
+        "$string:app_name",
+        "$string:SectionAndroidCompat_label"
+      ],
+      "searchItems": [
+        {
+          "itemName": "uniohos_section_android_compat",
+          "itemTitle": "$string:SectionAndroidCompat_label",
+          "itemDescription": "$string:SectionAndroidCompat_summary",
+          "icon": "",
+          "alias": "安卓兼容|安卓方案|安卓容器|安卓应用|指纹支付|零Root|纯净模式|GMS|microG|APK|anzhuo|rongqi|anzhuoyingyong|android|container"
+        }
+      ]
+    },
+    {
+      "pageTitle": "$string:SectionSystemTools_label",
+      "pageDescription": "$string:SectionSystemTools_summary",
+      "entryKey": "car_rescue_assist_entry",
+      "params": "system_tools",
+      "path": [
+        "$string:SearchPathSystem_label",
+        "$string:app_name",
+        "$string:SectionSystemTools_label"
+      ],
+      "searchItems": [
+        {
+          "itemName": "uniohos_section_system_tools",
+          "itemTitle": "$string:SectionSystemTools_label",
+          "itemDescription": "$string:SectionSystemTools_summary",
+          "icon": "",
+          "alias": "系统工具|高级重启|恢复模式|Recovery|Fastboot|Bootloader|手电筒|调光|诊断日志|chongqi|shoudiantong|rizhi|reboot|torch|log"
+        }
+      ]
+    }
+  ]
+}

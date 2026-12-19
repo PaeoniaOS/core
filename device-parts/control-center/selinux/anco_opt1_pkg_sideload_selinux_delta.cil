@@ -1,0 +1,33 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; AUDIT-FIX-DIJUNCONTROL-OPTION1-APK-SIDELOAD-VIA-NATIVE-BMS-BROKER
+;; Minimal Day-0 Enforcing=1 SELinux CIL Delta (0 new domains, 0 base_typeattr_, 17 pure allow AVs)
+;;
+;; Verification Gate (4-way uncached strict secilc35 -v -O without -N on #494 + #495 11-CIL base):
+;;   - Retail: 379/27 (+0/+0, headers_sha256 exact match 0624425d381b)
+;;   - Dev   : 653/36 (+0/+0, headers_sha256 exact match 63859faf3209)
+;;   - PRE-DENY -> POST-ALLOW: 17/17 Retail & 17/17 Dev (0 redundancy)
+;;   - MUST_DENY_87: 87/87 DENY/XDENY (0 breaches on Retail & Dev)
+;;
+;; 1. dijun_anco_container (/vendor/bin/dijun_anco_opt1_pkg_ctl) -> native Huawei isulad.sock
+;;    (/data/service/el1/public/rgm_engine/isula/isulad.sock, via O_PATH search on /data/service).
+;;    Zero CAP_SYS_ADMIN / CAP_DAC_OVERRIDE; zero rules added to dijun_pkg_direct or init.
+(allow dijun_anco_container data_service_file_40 (dir (search)))
+(allow dijun_anco_container ohos_isula_40 (unix_stream_socket (connectto)))
+(allow dijun_anco_container ohos_isula_socket_file_40 (sock_file (getattr write)))
+
+;; 2. dijun_anco_container -> Option 1 container APK staging & cmd package output capture
+;;    (/data/virt_service/rgm_hmos/anco_hmos_data/local/tmp/dijun_pkg_stage -> shell_data_file).
+;;    Host dijun_anco_opt1_pkg_ctl inherits supplementary gid=shell (2000) from init.dijun.ctrl_agent.cfg
+;;    to mkdir dijun_pkg_stage (0755, uid=0) inside 0771 shell:shell /data/local/tmp with caps=[] and
+;;    zero CAP_DAC_OVERRIDE. Inside rgm_hmos, isulad execs /system/bin/sh (stock ohos_lxc -> aoco_shell
+;;    typetransition, uid=0 matching file owner so zero aoco_shell CAP_DAC_OVERRIDE needed);
+;;    aoco_shell opens staged APK as FD 0 and output file as FD 1/2, streaming via
+;;    `cmd package install -r -S <bytes> < apk` so system_server never calls open() on shell_data_file
+;;    and natively triggers AncoBmsBrokerAdapter -> host bms_broker (SA 66816).
+(allow dijun_anco_container shell_data_file_40 (dir (add_name create getattr remove_name search write)))
+(allow dijun_anco_container shell_data_file_40 (file (create getattr open read unlink write)))
+
+;; 3. dijun_ctrl_agent -> dijun_anco_container bounded timeout termination
+;;    Mirrors existing dijun_pkg_direct -> dijun_anco_container process:sigkill so a hung helper
+;;    cannot block dijun_ctrl_agent's waitpid while holding srv->write_mtx.
+(allow dijun_ctrl_agent dijun_anco_container (process (sigkill)))

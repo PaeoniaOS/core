@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
 
 #define DIJUN_BUILTIN_NPU_EROFS_PATH "/vendor/etc/sidecar/npu_runtime.erofs"
 #define DIJUN_LEGACY_NPU_EROFS_PATH  "/data/dijun-ext/npu_runtime.erofs"
@@ -22,6 +23,33 @@
 #define DIJUN_PERSIST_SELINUX_CONTEXT_OPT "context=u:object_r:dijun_sidecar_file:s0"
 #define DIJUN_HOST_MALI_HYBRIS_DIR "/vendor/lib64/mali_hybris"
 #define DIJUN_HOST_MALI_CL_DAEMON_BIN "/vendor/bin/dijun_mali_cl_daemon"
+#define DIJUN_HOST_BIONIC_DNSPROXYD_SOCK "/dev/unix/socket/dijun/bionic_dnsproxyd"
+#define DIJUN_SIDECAR_DNSPROXYD_SOCK     "/dev/socket/dnsproxyd"
+#define DIJUN_SIDECAR_DNSPROXYD_REL_TARGET "../unix/socket/dijun/bionic_dnsproxyd"
+#define DIJUN_BUILTIN_MITEE_PAY_EROFS_PATH "/vendor/etc/sidecar/mitee_pay_sidecar_assets.erofs"
+#define DIJUN_LEGACY_MITEE_PAY_EROFS_PATH  "/data/dijun-ext/mitee_pay_sidecar_assets.erofs"
+#define DIJUN_DEFAULT_MITEE_PAY_EROFS_PATH DIJUN_BUILTIN_MITEE_PAY_EROFS_PATH
+#define DIJUN_SIDECAR_MITEE_PAY_MOUNTPOINT "/mnt/vendor/mitee_pay_assets"
+#define DIJUN_HOST_MITEE_PAY_ADAPTER_BIN   "/vendor/bin/dijun_mitee_pay_sidecar_adapter"
+#define DIJUN_HOST_MITEE_PAY_SHARED_DIR    "/data/vendor/dijun_mitee_pay"
+#define DIJUN_HOST_MITEE_PAY_PIN_STATE_DIR "/data/vendor/dijun_mitee_pay/pin_state"
+#define DIJUN_HOST_MITEE_PAY_CTL_SOCK      "/data/vendor/dijun_mitee_pay/host_ctl.sock"
+#define DIJUN_HOST_MITEE_PAY_UPSTREAM_SOCK "/data/vendor/dijun_mitee_pay/upstream.sock"
+#define DIJUN_HOST_SPATIALIZER_WORKER_BIN  "/vendor/bin/dijun_spatializer_worker"
+#define DIJUN_HOST_HT_DAEMON_BIN           "/vendor/bin/dijun_ht_daemon"
+#define DIJUN_SIDECAR_SPATIALIZER_SOCK     "/dev/unix/socket/dijun/spatializer.v1"
+#define DIJUN_SIDECAR_HT_SOCK              "/dev/unix/socket/dijun/headtracker.v1"
+#define DIJUN_SIDECAR_SPATIALIZER_LIB      "/vendor/lib64/soundfx/libswspatializeraidl.so"
+#define DIJUN_SIDECAR_SPATIALIZER_XML      "/odm/etc/spatial_dap/dax-default-spatializer.xml"
+#define DIJUN_SPATIALIZER_ENABLE_PROP      "persist.dijun.bt.spatializer.enable"
+
+struct dijun_sock_ident {
+    bool    valid;
+    dev_t   dev;
+    ino_t   ino;
+    int64_t ctime_sec;
+    int64_t ctime_nsec;
+};
 
 enum dijun_sidecar_stage {
     DIJUN_STAGE_S0 = 0,
@@ -38,6 +66,7 @@ struct dijun_init_opts {
     const char *modem_erofs;
     const char *npu_erofs;
     const char *uwb_erofs;
+    const char *mitee_pay_erofs;
     bool allow_fastcharge_auth;
     bool enable_nfc_bridge;
     bool dry_run;
@@ -130,9 +159,31 @@ const char *dijun_resolve_npu_erofs_path(const char *requested_npu_erofs,
 const char *dijun_resolve_uwb_erofs_path(const char *requested_uwb_erofs,
                                          bool (*readable_fn)(const char *));
 
+/* Resolves optional Stage S4 MiTEE payment read-only Sidecar assets EROFS (safe NULL skip if absent). */
+const char *dijun_resolve_mitee_pay_erofs_path(const char *requested_mpay_erofs,
+                                               bool (*readable_fn)(const char *));
+
+/* Extracts full (dev, ino, ctime) socket identity to prevent F2FS/ext4/tmpfs inode-reuse blackouts. */
+bool dijun_mpay_sock_ident_from_stat(const struct stat *st, struct dijun_sock_ident *out);
+bool dijun_mpay_sock_ident_equal(const struct dijun_sock_ident *a, const struct dijun_sock_ident *b);
+
+/* Atomically publishes 0644 <shared_dir>/boot_id from proc_boot_id_path (zero fchmod, symlink-safe).
+ * When boot_id changes (new boot generation) or is absent, atomically sweeps cross-reboot stale
+ * state/ files, pin_state/last_unlock_ms, and host_ctl.sock/upstream.sock BEFORE writing boot_id;
+ * when boot_id already matches current boot, returns 0 with zero writes and zero unlinks. */
+int dijun_publish_mpay_boot_id(const char *shared_dir, const char *proc_boot_id_path);
+
 /* Resolves built-in /vendor/etc/sidecar micro EROFS container (hyper_fusion, anco_engine_r5,
  * npu_runtime, uwb_fw) before optional /data/dijun-ext fallback. */
 const char *dijun_resolve_sidecar_micro_erofs(const char *name_or_path,
                                               bool (*readable_fn)(const char *));
+
+/* Wires <sidecar_root>/dev/socket/dnsproxyd as a symlink to the shared IPC socket
+ * (default "../unix/socket/dijun/bionic_dnsproxyd" -> /dev/unix/socket/dijun/bionic_dnsproxyd)
+ * so Sidecar Bionic libc (gnss_daemon/agnss_proxy) reaches host dijun_gnss_bridge's embedded
+ * bionic_dnsproxyd without inode drift across bridge restarts.
+ * Uses only lstat/readlink/mkdir/unlink/symlink (ZERO rename, ZERO chmod/fchmod) so it stays
+ * 100% ALLOW under Enforcing=1 where dijun_sidecar_tmpfs:lnk_file rename is denied. */
+int dijun_wire_sidecar_dnsproxyd_symlink(const char *sidecar_root, const char *target_override);
 
 #endif /* DIJUN_SIDECAR_MOUNTS_H */

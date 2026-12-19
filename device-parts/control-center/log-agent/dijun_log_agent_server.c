@@ -34,7 +34,7 @@ void dijun_peer_policy_defaults(dijun_peer_policy_t *pol) {
     if (!pol) return;
     memset(pol, 0, sizeof(*pol));
     snprintf(pol->proc_root, sizeof(pol->proc_root), "/proc");
-    snprintf(pol->allowed_cmdline, sizeof(pol->allowed_cmdline), "com.dijun.control");
+    snprintf(pol->allowed_cmdline, sizeof(pol->allowed_cmdline), "org.uniohos.device.services");
     pol->allow_root_uid = 1;
     pol->require_cmdline_for_root = 0;
     pol->allow_ohos_app_uid_range = 1;
@@ -139,21 +139,120 @@ static int is_ohos_app_uid(uid_t uid) {
     return (app_part >= OHOS_APP_UID_MIN && app_part <= OHOS_APP_UID_MAX);
 }
 
-static int cmdline_matches_bundle(const char *a0, size_t a0_len, const char *bundle) {
-    size_t want_len = strlen(bundle);
-    if (want_len == 0U || a0_len < want_len) return 0;
-    if (memcmp(a0, bundle, want_len) != 0) return 0;
-    if (a0_len == want_len) return 1;
-    /* Allow Stage-model UIExtensionAbility / extension process suffix "<bundle>:<ext>"
-     * while rejecting spoofed sibling bundle names like "<bundle>.evil" or "<bundle>2". */
-    if (a0[want_len] != ':' || a0_len == want_len + 1U) return 0;
-    for (size_t i = want_len + 1U; i < a0_len; ++i) {
-        unsigned char c = (unsigned char)a0[i];
-        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                 (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':';
-        if (!ok) return 0;
+#define DIJUN_LOG_PROC_ARGV0_MAX         255U
+#define DIJUN_LOG_PROC_CMDLINE_MAX_TOTAL 16384U
+
+static int log_suffix_matches_exact_or_inst_digits(const char *sfx, size_t slen,
+                                                   const char *base_name) {
+    size_t blen = strlen(base_name);
+    if (slen < blen || memcmp(sfx, base_name, blen) != 0) return 0;
+    if (slen == blen) return 1;
+    if (sfx[blen] != ':') return 0;
+    size_t dlen = slen - (blen + 1U);
+    if (dlen == 0U || dlen > 6U) return 0;
+    for (size_t i = blen + 1U; i < slen; ++i) {
+        if (sfx[i] < '0' || sfx[i] > '9') return 0;
     }
     return 1;
+}
+
+static int cmdline_matches_bundle(const char *a0, size_t a0_len, const char *bundle) {
+    if (!a0 || !bundle) return 0;
+    size_t want_len = strlen(bundle);
+    if (want_len == 0U || a0_len < want_len) return 0;
+    for (size_t i = 0U; i < a0_len; ++i) {
+        unsigned char c = (unsigned char)a0[i];
+        if (c < 0x21U || c > 0x7EU) return 0;
+        if (c == '.' && i + 1U < a0_len && a0[i + 1U] == '.') return 0;
+    }
+    if (memcmp(a0, bundle, want_len) != 0) return 0;
+    if (a0_len == want_len) return 1;
+    /* Least-privilege allowlist aligned with dijun_ctrl_agent (R3.2-A):
+     * allow exact "<bundle>:sys/commonUI[:<1..6 digits>]" and declared DijunControl extensions
+     * ("SettingsMenuExtAbility", "QuickControlTileExtAbility"); reject arbitrary suffixes. */
+    if (a0[want_len] != ':' || a0_len == want_len + 1U) return 0;
+    const char *sfx = a0 + want_len + 1U;
+    size_t slen = a0_len - (want_len + 1U);
+    if (log_suffix_matches_exact_or_inst_digits(sfx, slen, "sys/commonUI") ||
+        log_suffix_matches_exact_or_inst_digits(sfx, slen, "SettingsMenuExtAbility") ||
+        log_suffix_matches_exact_or_inst_digits(sfx, slen, "QuickControlTileExtAbility")) {
+        return 1;
+    }
+    return 0;
+}
+
+static int verify_proc_cmdline_log(int pdfd, const char *allowed_bundle,
+                                   char *reason_out, size_t reason_cap) {
+    int fd = openat(pdfd, "cmdline", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        int e = errno;
+        if (reason_out && reason_cap) {
+            snprintf(reason_out, reason_cap, "proc_cmdline_read_failed(errno=%d)", e);
+        }
+        return -EACCES;
+    }
+    char argv0[DIJUN_LOG_PROC_ARGV0_MAX + 1U];
+    size_t a0_len = 0U;
+    size_t total = 0U;
+    /* 0 = reading argv[0], 1 = saw CR/LF (text fixture EOL), 2 = saw NUL (kernel /proc cmdline) */
+    int trail_mode = 0;
+    char chunk[512];
+    for (;;) {
+        ssize_t n = read(fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            if (reason_out && reason_cap) {
+                snprintf(reason_out, reason_cap, "proc_cmdline_read_failed(errno=%d)", e);
+            }
+            return -EACCES;
+        }
+        if (n == 0) break;
+        if (total + (size_t)n > DIJUN_LOG_PROC_CMDLINE_MAX_TOTAL) {
+            close(fd);
+            if (reason_out && reason_cap) snprintf(reason_out, reason_cap, "proc_cmdline_oversize");
+            return -EACCES;
+        }
+        total += (size_t)n;
+        for (ssize_t i = 0; i < n; ++i) {
+            char ch = chunk[i];
+            if (trail_mode == 0) {
+                if (ch == '\0') {
+                    trail_mode = 2;
+                } else if (ch == '\n' || ch == '\r') {
+                    trail_mode = 1;
+                } else {
+                    if (a0_len >= DIJUN_LOG_PROC_ARGV0_MAX) {
+                        close(fd);
+                        if (reason_out && reason_cap) {
+                            snprintf(reason_out, reason_cap, "proc_cmdline_argv0_oversize");
+                        }
+                        return -EACCES;
+                    }
+                    argv0[a0_len++] = ch;
+                }
+            } else if ((trail_mode == 2 && ch != '\0') ||
+                       (trail_mode == 1 && ch != '\n' && ch != '\r')) {
+                close(fd);
+                if (reason_out && reason_cap) {
+                    snprintf(reason_out, reason_cap, "cmdline_extra_argv_rejected");
+                }
+                return -EACCES;
+            }
+        }
+    }
+    close(fd);
+    if (total == 0U || a0_len == 0U) {
+        if (reason_out && reason_cap) snprintf(reason_out, reason_cap, "proc_cmdline_empty");
+        return -EACCES;
+    }
+    argv0[a0_len] = '\0';
+    if (!cmdline_matches_bundle(argv0, a0_len, allowed_bundle)) {
+        if (reason_out && reason_cap) snprintf(reason_out, reason_cap, "cmdline_mismatch");
+        return -EACCES;
+    }
+    return 0;
 }
 
 int dijun_verify_peer_socket(int client_fd, const dijun_peer_policy_t *pol,
@@ -212,7 +311,7 @@ int dijun_verify_peer_socket(int client_fd, const dijun_peer_policy_t *pol,
         return -EACCES;
     }
 
-    char stat1[1024], stat2[1024], status[2048], cmdline[256];
+    char stat1[1024], stat2[1024], status[4096];
     uint64_t st_time1 = 0U, st_time2 = 0U;
 
     if (read_proc_file(pdfd, "stat", stat1, sizeof(stat1)) <= 0 ||
@@ -230,21 +329,8 @@ int dijun_verify_peer_socket(int client_fd, const dijun_peer_policy_t *pol,
     }
 
     if (need_cmdline) {
-        ssize_t cl = read_proc_file(pdfd, "cmdline", cmdline, sizeof(cmdline));
-        if (cl <= 0) {
+        if (verify_proc_cmdline_log(pdfd, pol->allowed_cmdline, reason_out, reason_cap) != 0) {
             close(pdfd);
-            if (reason_out && reason_cap) snprintf(reason_out, reason_cap, "proc_cmdline_empty");
-            return -EACCES;
-        }
-        /* Match exact argv[0] (terminated by '\0' or end of file, trim trailing newline for mock files) */
-        size_t a0_len = 0U;
-        while (a0_len < (size_t)cl && cmdline[a0_len] != '\0' &&
-               cmdline[a0_len] != '\n' && cmdline[a0_len] != '\r') {
-            a0_len++;
-        }
-        if (!cmdline_matches_bundle(cmdline, a0_len, pol->allowed_cmdline)) {
-            close(pdfd);
-            if (reason_out && reason_cap) snprintf(reason_out, reason_cap, "cmdline_mismatch");
             return -EACCES;
         }
     }
@@ -614,6 +700,20 @@ static void handle_client_fd(dijun_agent_server_t *srv, int cfd) {
     case DIJUN_OP_GET_STATE:
         send_err_json(cfd, hdr.opcode, -ENOTSUP,
                       "只读日志代理不提供硬件控制状态写入服务");
+        break;
+    case DIJUN_OP_F2F3_LUT_CTL:
+        send_err_json(cfd, hdr.opcode, -ENOTSUP,
+                      "只读日志代理拒绝执行 F-2/F-3 LUT 控制写入 (Fail-Closed)");
+        break;
+    case DIJUN_OP_ANCO_CTL:
+        send_err_json(cfd, hdr.opcode, -ENOTSUP,
+                      "只读日志代理拒绝执行安卓容器控制操作 (Fail-Closed)");
+        break;
+    case DIJUN_OP_SET_TORCH:
+    case DIJUN_OP_POWER_ACTION:
+    case DIJUN_OP_GAME_BRIDGE_SYNC:
+        send_err_json(cfd, hdr.opcode, -ENOTSUP,
+                      "只读日志代理拒绝执行设备控制/电源/游戏桥接操作 (Fail-Closed)");
         break;
     default:
         send_err_json(cfd, hdr.opcode, -ENOSYS, "未知 IPC 操作码");

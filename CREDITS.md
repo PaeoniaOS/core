@@ -2,7 +2,7 @@
 
 # Credits & Upstream Open-Source Attribution
 
-UniOHOS builds upon the following open-source projects and specifications:
+PaeoniaOS builds upon the following open-source projects and specifications:
 
 - **OpenHarmony Project** (`Apache-2.0`): HDI/VDI interface contracts, `init`, `samgr`, and ArkTS system extension APIs.
 - **LLVM Project (`libc++`)** (`Apache-2.0 WITH LLVM-exception`): Standard C++ header compatibility site configuration referenced in `hybris-bridge` (copyright LLVM Project contributors).

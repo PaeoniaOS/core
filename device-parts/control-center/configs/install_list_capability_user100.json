@@ -1,0 +1,27 @@
+{
+  "schema_version": "uniohos-device-services-user100-capability/v2",
+  "bundleName": "org.uniohos.device.services",
+  "owner_id": "1709834500321156967",
+  "min_version_code": 3000000,
+  "sync_targets": [
+    "/system/etc/app/install_list_capability.json",
+    "/system/variant/phone/base/etc/app/install_list_capability.json"
+  ],
+  "capability_entry": {
+    "bundleName": "org.uniohos.device.services",
+    "pkg_integrity": [
+      "1709834500321156967"
+    ],
+    "singleton": false,
+    "removable": false,
+    "keepAlive": false,
+    "allowAppDesktopIconHide": true,
+    "allowAppUsePrivilegeExtension": true,
+    "allowAbilityExcludeFromMissions": true,
+    "allowAppRunWhenDeviceFirstLocked": true,
+    "allowCommonEvent": [
+      "usual.event.gameservice.GAME_STATUS_CHANGE_UNI",
+      "usual.event.gameservice.GAME_STATUS_PROPERTY_CHANGE_UNI"
+    ]
+  }
+}

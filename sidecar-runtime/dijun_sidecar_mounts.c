@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <linux/fs.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,7 @@ int dijun_parse_init_args(int argc, char **argv, struct dijun_init_opts *opts)
     opts->modem_erofs = NULL;
     opts->npu_erofs = DIJUN_DEFAULT_NPU_EROFS_PATH;
     opts->uwb_erofs = DIJUN_DEFAULT_UWB_EROFS_PATH;
+    opts->mitee_pay_erofs = DIJUN_DEFAULT_MITEE_PAY_EROFS_PATH;
     opts->allow_fastcharge_auth = false;
     opts->enable_nfc_bridge = false;
     opts->dry_run = false;
@@ -67,6 +69,9 @@ int dijun_parse_init_args(int argc, char **argv, struct dijun_init_opts *opts)
         } else if (strncmp(arg, "--uwb-erofs=", 12) == 0) {
             const char *v = arg + 12;
             opts->uwb_erofs = (v[0] == '\0' || strcmp(v, "none") == 0) ? NULL : v;
+        } else if (strncmp(arg, "--mitee-pay-erofs=", 18) == 0) {
+            const char *v = arg + 18;
+            opts->mitee_pay_erofs = (v[0] == '\0' || strcmp(v, "none") == 0) ? NULL : v;
         } else if (strcmp(arg, "--allow-fastcharge-auth") == 0) {
             opts->allow_fastcharge_auth = true;
         } else if (strcmp(arg, "--enable-nfc-bridge") == 0) {
@@ -432,15 +437,16 @@ int dijun_copy_ro_block_to_sparse_file(const char *src_path, const char *dst_pat
 
     uint64_t total_size = 0;
     if (S_ISBLK(st.st_mode)) {
-        if (ioctl(in_fd, BLKGETSIZE64, &total_size) != 0) {
-            off_t end_off = lseek(in_fd, 0, SEEK_END);
-            if (end_off <= 0) {
-                int err = (end_off < 0) ? -errno : -EINVAL;
-                close(in_fd);
-                return err;
-            }
+        /* Prefer lseek(SEEK_END) before BLKGETSIZE64 so Enforcing=1 never needs
+         * dev_block_file:blk_file {ioctl} on raw UFS block nodes. */
+        off_t end_off = lseek(in_fd, 0, SEEK_END);
+        if (end_off > 0) {
             (void)lseek(in_fd, 0, SEEK_SET);
             total_size = (uint64_t)end_off;
+        } else if (ioctl(in_fd, BLKGETSIZE64, &total_size) != 0) {
+            int err = (end_off < 0) ? -errno : -EINVAL;
+            close(in_fd);
+            return err;
         }
     } else if (S_ISREG(st.st_mode)) {
         if (st.st_size < 0) {
@@ -869,6 +875,29 @@ const char *dijun_resolve_uwb_erofs_path(const char *requested_uwb_erofs,
     return NULL;
 }
 
+const char *dijun_resolve_mitee_pay_erofs_path(const char *requested_mpay_erofs,
+                                               bool (*readable_fn)(const char *))
+{
+    if (!requested_mpay_erofs || requested_mpay_erofs[0] == '\0' ||
+        strcmp(requested_mpay_erofs, "none") == 0) {
+        return NULL;
+    }
+    bool (*chk)(const char *) = readable_fn ? readable_fn : default_cam_erofs_readable;
+    if (strcmp(requested_mpay_erofs, DIJUN_BUILTIN_MITEE_PAY_EROFS_PATH) == 0 ||
+        strcmp(requested_mpay_erofs, DIJUN_LEGACY_MITEE_PAY_EROFS_PATH) == 0) {
+        if (chk(DIJUN_BUILTIN_MITEE_PAY_EROFS_PATH)) return DIJUN_BUILTIN_MITEE_PAY_EROFS_PATH;
+        if (chk(DIJUN_LEGACY_MITEE_PAY_EROFS_PATH)) return DIJUN_LEGACY_MITEE_PAY_EROFS_PATH;
+        return NULL;
+    }
+    if (chk(requested_mpay_erofs)) {
+        return requested_mpay_erofs;
+    }
+    if (chk(DIJUN_BUILTIN_MITEE_PAY_EROFS_PATH)) {
+        return DIJUN_BUILTIN_MITEE_PAY_EROFS_PATH;
+    }
+    return NULL;
+}
+
 const char *dijun_resolve_sidecar_micro_erofs(const char *name_or_path,
                                               bool (*readable_fn)(const char *))
 {
@@ -886,6 +915,7 @@ const char *dijun_resolve_sidecar_micro_erofs(const char *name_or_path,
     } k_micro_map[] = {
         { "npu_runtime.erofs",    DIJUN_BUILTIN_NPU_EROFS_PATH,          DIJUN_LEGACY_NPU_EROFS_PATH },
         { "uwb_fw.erofs",         DIJUN_BUILTIN_UWB_EROFS_PATH,          DIJUN_LEGACY_UWB_EROFS_PATH },
+        { "mitee_pay_sidecar_assets.erofs", DIJUN_BUILTIN_MITEE_PAY_EROFS_PATH, DIJUN_LEGACY_MITEE_PAY_EROFS_PATH },
         { "hyper_fusion.erofs",   DIJUN_BUILTIN_HYPER_FUSION_EROFS_PATH, "/data/dijun-ext/hyper_fusion.erofs" },
         { "anco_engine_r5.erofs", DIJUN_BUILTIN_ANCO_ENGINE_EROFS_PATH,  "/data/dijun-ext/anco_engine_r5.erofs" },
     };
@@ -911,4 +941,313 @@ const char *dijun_resolve_sidecar_micro_erofs(const char *name_or_path,
         return NULL;
     }
     return chk(name_or_path) ? name_or_path : NULL;
+}
+
+bool dijun_mpay_sock_ident_from_stat(const struct stat *st, struct dijun_sock_ident *out)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!st || !S_ISSOCK(st->st_mode)) {
+        return false;
+    }
+    out->valid = true;
+    out->dev = st->st_dev;
+    out->ino = st->st_ino;
+    out->ctime_sec = (int64_t)st->st_ctim.tv_sec;
+    out->ctime_nsec = (int64_t)st->st_ctim.tv_nsec;
+    return true;
+}
+
+bool dijun_mpay_sock_ident_equal(const struct dijun_sock_ident *a, const struct dijun_sock_ident *b)
+{
+    if (!a || !b || !a->valid || !b->valid) {
+        return false;
+    }
+    return a->dev == b->dev &&
+           a->ino == b->ino &&
+           a->ctime_sec == b->ctime_sec &&
+           a->ctime_nsec == b->ctime_nsec;
+}
+
+static void dijun_mpay_unlink_if_type(int dirfd, const char *name, bool expect_sock)
+{
+    struct stat st;
+    if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return;
+    }
+    if (expect_sock ? S_ISSOCK(st.st_mode) : S_ISREG(st.st_mode)) {
+        (void)unlinkat(dirfd, name, 0);
+    }
+}
+
+/* [XVER-P0-1] Executed strictly inside u:r:dijun_sidecar_init:s0 (ALLOW on data_vendor
+ * dir/file/sock_file remove_name+unlink; zero chipset_init rm) ONLY when boot_id changes
+ * or is missing on a fresh boot, BEFORE atomically publishing the new boot_id. */
+static void dijun_mpay_cleanup_stale_cross_reboot(int base_dfd)
+{
+    static const char *const k_stale_state_files[] = {
+        "host_unlocked",
+        "host_fp_busy",
+        "enroll_active",
+        "anco_fg_active",
+        "lease_active",
+        "active_soter_session",
+        "last_screen_off_ms",
+        "pay_auth_active",
+        "s4_enabled",
+        "authwidget_fg",
+    };
+
+    int state_dfd = openat(base_dfd, "state", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (state_dfd >= 0) {
+        for (size_t i = 0; i < sizeof(k_stale_state_files) / sizeof(k_stale_state_files[0]); ++i) {
+            dijun_mpay_unlink_if_type(state_dfd, k_stale_state_files[i], false);
+        }
+        close(state_dfd);
+    }
+
+    int pin_dfd = openat(base_dfd, "pin_state", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (pin_dfd >= 0) {
+        dijun_mpay_unlink_if_type(pin_dfd, "last_unlock_ms", false);
+        close(pin_dfd);
+    }
+
+    dijun_mpay_unlink_if_type(base_dfd, "host_ctl.sock", true);
+    dijun_mpay_unlink_if_type(base_dfd, "upstream.sock", true);
+}
+
+static pthread_mutex_t g_mpay_bid_umask_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_mpay_bid_tmp_seq = 0u;
+
+int dijun_publish_mpay_boot_id(const char *shared_dir, const char *proc_boot_id_path)
+{
+    if (!shared_dir || !shared_dir[0]) {
+        return -EINVAL;
+    }
+    const char *src_path = (proc_boot_id_path && proc_boot_id_path[0])
+                               ? proc_boot_id_path
+                               : "/proc/sys/kernel/random/boot_id";
+    int bfd = open(src_path, O_RDONLY | O_CLOEXEC);
+    if (bfd < 0) {
+        return -errno;
+    }
+    char raw[48];
+    ssize_t rn = read(bfd, raw, sizeof(raw) - 1u);
+    close(bfd);
+    if (rn < 36) {
+        return -EIO;
+    }
+    raw[rn] = '\0';
+    char bid[40];
+    for (size_t i = 0; i < 36u; ++i) {
+        char c = raw[i];
+        bool okc = ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                    (c >= 'A' && c <= 'F') || c == '-');
+        if (!okc) {
+            return -EINVAL;
+        }
+        bid[i] = c;
+    }
+    bid[36] = '\n';
+
+    int base_dfd = open(shared_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (base_dfd < 0) {
+        return (errno == ELOOP) ? -EPERM : -errno;
+    }
+
+    bool boot_id_matches = false;
+    struct stat est;
+    if (fstatat(base_dfd, "boot_id", &est, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(est.st_mode)) {
+            close(base_dfd);
+            return -EPERM;
+        }
+        int efd = openat(base_dfd, "boot_id", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (efd >= 0) {
+            char cur[48];
+            ssize_t cn = read(efd, cur, sizeof(cur) - 1u);
+            close(efd);
+            if (cn > 0) {
+                while (cn > 0 && (cur[cn - 1] == '\n' || cur[cn - 1] == '\r')) {
+                    cn--;
+                }
+                if (cn == 36 && memcmp(cur, bid, 36u) == 0) {
+                    boot_id_matches = true;
+                    if ((est.st_mode & 0444) == 0444) {
+                        close(base_dfd);
+                        return 0;
+                    }
+                }
+            }
+        }
+    } else if (errno != ENOENT) {
+        int se = errno;
+        close(base_dfd);
+        return -(se ? se : EIO);
+    }
+
+    /* Sweep cross-reboot stale state/pin_state/sockets ONLY on new boot generation
+     * (never on same-boot mode repair or repeated verification calls). */
+    if (!boot_id_matches) {
+        dijun_mpay_cleanup_stale_cross_reboot(base_dfd);
+    }
+
+    char tmp_name[64];
+    uint32_t seq = __atomic_add_fetch(&g_mpay_bid_tmp_seq, 1u, __ATOMIC_RELAXED);
+    int tn = snprintf(tmp_name, sizeof(tmp_name), ".boot_id.%ld.%u.tmp", (long)getpid(), seq);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_name)) {
+        close(base_dfd);
+        return -ENAMETOOLONG;
+    }
+    dijun_mpay_unlink_if_type(base_dfd, tmp_name, false);
+    pthread_mutex_lock(&g_mpay_bid_umask_mu);
+    mode_t old_um = umask(0022);
+    int fd = openat(base_dfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)0644);
+    int oerr = errno;
+    (void)umask(old_um);
+    pthread_mutex_unlock(&g_mpay_bid_umask_mu);
+    if (fd < 0) {
+        close(base_dfd);
+        return -(oerr ? oerr : EIO);
+    }
+    size_t off = 0u;
+    bool ok = true;
+    while (off < 37u) {
+        ssize_t w;
+        do {
+            w = write(fd, bid + off, 37u - off);
+        } while (w < 0 && errno == EINTR);
+        if (w <= 0) {
+            ok = false;
+            break;
+        }
+        off += (size_t)w;
+    }
+    close(fd);
+    if (!ok || renameat(base_dfd, tmp_name, base_dfd, "boot_id") != 0) {
+        int rerr = errno;
+        (void)unlinkat(base_dfd, tmp_name, 0);
+        close(base_dfd);
+        return -(rerr ? rerr : EIO);
+    }
+    close(base_dfd);
+    return 0;
+}
+
+static bool root_has_dotdot_segment(const char *p)
+{
+    const char *cur = p;
+    while (*cur) {
+        while (*cur == '/') cur++;
+        if (!*cur) break;
+        const char *seg = cur;
+        while (*cur && *cur != '/') cur++;
+        size_t len = (size_t)(cur - seg);
+        if (len == 2u && seg[0] == '.' && seg[1] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool has_ctrl_char(const char *s)
+{
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20u || *p == 0x7fu) return true;
+    }
+    return false;
+}
+
+static bool symlinkat_matches_target(int dirfd, const char *name, const char *target, size_t tlen)
+{
+    char cur[512];
+    if (tlen >= sizeof(cur)) return false;
+    ssize_t rl = readlinkat(dirfd, name, cur, sizeof(cur));
+    return (rl >= 0 && (size_t)rl == tlen && memcmp(cur, target, tlen) == 0);
+}
+
+int dijun_wire_sidecar_dnsproxyd_symlink(const char *sidecar_root, const char *target_override)
+{
+    if (!sidecar_root || sidecar_root[0] != '/') return -EINVAL;
+    if (has_ctrl_char(sidecar_root) || root_has_dotdot_segment(sidecar_root)) return -EINVAL;
+
+    const char *target = target_override ? target_override : DIJUN_SIDECAR_DNSPROXYD_REL_TARGET;
+    size_t tlen = strlen(target);
+    if (tlen == 0u || tlen >= 256u || has_ctrl_char(target)) return -EINVAL;
+
+    size_t rlen = strlen(sidecar_root);
+    while (rlen > 0u && sidecar_root[rlen - 1u] == '/') {
+        rlen--;
+    }
+
+    char dev_dir[512];
+    if (rlen >= sizeof(dev_dir) - sizeof("/dev/socket/dnsproxyd")) {
+        return -ENAMETOOLONG;
+    }
+    int n_dev = snprintf(dev_dir, sizeof(dev_dir), "%.*s/dev", (int)rlen, sidecar_root);
+    if (n_dev < 0 || (size_t)n_dev >= sizeof(dev_dir)) return -ENAMETOOLONG;
+
+    /* Anchor on O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC dirfds to eliminate TOCTOU symlink races. */
+    int dev_fd = open(dev_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dev_fd < 0) {
+        return (errno == ELOOP) ? -ENOTDIR : -errno;
+    }
+
+    int sock_fd = openat(dev_fd, "socket", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sock_fd < 0) {
+        int saved = errno;
+        if (saved != ENOENT) {
+            close(dev_fd);
+            return (saved == ELOOP) ? -ENOTDIR : -saved;
+        }
+        if (mkdirat(dev_fd, "socket", 0755) != 0 && errno != EEXIST) {
+            int me = errno;
+            close(dev_fd);
+            return -me;
+        }
+        sock_fd = openat(dev_fd, "socket", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (sock_fd < 0) {
+            int oe = errno;
+            close(dev_fd);
+            return (oe == ELOOP) ? -ENOTDIR : -oe;
+        }
+    }
+    close(dev_fd);
+
+    static const char k_name[] = "dnsproxyd";
+    struct stat st;
+    if (fstatat(sock_fd, k_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            close(sock_fd);
+            return -EISDIR;
+        }
+        if (S_ISLNK(st.st_mode) && symlinkat_matches_target(sock_fd, k_name, target, tlen)) {
+            close(sock_fd);
+            return 0;
+        }
+        if (unlinkat(sock_fd, k_name, 0) != 0 && errno != ENOENT) {
+            int ue = errno;
+            close(sock_fd);
+            return -ue;
+        }
+    } else if (errno != ENOENT) {
+        int se = errno;
+        close(sock_fd);
+        return -se;
+    }
+
+    if (symlinkat(target, sock_fd, k_name) != 0) {
+        int saved = errno;
+        if (saved == EEXIST &&
+            fstatat(sock_fd, k_name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISLNK(st.st_mode) &&
+            symlinkat_matches_target(sock_fd, k_name, target, tlen)) {
+            close(sock_fd);
+            return 0;
+        }
+        close(sock_fd);
+        return -saved;
+    }
+    close(sock_fd);
+    return 0;
 }

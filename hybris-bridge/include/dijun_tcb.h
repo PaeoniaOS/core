@@ -13,7 +13,7 @@ extern "C" {
 #define DIJUN_TCB_SHADOW_BYTES   0x200U
 #define DIJUN_TCB_MAX_DEPTH      64U
 #define DIJUN_TCB_MAX_MOD_TLS    16U
-#define DIJUN_TCB_MAP_CAP        2048U /* power of 2 */
+#define DIJUN_TCB_MAP_CAP        4096U /* power of 2 */
 #define DIJUN_TCB_MAP_TOMBSTONE  1ULL
 
 /* Bionic AArch64 fixed TPIDR_EL0 slot indices */
@@ -44,6 +44,10 @@ typedef struct dijun_bionic_tcb {
 typedef struct dijun_tcb_block {
     uint8_t            musl_pthread_shadow[DIJUN_TCB_SHADOW_BYTES];
     dijun_bionic_tcb_t bionic;
+    uint32_t           dtor_defer_passes;
+    uint32_t           bionic_dtor_epoch;
+    uint32_t           dtor_last_epoch;
+    uint32_t           _dtor_pad;
 } dijun_tcb_block_t;
 
 typedef struct dijun_tcb_map_slot {
@@ -96,12 +100,37 @@ typedef struct dijun_tlsdesc_arg {
 intptr_t dijun_tlsdesc_resolve_c(const dijun_tlsdesc_arg_t *arg);
 size_t dijun_tcb_active_count(void);
 void dijun_tcb_reset_for_test(void);
+void dijun_tcb_install_host_signal_guards(void);
+int dijun_tcb_install_host_signal_guard_for_sig(int sig);
+void *dijun_tcb_signal_guard_unwrap(int sig, void *host_fn);
+void *dijun_tcb_signal_guard_prev_fn(int sig);
+size_t dijun_tcb_tombstone_count_for_test(void);
+void dijun_tcb_register_bionic_dtor_hook(void);
+void dijun_tcb_note_bionic_dtor_ran(void);
+
+#define DIJUN_BIONIC_SIGALTSTACK_BYTES (64U * 1024U)
+typedef struct dijun_tcb_thread_altstack {
+    void  *buf;
+    size_t size;
+    void  *prev_sp;
+    size_t prev_size;
+    int    prev_flags;
+    int    installed;
+    int    have_prev;
+} dijun_tcb_thread_altstack_t;
+
+int dijun_tcb_thread_altstack_install(dijun_tcb_thread_altstack_t *st, size_t bytes);
+void dijun_tcb_thread_altstack_release(dijun_tcb_thread_altstack_t *st);
 
 /* Static read-only AArch64 trampoline allocators */
 void *dijun_tramp_wrap_bionic_fn(void *raw_bionic_fn);
 void *dijun_tramp_wrap_host_fn(void *raw_host_fn);
 size_t dijun_tramp_bionic_used(void);
 size_t dijun_tramp_host_used(void);
+#if !defined(__aarch64__)
+void dijun_tramp_host_restore_for_test(size_t prev_used);
+void dijun_tcb_reset_sig_guard_for_test(int sig);
+#endif
 
 #ifdef __aarch64__
 /* AArch64 assembly R_AARCH64_TLSDESC entry (expects ptrdiff_t in x0, preserves x1..x18,q0..q31) */

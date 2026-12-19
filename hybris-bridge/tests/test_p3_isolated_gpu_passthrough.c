@@ -280,6 +280,84 @@ static int run_zero_byte_tier1_skip_in_child(const char *egl_dual, const char *g
     return 0;
 }
 
+static int run_u2_vk_fallback_ab_and_afbc_in_child(const char *vk_dual,
+                                                   const char *sb_dir,
+                                                   const char *hybris_so) {
+    /* Verify non-root DIJUN_VK_FALLBACK_PATH A/B channel (DIJUN_MALI_ALLOW_HOTBIND unset)
+     * in BOTH scenarios:
+     *   mode 0: isolated sandbox / hybris absent (DIJUN_MALI_HYBRIS_SO_PATH=/nonexistent)
+     *   mode 1: real-device non-root A/B with solidified libdijun_mali_hybris.so PRESENT
+     *           and DIJUN_GPU_ENGINE=panvk routing directly to DIJUN_VK_FALLBACK_PATH
+     * plus default LINEAR vs DIJUN_PANVK_ALLOW_AFBC=1 on the REAL lazy-dlopen libvulkan_dijun_dual.so! */
+    int max_mode = (hybris_so && hybris_so[0]) ? 1 : 0;
+    for (int mode = 0; mode <= max_mode; ++mode) {
+        for (int allow_afbc = 0; allow_afbc <= 1; ++allow_afbc) {
+            pid_t pid = fork();
+            assert(pid >= 0);
+            if (pid == 0) {
+                char vk_ab_path[512];
+                snprintf(vk_ab_path, sizeof(vk_ab_path), "%s/libvulkan_panfrost_fallback.so", sb_dir);
+
+                unsetenv("DIJUN_MALI_ALLOW_HOTBIND");
+                if (allow_afbc) {
+                    setenv("DIJUN_PANVK_ALLOW_AFBC", "1", 1);
+                } else {
+                    unsetenv("DIJUN_PANVK_ALLOW_AFBC");
+                }
+                if (mode == 1) {
+                    setenv("DIJUN_MALI_HYBRIS_SO_PATH", hybris_so, 1);
+                    setenv("DIJUN_GPU_ENGINE", "panvk", 1);
+                } else {
+                    unsetenv("DIJUN_GPU_ENGINE");
+                    setenv("DIJUN_MALI_HYBRIS_SO_PATH", "/nonexistent/no_hybris/libdijun_mali_hybris.so", 1);
+                }
+                setenv("DIJUN_MALI_VENDOR_DIR", "/nonexistent/no_vendor", 1);
+                setenv("DIJUN_SANDBOX_FALLBACK_DIR", "/nonexistent/no_dev_fb", 1);
+                setenv("DIJUN_VENDOR_PASSTHROUGH_DIR", "/nonexistent/no_vp_fb", 1);
+                setenv("DIJUN_VK_FALLBACK_PATH", vk_ab_path, 1);
+
+                void *vk_h = dlopen(vk_dual, RTLD_NOW | RTLD_LOCAL);
+                assert(vk_h != NULL);
+
+                typedef VkResult (*pfn_neg)(uint32_t *);
+                typedef PFN_vkVoidFunction (*pfn_gipa)(VkInstance, const char *);
+                typedef PFN_vkVoidFunction (*pfn_gdpa)(void *, const char *);
+                typedef int32_t (*pfn_su_ohos)(void *, int32_t, uint32_t, uint64_t *);
+                typedef int (*pfn_mock_ci)(void);
+
+                pfn_neg vneg = (pfn_neg)dlsym(vk_h, "vk_icdNegotiateLoaderICDInterfaceVersion");
+                pfn_gipa vgipa = (pfn_gipa)dlsym(vk_h, "vk_icdGetInstanceProcAddr");
+                assert(vneg != NULL && vgipa != NULL);
+
+                uint32_t ver = 5U;
+                assert(vneg(&ver) == 0 && ver == 5U);
+                pfn_mock_ci fn_ci = (pfn_mock_ci)vgipa(NULL, "vkCreateInstance");
+                assert(fn_ci != NULL && fn_ci() == 0x50414E56);
+
+                pfn_gdpa gdpa = (pfn_gdpa)vgipa((VkInstance)(uintptr_t)1ULL, "vkGetDeviceProcAddr");
+                assert(gdpa != NULL);
+                pfn_su_ohos su = (pfn_su_ohos)gdpa((void *)(uintptr_t)2ULL, "vkGetSwapchainGrallocUsageOHOS");
+                pfn_su_ohos su_open = (pfn_su_ohos)gdpa((void *)(uintptr_t)2ULL, "vkGetSwapchainGrallocUsageOpenHarmony");
+                pfn_su_ohos su_gipa = (pfn_su_ohos)vgipa((VkInstance)(uintptr_t)1ULL, "vkGetSwapchainGrallocUsageOHOS");
+                assert(su != NULL && su_open == su && su_gipa == su);
+                uint64_t ohos_u = 0ULL, ohos_u2 = 0ULL;
+                assert(su((void *)(uintptr_t)2ULL, 37, 0x10U, &ohos_u) == 0);
+                assert(su_gipa((void *)(uintptr_t)2ULL, 37, 0x10U, &ohos_u2) == 0);
+                if (allow_afbc) {
+                    assert(ohos_u == 0x6ULL && ohos_u2 == 0x6ULL); /* AFBC allowed: DIJUN_HBM_USE_CPU_READ (0x1) NOT injected */
+                } else {
+                    assert(ohos_u == 0x7ULL && ohos_u2 == 0x7ULL); /* Default: DIJUN_HBM_USE_CPU_READ (0x1) injected */
+                }
+                _exit(0);
+            }
+            int st = 0;
+            assert(waitpid(pid, &st, 0) == pid);
+            assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     assert(argc == 5 || argc == 6);
@@ -306,6 +384,9 @@ int main(int argc, char **argv) {
         assert(run_vendor_hybris_load_in_child(argv[1], argv[5], argv[4]) == 0);
         printf("[OK] test_w48_p1_isolated_gpu_vendor_hybris_load (no /data/vendor -> /vendor/lib64/mali_hybris PASS)\n");
     }
+
+    assert(run_u2_vk_fallback_ab_and_afbc_in_child(argv[3], argv[4], (argc == 6) ? argv[5] : NULL) == 0);
+    printf("[OK] test_u2_vk_fallback_path_nonroot_ab_and_afbc (DIJUN_VK_FALLBACK_PATH non-root A/B hybris-absent+present + default LINEAR vs DIJUN_PANVK_ALLOW_AFBC=1 PASS)\n");
 
     printf("TEST_P3_ISOLATED_GPU_PASSTHROUGH=PASS\n");
     return 0;

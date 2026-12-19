@@ -139,7 +139,7 @@ static int parse_req_perms_array(jscan_t *j, hap_module_meta_t *meta) {
     }
 }
 
-static int scan_json_object(jscan_t *j, hap_module_meta_t *meta, int depth) {
+static int scan_json_object(jscan_t *j, hap_module_meta_t *meta, const char *parent_key, int depth) {
     if (depth > 16) return -1;
     skip_ws(j);
     if (j->pos >= j->len || j->s[j->pos] != '{') return -1;
@@ -154,16 +154,36 @@ static int scan_json_object(jscan_t *j, hap_module_meta_t *meta, int depth) {
         if (j->pos >= j->len || j->s[j->pos] != ':') return -1;
         j->pos++;
         skip_ws(j);
-        if (strcmp(key, "bundleName") == 0 && j->pos < j->len && j->s[j->pos] == '"') {
+        if (strcmp(key, "bundleName") == 0 &&
+            (depth == 0 || (depth == 1 && parent_key != NULL && strcmp(parent_key, "app") == 0)) &&
+            j->pos < j->len && j->s[j->pos] == '"') {
             char bn[256];
             if (read_json_string(j, bn, sizeof(bn)) != 0) return -1;
             if (meta->bundle_name[0] == '\0' && bn[0] != '\0') {
                 snprintf(meta->bundle_name, sizeof(meta->bundle_name), "%s", bn);
             }
-        } else if (strcmp(key, "requestPermissions") == 0 && j->pos < j->len && j->s[j->pos] == '[') {
+        } else if (strcmp(key, "bundleType") == 0 &&
+                   (depth == 0 || (depth == 1 && parent_key != NULL && strcmp(parent_key, "app") == 0)) &&
+                   j->pos < j->len && j->s[j->pos] == '"') {
+            char bt[32];
+            if (read_json_string(j, bt, sizeof(bt)) != 0) return -1;
+            if (meta->bundle_type[0] == '\0' && bt[0] != '\0') {
+                snprintf(meta->bundle_type, sizeof(meta->bundle_type), "%s", bt);
+            }
+        } else if (strcmp(key, "type") == 0 &&
+                   depth == 1 && parent_key != NULL && strcmp(parent_key, "module") == 0 &&
+                   j->pos < j->len && j->s[j->pos] == '"') {
+            char mt[32];
+            if (read_json_string(j, mt, sizeof(mt)) != 0) return -1;
+            if (meta->module_type[0] == '\0' && mt[0] != '\0') {
+                snprintf(meta->module_type, sizeof(meta->module_type), "%s", mt);
+            }
+        } else if (strcmp(key, "requestPermissions") == 0 &&
+                   (depth == 0 || (depth == 1 && parent_key != NULL && strcmp(parent_key, "module") == 0)) &&
+                   j->pos < j->len && j->s[j->pos] == '[') {
             if (parse_req_perms_array(j, meta) != 0) return -1;
         } else if (j->pos < j->len && j->s[j->pos] == '{') {
-            if (scan_json_object(j, meta, depth + 1) != 0) return -1;
+            if (scan_json_object(j, meta, key, depth + 1) != 0) return -1;
         } else {
             if (skip_json_value(j) != 0) return -1;
         }
@@ -176,8 +196,61 @@ int parse_module_json_meta(const char *json, size_t len, hap_module_meta_t *meta
     if (!json || !meta || len == 0) return -1;
     memset(meta, 0, sizeof(*meta));
     jscan_t j = { json, len, 0 };
-    if (scan_json_object(&j, meta, 0) != 0) return -1;
+    if (scan_json_object(&j, meta, NULL, 0) != 0) return -1;
     return meta->bundle_name[0] != '\0' ? 0 : -1;
+}
+
+static int scan_profile_json_object(jscan_t *j, hap_profile_meta_t *out, const char *parent_key, int depth) {
+    if (depth > 16) return -1;
+    skip_ws(j);
+    if (j->pos >= j->len || j->s[j->pos] != '{') return -1;
+    j->pos++;
+    for (;;) {
+        skip_ws(j);
+        if (j->pos >= j->len) return -1;
+        if (j->s[j->pos] == '}') { j->pos++; return 0; }
+        char key[128];
+        if (read_json_string(j, key, sizeof(key)) != 0) return -1;
+        skip_ws(j);
+        if (j->pos >= j->len || j->s[j->pos] != ':') return -1;
+        j->pos++;
+        skip_ws(j);
+        if (depth == 0 && strcmp(key, "type") == 0 && j->pos < j->len && j->s[j->pos] == '"') {
+            char v[32];
+            if (read_json_string(j, v, sizeof(v)) != 0) return -1;
+            if (out->type[0] == '\0' && v[0] != '\0') {
+                snprintf(out->type, sizeof(out->type), "%s", v);
+            }
+        } else if (depth == 0 && strcmp(key, "app-distribution-type") == 0 &&
+                   j->pos < j->len && j->s[j->pos] == '"') {
+            char v[32];
+            if (read_json_string(j, v, sizeof(v)) != 0) return -1;
+            if (out->dist_type[0] == '\0' && v[0] != '\0') {
+                snprintf(out->dist_type, sizeof(out->dist_type), "%s", v);
+            }
+        } else if (depth == 1 && parent_key != NULL && strcmp(parent_key, "bundle-info") == 0 &&
+                   strcmp(key, "bundle-name") == 0 && j->pos < j->len && j->s[j->pos] == '"') {
+            char v[192];
+            if (read_json_string(j, v, sizeof(v)) != 0) return -1;
+            if (out->bundle_name[0] == '\0' && v[0] != '\0') {
+                snprintf(out->bundle_name, sizeof(out->bundle_name), "%s", v);
+            }
+        } else if (j->pos < j->len && j->s[j->pos] == '{') {
+            if (scan_profile_json_object(j, out, key, depth + 1) != 0) return -1;
+        } else {
+            if (skip_json_value(j) != 0) return -1;
+        }
+        skip_ws(j);
+        if (j->pos < j->len && j->s[j->pos] == ',') j->pos++;
+    }
+}
+
+int parse_provision_profile_json_meta(const char *json, size_t len, hap_profile_meta_t *out) {
+    if (!json || !out || len == 0) return -1;
+    memset(out, 0, sizeof(*out));
+    jscan_t j = { json, len, 0 };
+    if (scan_profile_json_object(&j, out, NULL, 0) != 0) return -1;
+    return out->bundle_name[0] != '\0' ? 0 : -1;
 }
 
 typedef struct {
@@ -242,7 +315,7 @@ int generate_provision_profile_json_ex(const hap_module_meta_t *meta,
     int is_debug = (profile_type && strcmp(profile_type, "debug") == 0) ? 1 : 0;
     const char *eff_type = is_debug ? "debug" : "release";
     const char *eff_dist = dist_type;
-    if (is_debug && strcmp(dist_type, "enterprise_normal") == 0) {
+    if (is_debug && (strcmp(dist_type, "app_gallery") == 0 || strcmp(dist_type, "none") == 0)) {
         eff_dist = "none";
     }
 

@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0
- * host_gles_verify.c - Real-GPU Host EGL+GLES3 offscreen verification & 120Hz benchmark.
+ * host_gles_verify.c - Real-GPU Host 1440x3200 EGL+GLES3 Option-C Verification & Streamer.
  *
- * Uses headless EGL_PLATFORM_SURFACELESS_MESA / Pbuffer on host GPU (e.g. RTX 5060)
- * to render native 1440x3200 frames directly through the EXACT same C11/GLSL ES 3.00
- * engine used on ARM64 HarmonyOS, verifies OLED pure-black borders, centering,
- * non-empty emblem + wordmark pixels, and benchmarks 120 consecutive 2K frames.
+ * Modes:
+ *   (default)                  : Render keyframe gates for all 3 themes, verify centers/bboxes/
+ *                                OLED #000000 borders/L1 seam/E2 zero-black, and benchmark 120 frames each.
+ *   --stream-theme <name>      : Stream raw RGB24 1440x3200@120fps frames to stdout for ffmpeg MP4 export.
+ *                                Names: paeonia | hmos-ring | hmos-stardust
+ *   --dump-bloom-frames <dir>  : Dump all 143 pure C11 Bloom frames as 448x448 RGBA PNG-ready raw/.bin
+ *                                for exact per-frame IoU comparison against resvg.
  */
 #define _GNU_SOURCE
 #include <EGL/egl.h>
@@ -18,10 +21,14 @@
 #include <string.h>
 #include <time.h>
 
-#include "uniohos_renderer_gles.h"
-#include "uniohos_scene.h"
-#include "uniohos_uobp.h"
-#include "uniohos_wordmark.h"
+#include "paeonia_assets_data.h"
+#include "paeonia_bloom_vec_data.h"
+#include "paeonia_colorspace.h"
+#include "paeonia_kinematics.h"
+#include "paeonia_lz4.h"
+#include "paeonia_renderer_gles.h"
+#include "paeonia_uobp.h"
+#include "paeonia_vec_raster.h"
 
 static void *host_gl_loader(const char *name, void *user)
 {
@@ -32,63 +39,17 @@ static void *host_gl_loader(const char *name, void *user)
     return p;
 }
 
+static void *host_gl_loader_no_fbo(const char *name, void *user)
+{
+    if (name && strcmp(name, "glGenFramebuffers") == 0) return NULL;
+    return host_gl_loader(name, user);
+}
+
 static double now_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
-}
-
-static int write_ppm_flip(const char *path, const uint8_t *rgba, int w, int h)
-{
-    FILE *fp = fopen(path, "wb");
-    if (!fp) return -1;
-    fprintf(fp, "P6\n%d %d\n255\n", w, h);
-    uint8_t *row = (uint8_t *)malloc((size_t)w * 3u);
-    if (!row) {
-        fclose(fp);
-        return -1;
-    }
-    for (int y = h - 1; y >= 0; --y) {
-        const uint8_t *src = rgba + (size_t)y * (size_t)w * 4u;
-        for (int x = 0; x < w; ++x) {
-            row[x * 3 + 0] = src[x * 4 + 0];
-            row[x * 3 + 1] = src[x * 4 + 1];
-            row[x * 3 + 2] = src[x * 4 + 2];
-        }
-        fwrite(row, 1, (size_t)w * 3u, fp);
-    }
-    free(row);
-    fclose(fp);
-    return 0;
-}
-
-static int check_oled_border(const uint8_t *rgba, int w, int h, int margin)
-{
-    int max_rgb = 0;
-    for (int y = 0; y < h; ++y) {
-        int y_border = (y < margin || y >= h - margin);
-        for (int x = 0; x < w; ++x) {
-            if (!y_border && x >= margin && x < w - margin) continue;
-            const uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x) * 4u;
-            if (p[0] > max_rgb) max_rgb = p[0];
-            if (p[1] > max_rgb) max_rgb = p[1];
-            if (p[2] > max_rgb) max_rgb = p[2];
-        }
-    }
-    return max_rgb;
-}
-
-static int check_max_rgb(const uint8_t *rgba, int w, int h)
-{
-    int max_rgb = 0;
-    size_t npx = (size_t)w * (size_t)h;
-    for (size_t i = 0; i < npx; ++i) {
-        if (rgba[i * 4u + 0u] > max_rgb) max_rgb = rgba[i * 4u + 0u];
-        if (rgba[i * 4u + 1u] > max_rgb) max_rgb = rgba[i * 4u + 1u];
-        if (rgba[i * 4u + 2u] > max_rgb) max_rgb = rgba[i * 4u + 2u];
-    }
-    return max_rgb;
 }
 
 static void write_rgb24_flip_stream(FILE *fp, const uint8_t *rgba, int w, int h, uint8_t *row)
@@ -104,191 +65,126 @@ static void write_rgb24_flip_stream(FILE *fp, const uint8_t *rgba, int w, int h,
     }
 }
 
-static inline float verify_smooth01(float x)
+static int write_ppm_flip(const char *path, const uint8_t *rgba, int w, int h)
 {
-    if (x <= 0.0f) return 0.0f;
-    if (x >= 1.0f) return 1.0f;
-    return x * x * (3.0f - 2.0f * x);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    fprintf(fp, "P6\n%d %d\n255\n", w, h);
+    uint8_t *row = (uint8_t *)malloc((size_t)w * 3u);
+    if (!row) { fclose(fp); return -1; }
+    write_rgb24_flip_stream(fp, rgba, w, h, row);
+    free(row);
+    fclose(fp);
+    return 0;
+}
+
+typedef struct {
+    int x0, y0, x1, y1;
+    int w, h;
+    double cx, cy;
+    int corner_max;
+    int peak;
+} frame_metrics_t;
+
+static frame_metrics_t measure_frame(const uint8_t *rgba, int w, int h, int y_min, int y_max, int thresh)
+{
+    frame_metrics_t m;
+    memset(&m, 0, sizeof(m));
+    m.x0 = w; m.y0 = h; m.x1 = -1; m.y1 = -1;
+    for (int y = 0; y < h; ++y) {
+        const int sy = (h - 1) - y; /* top-down y */
+        const uint8_t *row = rgba + (size_t)y * (size_t)w * 4u;
+        for (int x = 0; x < w; ++x) {
+            int r = row[x * 4 + 0], g = row[x * 4 + 1], b = row[x * 4 + 2];
+            int mx = r > g ? r : g;
+            if (b > mx) mx = b;
+            if (mx > m.peak) m.peak = mx;
+            if ((x < 24 || x >= w - 24) && (sy < 24 || sy >= h - 24)) {
+                if (mx > m.corner_max) m.corner_max = mx;
+            }
+            if (sy >= y_min && sy <= y_max && mx > thresh) {
+                if (x < m.x0) m.x0 = x;
+                if (x > m.x1) m.x1 = x;
+                if (sy < m.y0) m.y0 = sy;
+                if (sy > m.y1) m.y1 = sy;
+            }
+        }
+    }
+    if (m.x1 >= m.x0 && m.y1 >= m.y0) {
+        m.w = m.x1 - m.x0 + 1;
+        m.h = m.y1 - m.y0 + 1;
+        m.cx = 0.5 * (double)(m.x0 + m.x1);
+        m.cy = 0.5 * (double)(m.y0 + m.y1);
+    }
+    return m;
+}
+
+static int max_abs_diff(const uint8_t *a, const uint8_t *b, int w, int h)
+{
+    int md = 0;
+    size_t npx = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < npx; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            int d = abs((int)a[i * 4 + c] - (int)b[i * 4 + c]);
+            if (d > md) md = d;
+        }
+    }
+    return md;
+}
+
+static int dump_bloom_frames(const char *out_dir)
+{
+    uint8_t *raw = (uint8_t *)malloc(PAEONIA_BLOOM_RAW_BYTES);
+    uint8_t *rgba = (uint8_t *)calloc(448u * 448u * 4u, 1u);
+    if (!raw || !rgba) { free(raw); free(rgba); return 1; }
+    if (paeonia_lz4_decompress_safe(k_paeonia_bloom_lz4, PAEONIA_BLOOM_LZ4_BYTES,
+                                    raw, PAEONIA_BLOOM_RAW_BYTES) != (int)PAEONIA_BLOOM_RAW_BYTES) {
+        free(raw); free(rgba); return 1;
+    }
+    paeonia_vec_raster_t vr;
+    if (paeonia_vec_raster_init(&vr, 448, 448, 8192) != 0) {
+        free(raw); free(rgba); return 1;
+    }
+    char path[512];
+    for (uint32_t f = 0; f < PAEONIA_BLOOM_FRAME_COUNT; ++f) {
+        if (paeonia_vec_raster_bloom_frame(&vr, raw, PAEONIA_BLOOM_RAW_BYTES,
+                                           PAEONIA_BLOOM_FRAME_COUNT, f,
+                                           PAEONIA_BLOOM_COORD_SCALE,
+                                           510.5f - 380.0f, 510.5f - 380.0f, 760.0f,
+                                           rgba) != 0) {
+            paeonia_vec_raster_free(&vr); free(raw); free(rgba); return 1;
+        }
+        snprintf(path, sizeof(path), "%s/c_frame_%03u.rgba", out_dir, f);
+        FILE *fp = fopen(path, "wb");
+        if (!fp) { paeonia_vec_raster_free(&vr); free(raw); free(rgba); return 1; }
+        fwrite(rgba, 1, 448u * 448u * 4u, fp);
+        fclose(fp);
+    }
+    paeonia_vec_raster_free(&vr);
+    free(raw);
+    free(rgba);
+    printf("DUMP_BLOOM_FRAMES_OK count=%u sz=448x448\n", PAEONIA_BLOOM_FRAME_COUNT);
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
-    const char *sdf_path = (argc > 1 && argv[1][0]) ? argv[1] : "";
-    const char *out_dir  = (argc > 2 && argv[2][0]) ? argv[2] : ".";
-    const char *mode_arg = (argc > 3 && argv[3][0]) ? argv[3] : "";
-    const char *uobp_dir = (argc > 4 && argv[4][0]) ? argv[4] : "";
-    int W = 1440;
-    int H = 3200;
+    const char *mode_arg  = (argc > 1) ? argv[1] : "--verify";
+    const char *out_dir   = (argc > 2) ? argv[2] : ".";
+    const char *theme_arg = (argc > 3) ? argv[3] : "paeonia";
+    const char *arg4      = (argc > 4) ? argv[4] : NULL;
 
-    /* 1. Pure C math + wordmark + UOB1 self-tests (runs even under ASan/UBSan!) */
-    uniohos_wordmark_atlas_t atlas_builtin;
-    if (uniohos_wordmark_synth_builtin(&atlas_builtin) != 0) {
-        fprintf(stderr, "FAIL: builtin SDF synth\n");
-        return 1;
-    }
-    uniohos_wordmark_atlas_t atlas;
-    if (sdf_path[0]) {
-        if (uniohos_wordmark_load_file(sdf_path, &atlas) != 0) {
-            fprintf(stderr, "FAIL: load SDF %s\n", sdf_path);
-            uniohos_wordmark_free(&atlas_builtin);
-            return 1;
-        }
-    } else {
-        atlas = atlas_builtin;
-        memset(&atlas_builtin, 0, sizeof(atlas_builtin));
+    if (strcmp(mode_arg, "--dump-bloom-frames") == 0) {
+        return dump_bloom_frames(out_dir);
     }
 
-    uniohos_config_t cfg;
-    uniohos_config_default(&cfg);
-    if (fabsf(cfg.zoom_scale - 0.74f) > 1e-4f) {
-        fprintf(stderr, "FAIL: expected default zoom_scale=0.74, got %.4f\n", cfg.zoom_scale);
-        return 1;
-    }
-    if (fabsf(cfg.speed - 0.65f) > 1e-4f) {
-        fprintf(stderr, "FAIL: expected default speed=0.65, got %.4f\n", cfg.speed);
-        return 1;
-    }
+    const int W = 1440, H = 3200;
 
-    if (strcmp(mode_arg, "--cpu-only") == 0) {
-        uniohos_scene_state_t st;
-        for (int k = 0; k <= 320; ++k) {
-            double t = (double)k * 0.02;
-            uniohos_solve_scene(&cfg, t, 0.0, atlas.base_x_upm, &st);
-            if (!isfinite(st.ring_center_y) || !isfinite(st.fluid_amp) || !isfinite(st.mid_half_len) ||
-                !isfinite(st.y_bot) || !isfinite(st.bend_alpha) || !isfinite(st.mid_hw) || !isfinite(st.ripple_amp)) {
-                fprintf(stderr, "FAIL: non-finite scene state at t=%.2f\n", t);
-                return 1;
-            }
-        }
-        /* Plan C 120Hz kinematics & anti-regression checks @ 0.65x (zero stall, bounded jerk, opt_bounce) */
-        {
-            const double dt = 1.0 / 120.0;
-            const int n_steps = 360; /* anim_t in [0.40, 3.40] => story_t in [0.26, 2.21] */
-            double yb[360], ty[360], ry[360], gp[360];
-            double min_gap = 1e9, max_yb = -1e9, max_ry = -1e9, max_deg = 0.0;
-            for (int i = 0; i < n_steps; ++i) {
-                double anim_t = 0.40 + (double)i * dt;
-                double st_t = anim_t * (double)cfg.speed;
-                uniohos_solve_scene(&cfg, st_t, 0.0, atlas.base_x_upm, &st);
-                double a = (double)st.bend_alpha;
-                double ha = 0.5 * a;
-                double sinc_ha = fabs(ha) < 1e-4 ? (1.0 - ha * ha / 6.0) : (sin(ha) / ha);
-                yb[i] = (double)st.y_bot;
-                ty[i] = yb[i] + (double)st.mid_half_len * 0.5 * a * sinc_ha * sinc_ha;
-                ry[i] = (double)st.ring_center_y;
-                gp[i] = (ry[i] - (double)st.ring_radius) - yb[i];
-                if (gp[i] < min_gap) min_gap = gp[i];
-                if (yb[i] > max_yb) max_yb = yb[i];
-                if (st_t <= 1.72 && ry[i] > max_ry) max_ry = ry[i];
-                double deg = a * (180.0 / 3.14159265358979323846);
-                if (deg > max_deg) max_deg = deg;
-            }
-            int stall_frames = 0;
-            for (int i = 0; i < n_steps - 1; ++i) {
-                double st_t = (0.40 + (double)i * dt) * (double)cfg.speed;
-                double v = (yb[i + 1] - yb[i]) / dt;
-                if (st_t >= 0.40 && st_t <= 0.58 && fabs(v) < 0.2) stall_frames++;
-            }
-            double max_j_yb = 0.0, max_j_ty = 0.0, max_j_ry = 0.0, max_j_gp = 0.0;
-            const double inv_dt3 = 1.0 / (dt * dt * dt);
-            for (int i = 0; i < n_steps - 3; ++i) {
-                double j1 = fabs(yb[i + 3] - 3.0 * yb[i + 2] + 3.0 * yb[i + 1] - yb[i]) * inv_dt3;
-                double j2 = fabs(ty[i + 3] - 3.0 * ty[i + 2] + 3.0 * ty[i + 1] - ty[i]) * inv_dt3;
-                double j3 = fabs(ry[i + 3] - 3.0 * ry[i + 2] + 3.0 * ry[i + 1] - ry[i]) * inv_dt3;
-                double j4 = fabs(gp[i + 3] - 3.0 * gp[i + 2] + 3.0 * gp[i + 1] - gp[i]) * inv_dt3;
-                if (j1 > max_j_yb) max_j_yb = j1;
-                if (j2 > max_j_ty) max_j_ty = j2;
-                if (j3 > max_j_ry) max_j_ry = j3;
-                if (j4 > max_j_gp) max_j_gp = j4;
-            }
-            if (stall_frames != 0 || max_j_ty >= 14000.0 || max_j_yb >= 6000.0 ||
-                max_j_ry >= 6000.0 || max_j_gp >= 5000.0 ||
-                min_gap < 95.0 || min_gap > 103.0 ||
-                max_yb < -189.0 || max_yb > -187.0 ||
-                max_ry < 86.0 || max_ry > 88.0 ||
-                max_deg < 55.0 || max_deg > 57.0) {
-                fprintf(stderr,
-                        "FAIL: Plan C kinematics stall=%d j_ty=%.1f j_yb=%.1f j_ry=%.1f j_gp=%.1f "
-                        "min_gap=%.2f max_yb=%.2f max_ry=%.2f max_deg=%.2f\n",
-                        stall_frames, max_j_ty, max_j_yb, max_j_ry, max_j_gp,
-                        min_gap, max_yb, max_ry, max_deg);
-                return 1;
-            }
-            /* Exact rest settle before breath loop (story_t=1.60) */
-            uniohos_solve_scene(&cfg, 1.60, 0.0, atlas.base_x_upm, &st);
-            const double exp_rad = 54.0 * 3.14159265358979323846 / 180.0;
-            if (fabs((double)st.y_bot - (-190.0)) > 1e-3 ||
-                fabs((double)st.ring_center_y - 84.0) > 1e-3 ||
-                fabs((double)st.bend_alpha - exp_rad) > 1e-4 ||
-                fabs((double)st.mid_hw - 30.0) > 1e-3 ||
-                fabs((double)st.ripple_amp) > 1e-4) {
-                fprintf(stderr, "FAIL: rest settle drift at story_t=1.60\n");
-                return 1;
-            }
-            /* opt_bounce=0 disables overshoot cleanly */
-            uniohos_config_t cfg_nb = cfg;
-            cfg_nb.opt_bounce = 0;
-            double nb_yb = -1e9, nb_ry = -1e9, nb_deg = 0.0;
-            for (int i = 0; i < n_steps; ++i) {
-                double st_t = (0.40 + (double)i * dt) * (double)cfg_nb.speed;
-                if (st_t > 1.71) break;
-                uniohos_solve_scene(&cfg_nb, st_t, 0.0, atlas.base_x_upm, &st);
-                if (st.y_bot > nb_yb) nb_yb = st.y_bot;
-                if (st.ring_center_y > nb_ry) nb_ry = st.ring_center_y;
-                double d = (double)st.bend_alpha * (180.0 / 3.14159265358979323846);
-                if (d > nb_deg) nb_deg = d;
-            }
-            if (nb_yb > -189.95 || nb_ry > 84.05 || nb_deg > 54.05) {
-                fprintf(stderr, "FAIL: opt_bounce=0 overshoot nb_yb=%.3f nb_ry=%.3f nb_deg=%.3f\n",
-                        nb_yb, nb_ry, nb_deg);
-                return 1;
-            }
-            printf("PLAN_C_KINEMATICS=PASS stall=%d tipJ=%.1f botJ=%.1f ringJ=%.1f gapJ=%.1f "
-                   "min_gap=%.2f ring_ov=%+.2f arc_ov=%+.2f max_deg=%.2f no_bounce_ok=1\n",
-                   stall_frames, max_j_ty, max_j_yb, max_j_ry, max_j_gp,
-                   min_gap, max_ry - 84.0, max_yb - (-190.0), max_deg);
-        }
-        if (uobp_dir[0]) {
-            const char *names[3] = {
-                "part_15th_120fps.uobp",
-                "part_hyperos_loop_120fps.uobp",
-                "part_hmos_stardust_120fps.uobp"
-            };
-            for (int i = 0; i < 3; ++i) {
-                char p[512];
-                snprintf(p, sizeof(p), "%s/%s", uobp_dir, names[i]);
-                uniohos_uobp_pack_t pk;
-                if (uniohos_uobp_load(p, &pk) != 0) {
-                    fprintf(stderr, "FAIL: ASan uobp load %s\n", p);
-                    return 1;
-                }
-                uniohos_uobp_frame_t frm;
-                int nu = 0;
-                uint32_t mid = pk.total_frames / 2u;
-                if (uniohos_uobp_get_frame(&pk, 0u, &frm, &nu) != 0 ||
-                    uniohos_uobp_get_frame(&pk, mid, &frm, &nu) != 0 ||
-                    uniohos_uobp_get_frame(&pk, pk.total_frames - 1u, &frm, &nu) != 0) {
-                    fprintf(stderr, "FAIL: ASan uobp decode %s\n", p);
-                    uniohos_uobp_free(&pk);
-                    return 1;
-                }
-                uniohos_uobp_free(&pk);
-            }
-        }
-        printf("CPU_SANITIZER_SUITE=PASS atlas=%ux%u from_file=%d zoom=%.2f speed=%.2f\n",
-               atlas.atlas_w, atlas.atlas_h, atlas.from_file, cfg.zoom_scale, cfg.speed);
-        uniohos_wordmark_free(&atlas);
-        uniohos_wordmark_free(&atlas_builtin);
-        return 0;
-    }
-
-    /* 2. Headless EGL surfaceless / device-platform context on real host GPU */
     EGLDisplay dpy = EGL_NO_DISPLAY;
     PFNEGLGETPLATFORMDISPLAYEXTPROC get_plat =
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
     PFNEGLQUERYDEVICESEXTPROC query_devs =
         (PFNEGLQUERYDEVICESEXTPROC)eglGetProcAddress("eglQueryDevicesEXT");
-
     if (get_plat && query_devs) {
         EGLDeviceEXT devs[8];
         EGLint ndev = 0;
@@ -299,9 +195,7 @@ int main(int argc, char **argv)
     if (dpy == EGL_NO_DISPLAY && get_plat) {
         dpy = get_plat(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     }
-    if (dpy == EGL_NO_DISPLAY) {
-        dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    }
+    if (dpy == EGL_NO_DISPLAY) dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
 
     EGLint maj = 0, min = 0;
     if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, &maj, &min)) {
@@ -309,7 +203,6 @@ int main(int argc, char **argv)
         return 1;
     }
     eglBindAPI(EGL_OPENGL_ES_API);
-
     static const EGLint cfg_a[] = {
         EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
@@ -335,13 +228,12 @@ int main(int argc, char **argv)
     if (!h_gles) h_gles = dlopen("libGLESv2.so", RTLD_LAZY | RTLD_LOCAL);
 
     char err[256] = {0};
-    uniohos_gles_renderer_t *r = uniohos_gles_create(host_gl_loader, h_gles, &atlas, err, sizeof(err));
+    paeonia_gles_renderer_t *r = paeonia_gles_create(host_gl_loader, h_gles, err, sizeof(err));
     if (!r) {
-        fprintf(stderr, "FAIL: uniohos_gles_create: %s\n", err);
+        fprintf(stderr, "FAIL: paeonia_gles_create: %s\n", err);
         return 1;
     }
 
-    /* Create native 1440x3200 RGBA8 FBO */
     GLuint fbo = 0, tex = 0;
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -357,63 +249,47 @@ int main(int argc, char **argv)
     uint8_t *rgba = (uint8_t *)malloc((size_t)W * (size_t)H * 4u);
     if (!rgba) return 1;
 
-    /* Optional raw RGB24 stream export for standalone 1440x3200@120fps MP4 generation */
-    if (strcmp(mode_arg, "--stream-uniohos74") == 0 ||
-        strcmp(mode_arg, "--stream-15th-uniohos74") == 0 ||
-        strcmp(mode_arg, "--stream-15th-wake-uniohos74") == 0) {
-        int with_intro = (strcmp(mode_arg, "--stream-uniohos74") != 0);
-        int wake_sync  = (strcmp(mode_arg, "--stream-15th-wake-uniohos74") == 0);
-        uniohos_uobp_pack_t pk15;
-        memset(&pk15, 0, sizeof(pk15));
-        if (with_intro) {
-            char p15[512];
-            snprintf(p15, sizeof(p15), "%s/part_15th_120fps.uobp", uobp_dir);
-            if (uniohos_uobp_load(p15, &pk15) != 0) {
-                fprintf(stderr, "FAIL: load %s\n", p15);
-                return 1;
-            }
-        }
-        double intro_off = wake_sync ? 0.750 : 0.0;
-        double intro_end = 1.700 - intro_off;
-        double stg2_beg  = 1.820 - intro_off;
-        int total_frames = with_intro ? (wake_sync ? 630 : 720) : 504; /* 5.25s, 6.0s or 4.2s @ 120fps */
+    if (strcmp(mode_arg, "--stream-theme") == 0) {
         uint8_t *row = (uint8_t *)malloc((size_t)W * 3u);
         if (!row) return 1;
-        for (int f = 0; f < total_frames; ++f) {
-            double anim_t = (double)f / 120.0;
-            if (with_intro) {
-                if (anim_t < intro_end) {
-                    double t_src = intro_off + anim_t;
-                    uint32_t fidx = uniohos_uobp_map_time(&pk15, t_src, NULL);
-                    float fade = (t_src > 1.458)
-                        ? (1.0f - verify_smooth01((float)((t_src - 1.458) / (1.700 - 1.458))))
-                        : 1.0f;
-                    uniohos_gles_render_uobp(r, W, H, &pk15, fidx, fade);
-                } else if (anim_t < stg2_beg) {
-                    uniohos_gles_clear_black(r, W, H);
-                } else {
-                    uniohos_scene_state_t st;
-                    uniohos_solve_scene(&cfg, (anim_t - stg2_beg) * (double)cfg.speed, 0.0, atlas.base_x_upm, &st);
-                    uniohos_gles_render(r, W, H, &st, &atlas);
+        if (strcmp(theme_arg, "paeonia") == 0) {
+            /* Match V23-Final reference duration: 6.70s = 804 frames (2.95 intro + 3.20 L1 + 0.55 E2) */
+            const int total = 804;
+            for (int f = 0; f < total; ++f) {
+                double t = (double)f / 120.0;
+                double ep = 0.0;
+                double ta = t;
+                if (t >= 6.15) {
+                    ta = 6.15;
+                    ep = (t - 6.15) / 0.45;
+                    if (ep > 1.0) ep = 1.0;
                 }
-            } else {
-                uniohos_scene_state_t st;
-                uniohos_solve_scene(&cfg, anim_t * (double)cfg.speed, 0.0, atlas.base_x_upm, &st);
-                uniohos_gles_render(r, W, H, &st, &atlas);
+                paeonia_gles_render_paeonia(r, W, H, ta, ep, PAEONIA_COLOR_MODE_8BIT_SRGB);
+                glFinish();
+                glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+                write_rgb24_flip_stream(stdout, rgba, W, H, row);
             }
-            glFinish();
-            glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-            write_rgb24_flip_stream(stdout, rgba, W, H, row);
+        } else if (strcmp(theme_arg, "hmos-ring") == 0 || strcmp(theme_arg, "hmos-stardust") == 0) {
+            if (!arg4 || !arg4[0]) { fprintf(stderr, "FAIL: missing .uobp path for %s\n", theme_arg); return 1; }
+            paeonia_uobp_pack_t pk;
+            if (paeonia_uobp_load(arg4, &pk) != 0) {
+                fprintf(stderr, "FAIL: paeonia_uobp_load(%s) failed\n", arg4);
+                return 1;
+            }
+            for (uint32_t f = 0; f < pk.total_frames; ++f) {
+                paeonia_gles_render_uobp(r, W, H, &pk, f, 1.0f, PAEONIA_COLOR_MODE_8BIT_SRGB);
+                glFinish();
+                glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+                write_rgb24_flip_stream(stdout, rgba, W, H, row);
+            }
+            paeonia_uobp_free(&pk);
         }
         fflush(stdout);
         free(row);
-        uniohos_uobp_free(&pk15);
         free(rgba);
         glDeleteTextures(1, &tex);
         glDeleteFramebuffers(1, &fbo);
-        uniohos_gles_destroy(r);
-        uniohos_wordmark_free(&atlas);
-        uniohos_wordmark_free(&atlas_builtin);
+        paeonia_gles_destroy(r);
         eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         eglDestroySurface(dpy, surf);
         eglDestroyContext(dpy, ctx);
@@ -421,103 +297,336 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    /* 3a. Verify 74% approved default scale (120px wide OLED pure-black border!) */
-    int all_border_zero = 1;
-    {
-        uniohos_scene_state_t st74;
-        uniohos_solve_scene(&cfg, 2.50, 0.0, atlas.base_x_upm, &st74);
-        uniohos_gles_render(r, W, H, &st74, &atlas);
-        glFinish();
-        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-        int b74 = check_oled_border(rgba, W, H, 120);
-        int m74 = check_max_rgb(rgba, W, H);
-        if (b74 != 0 || m74 < 200) all_border_zero = 0;
-        char ppm74[512];
-        snprintf(ppm74, sizeof(ppm74), "%s/native74_t250_wordmark.ppm", out_dir);
-        write_ppm_flip(ppm74, rgba, W, H);
-        printf("KEYFRAME_74PCT storyT=2.50 border120_max_rgb=%d peak_rgb=%d\n", b74, m74);
+    /* Verification + Keyframe dumps + 120fps Benchmarks */
+    int ok = 1;
+    char pbuf[512];
+    uint8_t *rgba_b = (uint8_t *)malloc((size_t)W * (size_t)H * 4u);
+    if (!rgba_b) return 1;
+
+    /* 1. Theme Paeonia full timeline dumps + core checks */
+    const double p_extra_ts[5] = { 0.35, 0.75, 1.45, 2.05, 4.45 };
+    const char *p_extra_ns[5] = { "t035", "t075", "t145", "t205", "t445" };
+    for (int i = 0; i < 5; ++i) {
+        paeonia_gles_render_paeonia(r, W, H, p_extra_ts[i], 0.0, PAEONIA_COLOR_MODE_8BIT_SRGB);
+        glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        snprintf(pbuf, sizeof(pbuf), "%s/paeonia_%s.ppm", out_dir, p_extra_ns[i]);
+        write_ppm_flip(pbuf, rgba, W, H);
     }
 
-    /* 3b. Verify UOB1 120fps packs on real GPU when --uobp is provided */
-    if (strcmp(mode_arg, "--uobp") == 0 && uobp_dir[0]) {
-        const char *names[3] = {
-            "part_15th_120fps.uobp",
-            "part_hyperos_loop_120fps.uobp",
-            "part_hmos_stardust_120fps.uobp"
-        };
-        const uint32_t sample_f[3] = { 90u, 75u, 435u };
-        for (int i = 0; i < 3; ++i) {
-            char p[512];
-            snprintf(p, sizeof(p), "%s/%s", uobp_dir, names[i]);
-            uniohos_uobp_pack_t pk;
-            if (uniohos_uobp_load(p, &pk) != 0) {
-                fprintf(stderr, "FAIL: GPU uobp load %s\n", p);
-                return 1;
+    paeonia_gles_render_paeonia(r, W, H, 1.00, 0.0, PAEONIA_COLOR_MODE_8BIT_SRGB);
+    glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    frame_metrics_t m_icon = measure_frame(rgba, W, H, 0, H - 1, 15);
+    snprintf(pbuf, sizeof(pbuf), "%s/paeonia_t100.ppm", out_dir);
+    write_ppm_flip(pbuf, rgba, W, H);
+    printf("PAEONIA_ICON_T100 %dx%d x=[%d..%d] y=[%d..%d] cx=%.2f cy=%.2f corner=%d\n",
+           m_icon.w, m_icon.h, m_icon.x0, m_icon.x1, m_icon.y0, m_icon.y1, m_icon.cx, m_icon.cy, m_icon.corner_max);
+    if (fabs(m_icon.cx - 719.5) > 1.5 || fabs(m_icon.cy - 1600.0) > 1.5 || m_icon.corner_max != 0) ok = 0;
+
+    paeonia_gles_render_paeonia(r, W, H, 2.95, 0.0, PAEONIA_COLOR_MODE_8BIT_SRGB);
+    glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    frame_metrics_t m_p0 = measure_frame(rgba, W, H, 0, H - 1, 15);
+    snprintf(pbuf, sizeof(pbuf), "%s/paeonia_t295.ppm", out_dir);
+    write_ppm_flip(pbuf, rgba, W, H);
+    printf("PAEONIA_LOCK_T295 %dx%d x=[%d..%d] y=[%d..%d] cx=%.2f cy=%.2f corner=%d\n",
+           m_p0.w, m_p0.h, m_p0.x0, m_p0.x1, m_p0.y0, m_p0.y1, m_p0.cx, m_p0.cy, m_p0.corner_max);
+    if (abs(m_p0.w - 1046) > 3 || abs(m_p0.h - 216) > 3 ||
+        fabs(m_p0.cx - 719.5) > 1.5 || fabs(m_p0.cy - 1599.5) > 1.5 || m_p0.corner_max != 0) ok = 0;
+
+    /* Exact raw GL 'P' stroke interior check (screen x=488..558, zero red petal contamination) */
+    int p_hist[256];
+    memset(p_hist, 0, sizeof(p_hist));
+    int p_cnt = 0;
+    for (int y = 0; y < H; ++y) {
+        const int sy = (H - 1) - y;
+        if (sy < 1520 || sy > 1670) continue;
+        const uint8_t *row_p = rgba + (size_t)y * (size_t)W * 4u;
+        for (int x = 488; x < 558; ++x) {
+            int r0 = row_p[x * 4 + 0], g0 = row_p[x * 4 + 1], b0 = row_p[x * 4 + 2];
+            int mx = r0 > g0 ? r0 : g0;
+            if (b0 > mx) mx = b0;
+            if (mx > 200) { p_hist[mx]++; p_cnt++; }
+        }
+    }
+    int p_p99 = 0, acc_p = 0, target_p = (p_cnt * 99 + 99) / 100;
+    for (int v = 0; v < 256; ++v) {
+        acc_p += p_hist[v];
+        if (acc_p >= target_p) { p_p99 = v; break; }
+    }
+    printf("PAEONIA_RAW_P_INTERIOR samples=%d p99=%d\n", p_cnt, p_p99);
+    if (p_cnt < 1000 || p_p99 != 238) ok = 0;
+
+    /* L1 loop seam check */
+    paeonia_gles_render_paeonia(r, W, H, 2.95 + 3.20, 0.0, PAEONIA_COLOR_MODE_8BIT_SRGB);
+    glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba_b);
+    int seam = max_abs_diff(rgba, rgba_b, W, H);
+    printf("PAEONIA_L1_SEAM max_rgb_diff=%d\n", seam);
+    if (seam > 1) ok = 0;
+
+    /* L1 peak sheen frame dump */
+    paeonia_gles_render_paeonia(r, W, H, 3.85, 0.0, PAEONIA_COLOR_MODE_8BIT_SRGB);
+    glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    snprintf(pbuf, sizeof(pbuf), "%s/paeonia_t385_sheen.ppm", out_dir);
+    write_ppm_flip(pbuf, rgba, W, H);
+
+    /* E2 mid-exit (t=6.38s) & zero check (t=6.65s) */
+    paeonia_gles_render_paeonia(r, W, H, 6.15, (6.38 - 6.15) / 0.45, PAEONIA_COLOR_MODE_8BIT_SRGB);
+    glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    snprintf(pbuf, sizeof(pbuf), "%s/paeonia_t638_exit.ppm", out_dir);
+    write_ppm_flip(pbuf, rgba, W, H);
+
+    paeonia_gles_render_paeonia(r, W, H, 6.15, 1.0, PAEONIA_COLOR_MODE_8BIT_SRGB);
+    glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    snprintf(pbuf, sizeof(pbuf), "%s/paeonia_t665_zero.ppm", out_dir);
+    write_ppm_flip(pbuf, rgba, W, H);
+    frame_metrics_t m_ex = measure_frame(rgba, W, H, 0, H - 1, 0);
+    printf("PAEONIA_E2_EXIT_END peak=%d corner=%d\n", m_ex.peak, m_ex.corner_max);
+    if (m_ex.peak != 0) ok = 0;
+
+    /* Perceptual E2 tail curve gate for ALL 3 themes (verify a~0.05 renders ~13/255, NEVER linear->sRGB 64/255!) */
+    double ep_tail = 0.0;
+    {
+        double lo = 0.0, hi = 1.0;
+        for (int it = 0; it < 28; ++it) {
+            double mid = 0.5 * (lo + hi);
+            paeonia_exit_state_t es;
+            pk_solve_e2_exit(mid, &es);
+            if (es.alpha > 0.05) lo = mid; else hi = mid;
+        }
+        ep_tail = 0.5 * (lo + hi);
+    }
+    const char *ring_uobp_path = (argc > 3) ? argv[3] : NULL;
+    const char *star_uobp_path = (argc > 4) ? argv[4] : NULL;
+    paeonia_uobp_pack_t pk_ring, pk_star;
+    memset(&pk_ring, 0, sizeof(pk_ring));
+    memset(&pk_star, 0, sizeof(pk_star));
+    int has_ring = (ring_uobp_path && paeonia_uobp_load(ring_uobp_path, &pk_ring) == 0);
+    int has_star = (star_uobp_path && paeonia_uobp_load(star_uobp_path, &pk_star) == 0);
+    if (!has_ring || !has_star) {
+        fprintf(stderr, "FAIL: required UOB1 packs failed to load ring=%d star=%d\n", has_ring, has_star);
+        ok = 0;
+    }
+
+    paeonia_exit_state_t ex_tail;
+    pk_solve_e2_exit(ep_tail, &ex_tail);
+    paeonia_gles_render_paeonia(r, W, H, 6.15, ep_tail, PAEONIA_COLOR_MODE_8BIT_SRGB);
+    glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    frame_metrics_t mp_t = measure_frame(rgba, W, H, 0, H - 1, 0);
+    frame_metrics_t mr_t = {0}, ms_t = {0}, mr_z = {0}, ms_z = {0};
+    if (has_ring) {
+        paeonia_gles_render_uobp(r, W, H, &pk_ring, 420u, (float)ex_tail.alpha, PAEONIA_COLOR_MODE_8BIT_SRGB);
+        glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        mr_t = measure_frame(rgba, W, H, 0, H - 1, 0);
+        paeonia_gles_render_uobp(r, W, H, &pk_ring, 420u, 0.0f, PAEONIA_COLOR_MODE_8BIT_SRGB);
+        glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        mr_z = measure_frame(rgba, W, H, 0, H - 1, 0);
+    }
+    if (has_star) {
+        paeonia_gles_render_uobp(r, W, H, &pk_star, 420u, (float)ex_tail.alpha, PAEONIA_COLOR_MODE_8BIT_SRGB);
+        glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        ms_t = measure_frame(rgba, W, H, 0, H - 1, 0);
+        paeonia_gles_render_uobp(r, W, H, &pk_star, 420u, 0.0f, PAEONIA_COLOR_MODE_8BIT_SRGB);
+        glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        ms_z = measure_frame(rgba, W, H, 0, H - 1, 0);
+    }
+    printf("E2_PERCEPTUAL_TAIL ep=%.4f (a=%.4f): paeonia=%d hmos_ring_uobp=%d hmos_star_uobp=%d\n",
+           ep_tail, ex_tail.alpha, mp_t.peak, mr_t.peak, ms_t.peak);
+    if (mp_t.peak > 16 || mr_t.peak > 16 || ms_t.peak > 16 || mr_t.peak < 10 || ms_t.peak < 10) ok = 0;
+    printf("E2_ALL_THEMES_END paeonia=%d hmos_ring_uobp=%d hmos_star_uobp=%d\n", m_ex.peak, mr_z.peak, ms_z.peak);
+    if (mr_z.peak != 0 || ms_z.peak != 0) ok = 0;
+
+    /* Also exercise 10-bit P3 shader branch for paeonia & UOB1 */
+    paeonia_gles_render_paeonia(r, W, H, 2.95, 0.0, PAEONIA_COLOR_MODE_10BIT_P3);
+    glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    frame_metrics_t m_p3 = measure_frame(rgba, W, H, 0, H - 1, 15);
+    printf("PAEONIA_MODE2_P3 peak=%d corner=%d\n", m_p3.peak, m_p3.corner_max);
+    if (m_p3.corner_max != 0 || m_p3.peak < 200) ok = 0;
+    if (has_ring) {
+        paeonia_gles_render_uobp(r, W, H, &pk_ring, 420u, 1.0f, PAEONIA_COLOR_MODE_10BIT_P3);
+        glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        frame_metrics_t mr_p3 = measure_frame(rgba, W, H, 0, H - 1, 15);
+        printf("HMOS_RING_MODE2_P3 peak=%d corner=%d\n", mr_p3.peak, mr_p3.corner_max);
+        if (mr_p3.corner_max != 0 || mr_p3.peak < 200) ok = 0;
+    }
+
+    /* 2. Theme hmos-ring 1:1 UOB1 keyframes */
+    const double ring_ts[8] = { 0.20, 0.35, 0.70, 1.20, 1.50, 2.20, 2.75, 3.50 };
+    const char *ring_ns[8] = { "t020", "t035", "t070", "t120", "t150", "t220", "t275", "t350" };
+    if (has_ring) {
+        for (int i = 0; i < 8; ++i) {
+            uint32_t fi = paeonia_uobp_map_time(&pk_ring, ring_ts[i], NULL);
+            paeonia_gles_render_uobp(r, W, H, &pk_ring, fi, 1.0f, PAEONIA_COLOR_MODE_8BIT_SRGB);
+            glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            snprintf(pbuf, sizeof(pbuf), "%s/hmos_ring_%s.ppm", out_dir, ring_ns[i]);
+            write_ppm_flip(pbuf, rgba, W, H);
+            if (i == 7) {
+                frame_metrics_t mh = measure_frame(rgba, W, H, 0, H - 1, 20);
+                printf("HMOS_RING_UOBP_SETTLED %dx%d x=[%d..%d] y=[%d..%d] cx=%.2f cy=%.2f corner=%d\n",
+                       mh.w, mh.h, mh.x0, mh.x1, mh.y0, mh.y1, mh.cx, mh.cy, mh.corner_max);
+                if (mh.corner_max != 0 || mh.w < 875 || mh.w > 910) ok = 0;
             }
-            uniohos_gles_render_uobp(r, W, H, &pk, sample_f[i], 1.0f);
-            glFinish();
-            glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-            int bmax = check_oled_border(rgba, W, H, 24);
-            int peak = check_max_rgb(rgba, W, H);
-            if (bmax != 0 || peak < 150) all_border_zero = 0;
-            if (i == 0) {
-                char ppm90[512];
-                snprintf(ppm90, sizeof(ppm90), "%s/uobp_15th_frame90_gles.ppm", out_dir);
-                write_ppm_flip(ppm90, rgba, W, H);
-            }
-            printf("UOBP_GPU_VERIFY %s frame=%u border24_max_rgb=%d peak_rgb=%d\n",
-                   names[i], sample_f[i], bmax, peak);
-            uniohos_uobp_free(&pk);
         }
     }
 
-    /* 3c. Render 5 key moments at zoom=1.00 for 1:1 shader parity against locked Master MP4 */
-    uniohos_config_t cfg100 = cfg;
-    cfg100.zoom_scale = 1.00f;
-    const double key_t[5] = { 0.34, 0.92, 1.54, 2.50, 3.15 };
-    const char  *key_name[5] = { "t034_merge", "t092_lift", "t154_starwake", "t250_wordmark", "t315_fluid" };
-    for (int k = 0; k < 5; ++k) {
-        uniohos_scene_state_t st;
-        uniohos_solve_scene(&cfg100, key_t[k], 0.0, atlas.base_x_upm, &st);
-        uniohos_gles_render(r, W, H, &st, &atlas);
-        glFinish();
-        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-        int bmax = check_oled_border(rgba, W, H, 40);
-        if (bmax != 0) all_border_zero = 0;
-        char ppm_path[512];
-        snprintf(ppm_path, sizeof(ppm_path), "%s/native_%s.ppm", out_dir, key_name[k]);
-        write_ppm_flip(ppm_path, rgba, W, H);
-        printf("KEYFRAME %s storyT=%.2f border_max_rgb=%d\n", key_name[k], key_t[k], bmax);
+    /* 3. Theme hmos-stardust 1:1 UOB1 keyframes */
+    const double star_ts[6] = { 0.20, 0.40, 1.30, 2.00, 2.70, 3.50 };
+    const char *star_ns[6] = { "t020", "t040", "t130", "t200", "t270", "t350" };
+    if (has_star) {
+        for (int i = 0; i < 6; ++i) {
+            uint32_t fi = paeonia_uobp_map_time(&pk_star, star_ts[i], NULL);
+            paeonia_gles_render_uobp(r, W, H, &pk_star, fi, 1.0f, PAEONIA_COLOR_MODE_8BIT_SRGB);
+            glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            snprintf(pbuf, sizeof(pbuf), "%s/hmos_star_%s.ppm", out_dir, star_ns[i]);
+            write_ppm_flip(pbuf, rgba, W, H);
+            if (i == 5) {
+                frame_metrics_t mt = measure_frame(rgba, W, H, 0, 2200, 20);
+                frame_metrics_t mb = measure_frame(rgba, W, H, 2500, H - 1, 20);
+                printf("HMOS_STAR_UOBP_SETTLED top=%dx%d x=[%d..%d] y=[%d..%d] bot=%dx%d x=[%d..%d] y=[%d..%d] corner=%d\n",
+                       mt.w, mt.h, mt.x0, mt.x1, mt.y0, mt.y1, mb.w, mb.h, mb.x0, mb.x1, mb.y0, mb.y1, mb.corner_max);
+                if (mt.w < 875 || mt.w > 910 || mb.w < 455 || mb.w > 475) ok = 0;
+            }
+        }
     }
 
-    /* 4. Benchmark 120 consecutive 1440x3200 frames (1 full second @ 120Hz) */
-    glFinish();
-    double b0 = now_ms();
-    for (int f = 0; f < 120; ++f) {
-        uniohos_scene_state_t st;
-        double story_t = ((double)f / 120.0) * 0.50 + 2.0;
-        uniohos_solve_scene(&cfg, story_t, 0.0, atlas.base_x_upm, &st);
-        uniohos_gles_render(r, W, H, &st, &atlas);
-    }
-    glFinish();
-    double elapsed_ms = now_ms() - b0;
-    double ms_per_frame = elapsed_ms / 120.0;
-    double max_fps = 1000.0 / (ms_per_frame > 1e-4 ? ms_per_frame : 1e-4);
-
+    /* 4. 120-frame GPU benchmarks for all 3 themes */
     printf("HOST_GPU_RENDERER=%s\n", (const char *)glGetString(GL_RENDERER));
-    printf("BENCH_1440x3200_120FRAMES total_ms=%.2f avg_ms_per_frame=%.3f est_fps=%.1f border_pure_black=%d\n",
-           elapsed_ms, ms_per_frame, max_fps, all_border_zero);
-    printf("HOST_GLES_VERIFY=%s\n", all_border_zero ? "PASS" : "FAIL");
+    glFinish();
+    double t0 = now_ms();
+    for (int f = 0; f < 120; ++f) {
+        paeonia_gles_render_paeonia(r, W, H, (double)f / 120.0, 0.0, PAEONIA_COLOR_MODE_10BIT_P3);
+    }
+    glFinish();
+    double ms_bloom = (now_ms() - t0) / 120.0;
 
+    glFinish();
+    t0 = now_ms();
+    for (int f = 0; f < 120; ++f) {
+        paeonia_gles_render_paeonia(r, W, H, 2.95 + (double)f / 120.0, 0.0, PAEONIA_COLOR_MODE_10BIT_P3);
+    }
+    glFinish();
+    double ms_l1 = (now_ms() - t0) / 120.0;
+
+    glFinish();
+    t0 = now_ms();
+    for (int f = 0; f < 60; ++f) {
+        paeonia_gles_render_paeonia(r, W, H, 1.75 + (double)f * 0.012, 0.0, PAEONIA_COLOR_MODE_10BIT_P3);
+    }
+    glFinish();
+    double ms_dof = (now_ms() - t0) / 60.0;
+
+    glFinish();
+    t0 = now_ms();
+    for (int f = 0; f < 60; ++f) {
+        double ep = 0.05 + 0.85 * ((double)f / 59.0);
+        paeonia_gles_render_paeonia(r, W, H, 6.15, ep, PAEONIA_COLOR_MODE_10BIT_P3);
+    }
+    glFinish();
+    double ms_e2_fbo = (now_ms() - t0) / 60.0;
+
+    double ms_ring = 0.0, ms_star = 0.0;
+    if (has_ring) {
+        glFinish();
+        t0 = now_ms();
+        for (int f = 0; f < 120; ++f) {
+            paeonia_gles_render_uobp(r, W, H, &pk_ring, (uint32_t)(f * 3), 1.0f, PAEONIA_COLOR_MODE_10BIT_P3);
+        }
+        glFinish();
+        ms_ring = (now_ms() - t0) / 120.0;
+    }
+    if (has_star) {
+        glFinish();
+        t0 = now_ms();
+        for (int f = 0; f < 120; ++f) {
+            paeonia_gles_render_uobp(r, W, H, &pk_star, (uint32_t)(f * 3), 1.0f, PAEONIA_COLOR_MODE_10BIT_P3);
+        }
+        glFinish();
+        ms_star = (now_ms() - t0) / 120.0;
+    }
+
+    printf("BENCH_PAEONIA_BLOOM    avg_ms=%.3f est_fps=%.1f\n", ms_bloom, 1000.0 / fmax(ms_bloom, 1e-4));
+    printf("BENCH_PAEONIA_L1       avg_ms=%.3f est_fps=%.1f\n", ms_l1, 1000.0 / fmax(ms_l1, 1e-4));
+    printf("BENCH_PAEONIA_DOF_FBO  avg_ms=%.3f est_fps=%.1f\n", ms_dof, 1000.0 / fmax(ms_dof, 1e-4));
+    printf("BENCH_PAEONIA_E2_FBO   avg_ms=%.3f est_fps=%.1f\n", ms_e2_fbo, 1000.0 / fmax(ms_e2_fbo, 1e-4));
+    printf("BENCH_HMOS_RING_UOBP   avg_ms=%.3f est_fps=%.1f\n", ms_ring, 1000.0 / fmax(ms_ring, 1e-4));
+    printf("BENCH_HMOS_STAR_UOBP   avg_ms=%.3f est_fps=%.1f\n", ms_star, 1000.0 / fmax(ms_star, 1e-4));
+    if (ms_e2_fbo >= 8.33 || ms_dof >= 8.33) ok = 0;
+    /* 4K fit=1.2 (2160x3840) zero-clipping regression test for DOF (t=2.30s) & E2 (t=6.30s, ep=0.333) */
+    {
+        const int W4 = 2160, H4 = 3840;
+        GLuint fbo4 = 0, tex4 = 0;
+        glGenFramebuffers(1, &fbo4);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo4);
+        glGenTextures(1, &tex4);
+        glBindTexture(GL_TEXTURE_2D, tex4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W4, H4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex4, 0);
+        uint8_t *rgba4 = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+                         ? (uint8_t *)malloc((size_t)W4 * (size_t)H4 * 4u) : NULL;
+        if (!rgba4) {
+            fprintf(stderr, "FAIL: 2160x3840 FBO alloc\n");
+            ok = 0;
+        } else {
+            while (glGetError() != GL_NO_ERROR) {}
+            paeonia_gles_render_paeonia(r, W4, H4, 2.30, 0.0, PAEONIA_COLOR_MODE_8BIT_SRGB);
+            glFinish(); glReadPixels(0, 0, W4, H4, GL_RGBA, GL_UNSIGNED_BYTE, rgba4);
+            frame_metrics_t m4_dof = measure_frame(rgba4, W4, H4, 0, H4 - 1, 15);
+            GLenum e_dof = glGetError();
+
+            paeonia_gles_render_paeonia(r, W4, H4, 6.15, 0.15 / 0.45, PAEONIA_COLOR_MODE_8BIT_SRGB);
+            glFinish(); glReadPixels(0, 0, W4, H4, GL_RGBA, GL_UNSIGNED_BYTE, rgba4);
+            frame_metrics_t m4_e2 = measure_frame(rgba4, W4, H4, 0, H4 - 1, 15);
+            GLenum e_e2 = glGetError();
+
+            printf("PAEONIA_4K_2160x3840_DOF x=[%d..%d] y=[%d..%d] w=%d h=%d corner=%d glerr=%u\n",
+                   m4_dof.x0, m4_dof.x1, m4_dof.y0, m4_dof.y1, m4_dof.w, m4_dof.h, m4_dof.corner_max, (unsigned)e_dof);
+            printf("PAEONIA_4K_2160x3840_E2  x=[%d..%d] y=[%d..%d] w=%d h=%d corner=%d glerr=%u\n",
+                   m4_e2.x0, m4_e2.x1, m4_e2.y0, m4_e2.y1, m4_e2.w, m4_e2.h, m4_e2.corner_max, (unsigned)e_e2);
+            /* Previously hard-clipped at x=1592; full 'S' spans ~x=1690 at E2 ep=0.333 and ~x=1670+ at DOF t=2.30s */
+            if (m4_dof.x1 < 1660 || m4_dof.y1 < 2010 || m4_dof.corner_max != 0 || e_dof != 0) ok = 0;
+            if (m4_e2.x1 < 1675 || m4_e2.y1 < 2010 || m4_e2.corner_max != 0 || e_e2 != 0) ok = 0;
+            free(rgba4);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glDeleteTextures(1, &tex4);
+        glDeleteFramebuffers(1, &fbo4);
+    }
+
+    /* Missing optional FBO symbol (glGenFramebuffers=NULL) graceful degradation test */
+    {
+        char err_fb[256] = {0};
+        paeonia_gles_renderer_t *r_nofbo = paeonia_gles_create(host_gl_loader_no_fbo, h_gles, err_fb, sizeof(err_fb));
+        if (!r_nofbo) {
+            fprintf(stderr, "FAIL: missing glGenFramebuffers should degrade safely, not fail: %s\n", err_fb);
+            ok = 0;
+        } else {
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            while (glGetError() != GL_NO_ERROR) {}
+            paeonia_gles_render_paeonia(r_nofbo, W, H, 2.00, 0.0, PAEONIA_COLOR_MODE_8BIT_SRGB);
+            glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            frame_metrics_t mn_dof = measure_frame(rgba, W, H, 0, H - 1, 15);
+            paeonia_gles_render_paeonia(r_nofbo, W, H, 6.15, 0.15 / 0.45, PAEONIA_COLOR_MODE_8BIT_SRGB);
+            glFinish(); glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            frame_metrics_t mn_e2 = measure_frame(rgba, W, H, 0, H - 1, 15);
+            GLenum e_fb = glGetError();
+            printf("PAEONIA_NO_FBO_DEGRADE dof_peak=%d dof_corner=%d e2_peak=%d e2_corner=%d glerr=%u\n",
+                   mn_dof.peak, mn_dof.corner_max, mn_e2.peak, mn_e2.corner_max, (unsigned)e_fb);
+            if (mn_dof.peak < 150 || mn_dof.corner_max != 0 || mn_e2.peak < 100 || mn_e2.corner_max != 0 || e_fb != 0) ok = 0;
+            paeonia_gles_destroy(r_nofbo);
+        }
+    }
+
+    printf("HOST_GLES_VERIFY=%s\n", ok ? "PASS" : "FAIL");
+
+    paeonia_uobp_free(&pk_ring);
+    paeonia_uobp_free(&pk_star);
+
+    free(rgba_b);
     free(rgba);
     glDeleteTextures(1, &tex);
     glDeleteFramebuffers(1, &fbo);
-    uniohos_gles_destroy(r);
-    uniohos_wordmark_free(&atlas);
-    uniohos_wordmark_free(&atlas_builtin);
+    paeonia_gles_destroy(r);
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroySurface(dpy, surf);
     eglDestroyContext(dpy, ctx);
     eglTerminate(dpy);
-    return all_border_zero ? 0 : 1;
+    return ok ? 0 : 1;
 }

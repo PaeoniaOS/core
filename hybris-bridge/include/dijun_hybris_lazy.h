@@ -23,6 +23,7 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,6 +83,7 @@ typedef struct dijun_hybris_api {
     void *(*bionic_ns_dlsym_wrapped)(dijun_bionic_namespace_t *, dijun_bionic_dso_t *, const char *);
     void *(*bionic_ns_dlsym_raw)(dijun_bionic_namespace_t *, dijun_bionic_dso_t *, const char *);
     void *(*tramp_wrap_bionic_fn)(void *);
+    void *(*tramp_wrap_host_fn)(void *);
     void (*trace_logf)(const char *, int32_t, const char *, ...);
 
     /* EGL WSI bridge */
@@ -181,11 +183,13 @@ static inline int dijun_hybris_api_bind(void *h, dijun_hybris_api_t *api, int ne
     DJ_BIND(bionic_ns_dlsym_wrapped, "dijun_bionic_ns_dlsym_wrapped");
     DJ_BIND(bionic_ns_dlsym_raw, "dijun_bionic_ns_dlsym_raw");
     DJ_BIND(tramp_wrap_bionic_fn, "dijun_tramp_wrap_bionic_fn");
+    DJ_BIND(tramp_wrap_host_fn, "dijun_tramp_wrap_host_fn");
     DJ_BIND(trace_logf, "dijun_trace_logf");
 
     if (!api->router_eval || !api->router_mark_fallback || !api->router_engine_name ||
         !api->router_begin_mali_init || !api->router_end_mali_init ||
-        !api->mali_runtime_acquire || !api->tramp_wrap_bionic_fn || !api->trace_logf) {
+        !api->mali_runtime_acquire || !api->tramp_wrap_bionic_fn ||
+        !api->tramp_wrap_host_fn || !api->trace_logf) {
         memset(api, 0, sizeof(*api));
         return -1;
     }
@@ -244,12 +248,59 @@ static inline int dijun_handle_is_self(void *h, const char *probe_sym, const voi
     return 0;
 }
 
+/* Pre-pin OHOS musl libc++.so into ld-musl's loaded DSO list BEFORE dlopen'ing any
+ * PanVK fallback library (which has NEEDED: libc++.so). Prevents musl DT_RUNPATH /
+ * LD_LIBRARY_PATH from ever accidentally binding a Bionic libc++.so in mali_hybris/,
+ * which causes symbol relocation failure + ld-musl dlopen_impl+2056 SIGSEGV. */
+static inline int dijun_buf_contains_bytes(const unsigned char *buf, size_t len,
+                                           const char *needle, size_t nlen) {
+    if (!buf || !needle || nlen == 0 || len < nlen) return 0;
+    for (size_t i = 0; i + nlen <= len; ++i) {
+        if (memcmp(buf + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static inline int dijun_is_ohos_cxx_dso(const char *path) {
+    if (!dijun_is_usable_dso_file(path)) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    unsigned char buf[8192];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n < 64) return 0;
+    if (dijun_buf_contains_bytes(buf, (size_t)n, "Android\0", 8U)) return 0;
+    return 1;
+}
+
+static inline void dijun_prepin_ohos_libcxx_once(void) {
+    static pthread_mutex_t s_pin_lock = PTHREAD_MUTEX_INITIALIZER;
+    static int s_pin_done = 0;
+    if (__atomic_load_n(&s_pin_done, __ATOMIC_ACQUIRE) != 0) return;
+    pthread_mutex_lock(&s_pin_lock);
+    if (__atomic_load_n(&s_pin_done, __ATOMIC_RELAXED) == 0) {
+        static const char *const k_cxx_cands[2] = {
+            "/system/lib64/chipset-sdk-sp/libc++.so",
+            "/system/lib64/libc++.so"
+        };
+        for (size_t i = 0; i < 2U; ++i) {
+            if (dijun_is_ohos_cxx_dso(k_cxx_cands[i])) {
+                (void)dlopen(k_cxx_cands[i], RTLD_NOW | RTLD_LOCAL);
+                break;
+            }
+        }
+        __atomic_store_n(&s_pin_done, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&s_pin_lock);
+}
+
 static inline void *dijun_open_panvk_fallback_so(const char *env_key,
                                                  const char *data_fb_path,
                                                  const char *sandbox_fb_filename,
                                                  const char *stock_vendor_path,
                                                  const char *self_probe_sym,
                                                  const void *addr_in_self) {
+    dijun_prepin_ohos_libcxx_once();
     char sb_buf[256];
     char vp_buf[256];
     const char *sb_dir = getenv("DIJUN_SANDBOX_FALLBACK_DIR");

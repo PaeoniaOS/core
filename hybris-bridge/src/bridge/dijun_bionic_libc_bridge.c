@@ -14,7 +14,9 @@
 #include <limits.h>
 #include <linux/dma-heap.h>
 #include <locale.h>
+#include <netdb.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -22,9 +24,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -95,6 +99,7 @@ static void bionic_cxa_thread_atexit_thunk(void *arg) {
     free(node);
     /* W48-P6a: Skip isolated Bionic thread-local C++ destructors once process exit
      * has begun, and guarantee TPIDR_EL0 returns to musl_tp before musl TLS teardown. */
+    dijun_tcb_note_bionic_dtor_ran();
     if (!dijun_tcb_is_process_exiting() && dtor) {
         void (*wdtor)(void *) = (void (*)(void *))dijun_tramp_wrap_bionic_fn((void *)dtor);
         if (wdtor) {
@@ -142,6 +147,8 @@ static int bionic_cxa_thread_atexit_impl(void (*dtor)(void *), void *obj, void *
     int rc = fn(bionic_cxa_thread_atexit_thunk, node, host_dso);
     if (rc != 0) {
         free(node);
+    } else {
+        dijun_tcb_register_bionic_dtor_hook();
     }
     return rc;
 }
@@ -893,13 +900,19 @@ typedef struct bionic_sfile_slot {
 
 static bionic_sfile_slot_t g_bionic_sF[3];
 
-static FILE *map_bionic_stream(FILE *fp) {
+static FILE *map_bionic_stream_nullable(FILE *fp) {
+    if (!fp) return NULL;
     uintptr_t p = (uintptr_t)fp;
     uintptr_t base = (uintptr_t)g_bionic_sF;
     if (p == base) return stdin;
     if (p == base + sizeof(bionic_sfile_slot_t)) return stdout;
     if (p == base + 2U * sizeof(bionic_sfile_slot_t)) return stderr;
-    return fp ? fp : stderr;
+    return fp;
+}
+
+static FILE *map_bionic_stream(FILE *fp) {
+    FILE *mapped = map_bionic_stream_nullable(fp);
+    return mapped ? mapped : stderr;
 }
 
 static int bionic_vfprintf(FILE *stream, const char *fmt, va_list ap) {
@@ -918,12 +931,244 @@ static size_t bionic_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *st
     return fwrite(ptr, size, nmemb, map_bionic_stream(stream));
 }
 
+static size_t bionic_fwrite_chk(const void *ptr, size_t size, size_t nmemb,
+                                FILE *stream, size_t bos) {
+    if (!ptr || !stream || size == 0 || nmemb == 0) return 0;
+    if (bos != (size_t)-1 && nmemb > bos / size) {
+        nmemb = bos / size;
+    }
+    return fwrite(ptr, size, nmemb, map_bionic_stream(stream));
+}
+
 static int bionic_fflush(FILE *stream) {
     return fflush(stream ? map_bionic_stream(stream) : NULL);
 }
 
+static int bionic_fputc(int c, FILE *stream) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    return hf ? fputc(c, hf) : EOF;
+}
+
+static int bionic_fputs(const char *s, FILE *stream) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    return (s && hf) ? fputs(s, hf) : EOF;
+}
+
+static size_t bionic_fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    return (ptr && hf) ? fread(ptr, size, nmemb, hf) : 0;
+}
+
+static char *bionic_fgets(char *s, int size, FILE *stream) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    return (s && hf) ? fgets(s, size, hf) : NULL;
+}
+
+static int bionic_fclose(FILE *stream) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    if (!hf) return EOF;
+    if (hf == stdin || hf == stdout || hf == stderr) {
+        return fflush(hf);
+    }
+    return fclose(hf);
+}
+
+static int bionic_feof(FILE *stream) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    return hf ? feof(hf) : 0;
+}
+
+static int bionic_ferror(FILE *stream) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    return hf ? ferror(hf) : 0;
+}
+
+static void bionic_clearerr(FILE *stream) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    if (hf) clearerr(hf);
+}
+
+static int bionic_fileno(FILE *stream) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    if (!hf) {
+        *bionic_errno_fn() = EBADF;
+        return -1;
+    }
+    return fileno(hf);
+}
+
+static int bionic_fseek(FILE *stream, long offset, int whence) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    if (!hf) {
+        *bionic_errno_fn() = EBADF;
+        return -1;
+    }
+    return fseek(hf, offset, whence);
+}
+
+static int bionic_fseeko(FILE *stream, off_t offset, int whence) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    if (!hf) {
+        *bionic_errno_fn() = EBADF;
+        return -1;
+    }
+    return fseeko(hf, offset, whence);
+}
+
+static off_t bionic_ftello(FILE *stream) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    if (!hf) {
+        *bionic_errno_fn() = EBADF;
+        return (off_t)-1;
+    }
+    return ftello(hf);
+}
+
+static int bionic_getc(FILE *stream) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    return hf ? fgetc(hf) : EOF;
+}
+
+static int bionic_ungetc(int c, FILE *stream) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    return hf ? ungetc(c, hf) : EOF;
+}
+
+static void bionic_setbuf(FILE *stream, char *buf) {
+    FILE *hf = map_bionic_stream_nullable(stream);
+    if (hf) setbuf(hf, buf);
+}
+
+/* Divergent AArch64 Bionic vs OHOS musl struct ABI adapters:
+ *   getrusage:             Bionic=144B vs OHOS musl=272B (prevents 128B stack smash!)
+ *   pthread_setschedparam: Bionic=4B   vs OHOS musl=48B
+ *   getaddrinfo:           Bionic ai_canonname@24/ai_addr@32 vs OHOS musl ai_addr@24/ai_canonname@32 */
+static int bionic_getrusage(int who, bionic_rusage_t *bru) {
+    if (!bru) {
+        *bionic_errno_fn() = EFAULT;
+        return -1;
+    }
+    struct rusage hru;
+    memset(&hru, 0, sizeof(hru));
+    int rc = getrusage(who, &hru);
+    if (rc == 0) {
+        _Static_assert(sizeof(struct rusage) >= sizeof(bionic_rusage_t), "host rusage >= 144B");
+        memcpy(bru, &hru, sizeof(*bru));
+    }
+    return rc;
+}
+
+static pid_t bionic_wait4(pid_t pid, int *wstatus, int options, bionic_rusage_t *bru) {
+    struct rusage hru;
+    memset(&hru, 0, sizeof(hru));
+    pid_t rc = wait4(pid, wstatus, options, bru ? &hru : NULL);
+    if (rc > 0 && bru) {
+        _Static_assert(sizeof(struct rusage) >= sizeof(bionic_rusage_t), "host rusage >= 144B");
+        memcpy(bru, &hru, sizeof(*bru));
+    }
+    return rc;
+}
+
+static int bionic_pthread_setschedparam(pthread_t thread, int policy,
+                                        const bionic_sched_param_t *param) {
+    if (!param) return EINVAL;
+    struct sched_param hp;
+    memset(&hp, 0, sizeof(hp));
+    hp.sched_priority = param->sched_priority;
+    return pthread_setschedparam(thread, policy, &hp);
+}
+
+static int bionic_pthread_getschedparam(pthread_t thread, int *policy,
+                                        bionic_sched_param_t *param) {
+    if (!policy || !param) return EINVAL;
+    struct sched_param hp;
+    memset(&hp, 0, sizeof(hp));
+    int rc = pthread_getschedparam(thread, policy, &hp);
+    if (rc == 0) {
+        param->sched_priority = hp.sched_priority;
+    }
+    return rc;
+}
+
+static void bionic_freeaddrinfo(bionic_addrinfo_t *res) {
+    while (res) {
+        bionic_addrinfo_t *nxt = res->ai_next;
+        free(res->ai_addr);
+        free(res->ai_canonname);
+        free(res);
+        res = nxt;
+    }
+}
+
+static int bionic_getaddrinfo(const char *node, const char *service,
+                              const bionic_addrinfo_t *hints,
+                              bionic_addrinfo_t **res) {
+    if (!res) return EAI_FAIL;
+    *res = NULL;
+    struct addrinfo hh;
+    memset(&hh, 0, sizeof(hh));
+    if (hints) {
+        hh.ai_flags = hints->ai_flags;
+        hh.ai_family = hints->ai_family;
+        hh.ai_socktype = hints->ai_socktype;
+        hh.ai_protocol = hints->ai_protocol;
+    }
+    struct addrinfo *hres = NULL;
+    int rc = getaddrinfo(node, service, hints ? &hh : NULL, &hres);
+    if (rc != 0) {
+        return rc;
+    }
+    bionic_addrinfo_t *head = NULL;
+    bionic_addrinfo_t *tail = NULL;
+    for (struct addrinfo *cur = hres; cur != NULL; cur = cur->ai_next) {
+        bionic_addrinfo_t *bn = (bionic_addrinfo_t *)calloc(1, sizeof(*bn));
+        if (!bn) {
+            bionic_freeaddrinfo(head);
+            freeaddrinfo(hres);
+            return EAI_MEMORY;
+        }
+        bn->ai_flags = cur->ai_flags;
+        bn->ai_family = cur->ai_family;
+        bn->ai_socktype = cur->ai_socktype;
+        bn->ai_protocol = cur->ai_protocol;
+        bn->ai_addrlen = (uint32_t)cur->ai_addrlen;
+        if (cur->ai_addr && cur->ai_addrlen > 0) {
+            bn->ai_addr = malloc((size_t)cur->ai_addrlen);
+            if (!bn->ai_addr) {
+                free(bn);
+                bionic_freeaddrinfo(head);
+                freeaddrinfo(hres);
+                return EAI_MEMORY;
+            }
+            memcpy(bn->ai_addr, cur->ai_addr, (size_t)cur->ai_addrlen);
+        }
+        if (cur->ai_canonname) {
+            size_t clen = strlen(cur->ai_canonname) + 1U;
+            bn->ai_canonname = (char *)malloc(clen);
+            if (!bn->ai_canonname) {
+                free(bn->ai_addr);
+                free(bn);
+                bionic_freeaddrinfo(head);
+                freeaddrinfo(hres);
+                return EAI_MEMORY;
+            }
+            memcpy(bn->ai_canonname, cur->ai_canonname, clen);
+        }
+        if (!head) head = bn;
+        else tail->ai_next = bn;
+        tail = bn;
+    }
+    freeaddrinfo(hres);
+    *res = head;
+    return 0;
+}
+
 static void bionic_abort(void) {
     dijun_trace_logf("BIONIC_ABORT", -1, "abort called inside isolated bionic domain");
+    /* Restore musl_tp before raising SIGABRT so OHOS DFX_SignalHandler captures a full
+     * cppcrash stack trace instead of silently dying in bionic_tp or skipping via _Exit. */
+    dijun_tcb_prepare_thread_exit();
+    (void)raise(SIGABRT);
     _Exit(134);
 }
 
@@ -1086,7 +1331,7 @@ static pthread_mutex_t *unwrap_mutex(bionic_pthread_mutex_t *bm, int allow_lazy)
     if (!bm) return NULL;
     wrapped_handle_inner_t *slot = aligned_handle_slot(bm);
     void *cur = __atomic_load_n(&slot->real_obj, __ATOMIC_ACQUIRE);
-    if (cur && slot->magic == WRAPPED_MAGIC) {
+    if (cur && __atomic_load_n(&slot->magic, __ATOMIC_ACQUIRE) == WRAPPED_MAGIC) {
         return (pthread_mutex_t *)cur;
     }
     if (!allow_lazy) {
@@ -1094,7 +1339,7 @@ static pthread_mutex_t *unwrap_mutex(bionic_pthread_mutex_t *bm, int allow_lazy)
     }
     pthread_mutex_lock(&g_lazy_init_lock);
     cur = __atomic_load_n(&slot->real_obj, __ATOMIC_RELAXED);
-    if (slot->magic != WRAPPED_MAGIC || !cur) {
+    if (__atomic_load_n(&slot->magic, __ATOMIC_RELAXED) != WRAPPED_MAGIC || !cur) {
         int kind = read_bionic_static_mutex_kind(bm);
         pthread_mutex_t *pm = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
         if (pm) {
@@ -1104,7 +1349,7 @@ static pthread_mutex_t *unwrap_mutex(bionic_pthread_mutex_t *bm, int allow_lazy)
             pthread_mutex_init(pm, &attr);
             pthread_mutexattr_destroy(&attr);
             slot->init_kind = (uint32_t)kind;
-            slot->magic = WRAPPED_MAGIC;
+            __atomic_store_n(&slot->magic, WRAPPED_MAGIC, __ATOMIC_RELEASE);
             __atomic_store_n(&slot->real_obj, pm, __ATOMIC_RELEASE);
             cur = pm;
         }
@@ -1162,7 +1407,7 @@ static int bionic_pthread_mutex_init(bionic_pthread_mutex_t *bm, const bionic_pt
     memset(bm, 0, sizeof(*bm));
     wrapped_handle_inner_t *slot = aligned_handle_slot(bm);
     slot->init_kind = (uint32_t)kind;
-    slot->magic = WRAPPED_MAGIC;
+    __atomic_store_n(&slot->magic, WRAPPED_MAGIC, __ATOMIC_RELEASE);
     __atomic_store_n(&slot->real_obj, pm, __ATOMIC_RELEASE);
     return 0;
 }
@@ -1170,13 +1415,15 @@ static int bionic_pthread_mutex_init(bionic_pthread_mutex_t *bm, const bionic_pt
 static int bionic_pthread_mutex_destroy(bionic_pthread_mutex_t *bm) {
     if (!bm) return EINVAL;
     wrapped_handle_inner_t *slot = aligned_handle_slot(bm);
+    pthread_mutex_lock(&g_lazy_init_lock);
+    uint32_t prev_magic = __atomic_exchange_n(&slot->magic, 0U, __ATOMIC_ACQ_REL);
     pthread_mutex_t *pm = (pthread_mutex_t *)__atomic_exchange_n(&slot->real_obj, NULL, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&g_lazy_init_lock);
     int rc = 0;
-    if (slot->magic == WRAPPED_MAGIC && pm) {
+    if (prev_magic == WRAPPED_MAGIC && pm) {
         rc = pthread_mutex_destroy(pm);
         free(pm);
     }
-    slot->magic = 0;
     return rc;
 }
 
@@ -1205,18 +1452,18 @@ static pthread_cond_t *unwrap_cond(bionic_pthread_cond_t *bc, int allow_lazy) {
     if (!bc) return NULL;
     wrapped_handle_inner_t *slot = aligned_handle_slot(bc);
     void *cur = __atomic_load_n(&slot->real_obj, __ATOMIC_ACQUIRE);
-    if (cur && slot->magic == WRAPPED_MAGIC) {
+    if (cur && __atomic_load_n(&slot->magic, __ATOMIC_ACQUIRE) == WRAPPED_MAGIC) {
         return (pthread_cond_t *)cur;
     }
     if (!allow_lazy) return NULL;
     pthread_mutex_lock(&g_lazy_init_lock);
     cur = __atomic_load_n(&slot->real_obj, __ATOMIC_RELAXED);
-    if (slot->magic != WRAPPED_MAGIC || !cur) {
+    if (__atomic_load_n(&slot->magic, __ATOMIC_RELAXED) != WRAPPED_MAGIC || !cur) {
         pthread_cond_t *pc = (pthread_cond_t *)calloc(1, sizeof(pthread_cond_t));
         if (pc) {
             pthread_cond_init(pc, NULL);
             slot->init_kind = 0U;
-            slot->magic = WRAPPED_MAGIC;
+            __atomic_store_n(&slot->magic, WRAPPED_MAGIC, __ATOMIC_RELEASE);
             __atomic_store_n(&slot->real_obj, pc, __ATOMIC_RELEASE);
             cur = pc;
         }
@@ -1266,7 +1513,7 @@ static int bionic_pthread_cond_init(bionic_pthread_cond_t *bc, const bionic_pthr
     memset(bc, 0, sizeof(*bc));
     wrapped_handle_inner_t *slot = aligned_handle_slot(bc);
     slot->init_kind = 0U;
-    slot->magic = WRAPPED_MAGIC;
+    __atomic_store_n(&slot->magic, WRAPPED_MAGIC, __ATOMIC_RELEASE);
     __atomic_store_n(&slot->real_obj, pc, __ATOMIC_RELEASE);
     return 0;
 }
@@ -1274,13 +1521,15 @@ static int bionic_pthread_cond_init(bionic_pthread_cond_t *bc, const bionic_pthr
 static int bionic_pthread_cond_destroy(bionic_pthread_cond_t *bc) {
     if (!bc) return EINVAL;
     wrapped_handle_inner_t *slot = aligned_handle_slot(bc);
+    pthread_mutex_lock(&g_lazy_init_lock);
+    uint32_t prev_magic = __atomic_exchange_n(&slot->magic, 0U, __ATOMIC_ACQ_REL);
     pthread_cond_t *pc = (pthread_cond_t *)__atomic_exchange_n(&slot->real_obj, NULL, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&g_lazy_init_lock);
     int rc = 0;
-    if (slot->magic == WRAPPED_MAGIC && pc) {
+    if (prev_magic == WRAPPED_MAGIC && pc) {
         rc = pthread_cond_destroy(pc);
         free(pc);
     }
-    slot->magic = 0;
     return rc;
 }
 
@@ -1313,18 +1562,18 @@ static pthread_rwlock_t *unwrap_rwlock(bionic_pthread_rwlock_t *br, int allow_la
     if (!br) return NULL;
     wrapped_handle_inner_t *slot = aligned_handle_slot(br);
     void *cur = __atomic_load_n(&slot->real_obj, __ATOMIC_ACQUIRE);
-    if (cur && slot->magic == WRAPPED_MAGIC) {
+    if (cur && __atomic_load_n(&slot->magic, __ATOMIC_ACQUIRE) == WRAPPED_MAGIC) {
         return (pthread_rwlock_t *)cur;
     }
     if (!allow_lazy) return NULL;
     pthread_mutex_lock(&g_lazy_init_lock);
     cur = __atomic_load_n(&slot->real_obj, __ATOMIC_RELAXED);
-    if (slot->magic != WRAPPED_MAGIC || !cur) {
+    if (__atomic_load_n(&slot->magic, __ATOMIC_RELAXED) != WRAPPED_MAGIC || !cur) {
         pthread_rwlock_t *pr = (pthread_rwlock_t *)calloc(1, sizeof(pthread_rwlock_t));
         if (pr) {
             pthread_rwlock_init(pr, NULL);
             slot->init_kind = 0U;
-            slot->magic = WRAPPED_MAGIC;
+            __atomic_store_n(&slot->magic, WRAPPED_MAGIC, __ATOMIC_RELEASE);
             __atomic_store_n(&slot->real_obj, pr, __ATOMIC_RELEASE);
             cur = pr;
         }
@@ -1346,7 +1595,7 @@ static int bionic_pthread_rwlock_init(bionic_pthread_rwlock_t *br, const bionic_
     memset(br, 0, sizeof(*br));
     wrapped_handle_inner_t *slot = aligned_handle_slot(br);
     slot->init_kind = 0U;
-    slot->magic = WRAPPED_MAGIC;
+    __atomic_store_n(&slot->magic, WRAPPED_MAGIC, __ATOMIC_RELEASE);
     __atomic_store_n(&slot->real_obj, pr, __ATOMIC_RELEASE);
     return 0;
 }
@@ -1354,13 +1603,15 @@ static int bionic_pthread_rwlock_init(bionic_pthread_rwlock_t *br, const bionic_
 static int bionic_pthread_rwlock_destroy(bionic_pthread_rwlock_t *br) {
     if (!br) return EINVAL;
     wrapped_handle_inner_t *slot = aligned_handle_slot(br);
+    pthread_mutex_lock(&g_lazy_init_lock);
+    uint32_t prev_magic = __atomic_exchange_n(&slot->magic, 0U, __ATOMIC_ACQ_REL);
     pthread_rwlock_t *pr = (pthread_rwlock_t *)__atomic_exchange_n(&slot->real_obj, NULL, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&g_lazy_init_lock);
     int rc = 0;
-    if (slot->magic == WRAPPED_MAGIC && pr) {
+    if (prev_magic == WRAPPED_MAGIC && pr) {
         rc = pthread_rwlock_destroy(pr);
         free(pr);
     }
-    slot->magic = 0;
     return rc;
 }
 
@@ -1395,22 +1646,31 @@ typedef struct bionic_thread_boot {
     void *arg;
 } bionic_thread_boot_t;
 
-static void bionic_thread_cleanup_tp(void *unused) {
-    (void)unused;
+static void bionic_thread_cleanup_tp(void *arg) {
+    dijun_tcb_thread_altstack_t *alt = (dijun_tcb_thread_altstack_t *)arg;
+    /* Always restore musl_tp BEFORE tearing down sigaltstack and freeing host heap
+     * buffer (strict Bionic/musl heap isolation and zero UAF on exit/cancel). */
     dijun_tcb_prepare_thread_exit();
+    if (alt) {
+        dijun_tcb_thread_altstack_release(alt);
+    }
 }
 
 static void *bionic_thread_trampoline(void *p) {
     bionic_thread_boot_t boot = *(bionic_thread_boot_t *)p;
     free(p);
+    void *ret = NULL;
+    dijun_tcb_thread_altstack_t alt;
+    (void)dijun_tcb_thread_altstack_install(&alt, DIJUN_BIONIC_SIGALTSTACK_BYTES);
+    /* Register musl pthread cleanup BEFORE switching TPIDR_EL0 to bionic_tp so
+     * musl records the cleanup frame on the real pthread's cancelbuf (not shadow),
+     * and normal return / bionic_pthread_exit / pthread_cancel ALL release altstack. */
+    pthread_cleanup_push(bionic_thread_cleanup_tp, &alt);
     uintptr_t prev_tp = 0;
     (void)dijun_tcb_enter_bionic_c(&prev_tp);
-    void *ret = NULL;
-    pthread_cleanup_push(bionic_thread_cleanup_tp, NULL);
     ret = boot.start_routine(boot.arg);
-    pthread_cleanup_pop(0);
     dijun_tcb_leave_bionic_c(prev_tp);
-    dijun_tcb_prepare_thread_exit();
+    pthread_cleanup_pop(1);
     return ret;
 }
 
@@ -1518,16 +1778,133 @@ static int bionic_pthread_once(int32_t *once_ctrl, void (*init_routine)(void)) {
     return 0;
 }
 
+#define DIJUN_BIONIC_KEY_SLOTS 64U
+
+static pthread_mutex_t g_bionic_key_lock = PTHREAD_MUTEX_INITIALIZER;
+static void (*g_bionic_key_dtors[DIJUN_BIONIC_KEY_SLOTS])(void *);
+static uint32_t g_bionic_key_ids[DIJUN_BIONIC_KEY_SLOTS];
+static uint8_t g_bionic_key_used[DIJUN_BIONIC_KEY_SLOTS];
+
+static void bionic_key_dtor_dispatch(uint32_t slot, void *val) {
+    dijun_tcb_note_bionic_dtor_ran();
+    if (dijun_tcb_is_process_exiting()) {
+        return;
+    }
+    void (*raw_dtor)(void *) = __atomic_load_n(&g_bionic_key_dtors[slot], __ATOMIC_ACQUIRE);
+    if (!raw_dtor) {
+        return;
+    }
+    uintptr_t prev_tp = 0;
+    (void)dijun_tcb_enter_bionic_c(&prev_tp);
+    raw_dtor(val);
+    dijun_tcb_leave_bionic_c(prev_tp);
+}
+
+#define DEF_BIONIC_KEY_SHIM(N) static void bionic_key_dtor_shim_##N(void *v) { bionic_key_dtor_dispatch(N##U, v); }
+#define DEF_BIONIC_KEY_SHIM8(B) \
+    DEF_BIONIC_KEY_SHIM(B##0) DEF_BIONIC_KEY_SHIM(B##1) DEF_BIONIC_KEY_SHIM(B##2) DEF_BIONIC_KEY_SHIM(B##3) \
+    DEF_BIONIC_KEY_SHIM(B##4) DEF_BIONIC_KEY_SHIM(B##5) DEF_BIONIC_KEY_SHIM(B##6) DEF_BIONIC_KEY_SHIM(B##7)
+DEF_BIONIC_KEY_SHIM(0)  DEF_BIONIC_KEY_SHIM(1)  DEF_BIONIC_KEY_SHIM(2)  DEF_BIONIC_KEY_SHIM(3)
+DEF_BIONIC_KEY_SHIM(4)  DEF_BIONIC_KEY_SHIM(5)  DEF_BIONIC_KEY_SHIM(6)  DEF_BIONIC_KEY_SHIM(7)
+DEF_BIONIC_KEY_SHIM(8)  DEF_BIONIC_KEY_SHIM(9)  DEF_BIONIC_KEY_SHIM(10) DEF_BIONIC_KEY_SHIM(11)
+DEF_BIONIC_KEY_SHIM(12) DEF_BIONIC_KEY_SHIM(13) DEF_BIONIC_KEY_SHIM(14) DEF_BIONIC_KEY_SHIM(15)
+DEF_BIONIC_KEY_SHIM(16) DEF_BIONIC_KEY_SHIM(17) DEF_BIONIC_KEY_SHIM(18) DEF_BIONIC_KEY_SHIM(19)
+DEF_BIONIC_KEY_SHIM(20) DEF_BIONIC_KEY_SHIM(21) DEF_BIONIC_KEY_SHIM(22) DEF_BIONIC_KEY_SHIM(23)
+DEF_BIONIC_KEY_SHIM(24) DEF_BIONIC_KEY_SHIM(25) DEF_BIONIC_KEY_SHIM(26) DEF_BIONIC_KEY_SHIM(27)
+DEF_BIONIC_KEY_SHIM(28) DEF_BIONIC_KEY_SHIM(29) DEF_BIONIC_KEY_SHIM(30) DEF_BIONIC_KEY_SHIM(31)
+DEF_BIONIC_KEY_SHIM(32) DEF_BIONIC_KEY_SHIM(33) DEF_BIONIC_KEY_SHIM(34) DEF_BIONIC_KEY_SHIM(35)
+DEF_BIONIC_KEY_SHIM(36) DEF_BIONIC_KEY_SHIM(37) DEF_BIONIC_KEY_SHIM(38) DEF_BIONIC_KEY_SHIM(39)
+DEF_BIONIC_KEY_SHIM(40) DEF_BIONIC_KEY_SHIM(41) DEF_BIONIC_KEY_SHIM(42) DEF_BIONIC_KEY_SHIM(43)
+DEF_BIONIC_KEY_SHIM(44) DEF_BIONIC_KEY_SHIM(45) DEF_BIONIC_KEY_SHIM(46) DEF_BIONIC_KEY_SHIM(47)
+DEF_BIONIC_KEY_SHIM(48) DEF_BIONIC_KEY_SHIM(49) DEF_BIONIC_KEY_SHIM(50) DEF_BIONIC_KEY_SHIM(51)
+DEF_BIONIC_KEY_SHIM(52) DEF_BIONIC_KEY_SHIM(53) DEF_BIONIC_KEY_SHIM(54) DEF_BIONIC_KEY_SHIM(55)
+DEF_BIONIC_KEY_SHIM(56) DEF_BIONIC_KEY_SHIM(57) DEF_BIONIC_KEY_SHIM(58) DEF_BIONIC_KEY_SHIM(59)
+DEF_BIONIC_KEY_SHIM(60) DEF_BIONIC_KEY_SHIM(61) DEF_BIONIC_KEY_SHIM(62) DEF_BIONIC_KEY_SHIM(63)
+#undef DEF_BIONIC_KEY_SHIM8
+#undef DEF_BIONIC_KEY_SHIM
+
+static void (*const k_bionic_key_shims[DIJUN_BIONIC_KEY_SLOTS])(void *) = {
+    bionic_key_dtor_shim_0,  bionic_key_dtor_shim_1,  bionic_key_dtor_shim_2,  bionic_key_dtor_shim_3,
+    bionic_key_dtor_shim_4,  bionic_key_dtor_shim_5,  bionic_key_dtor_shim_6,  bionic_key_dtor_shim_7,
+    bionic_key_dtor_shim_8,  bionic_key_dtor_shim_9,  bionic_key_dtor_shim_10, bionic_key_dtor_shim_11,
+    bionic_key_dtor_shim_12, bionic_key_dtor_shim_13, bionic_key_dtor_shim_14, bionic_key_dtor_shim_15,
+    bionic_key_dtor_shim_16, bionic_key_dtor_shim_17, bionic_key_dtor_shim_18, bionic_key_dtor_shim_19,
+    bionic_key_dtor_shim_20, bionic_key_dtor_shim_21, bionic_key_dtor_shim_22, bionic_key_dtor_shim_23,
+    bionic_key_dtor_shim_24, bionic_key_dtor_shim_25, bionic_key_dtor_shim_26, bionic_key_dtor_shim_27,
+    bionic_key_dtor_shim_28, bionic_key_dtor_shim_29, bionic_key_dtor_shim_30, bionic_key_dtor_shim_31,
+    bionic_key_dtor_shim_32, bionic_key_dtor_shim_33, bionic_key_dtor_shim_34, bionic_key_dtor_shim_35,
+    bionic_key_dtor_shim_36, bionic_key_dtor_shim_37, bionic_key_dtor_shim_38, bionic_key_dtor_shim_39,
+    bionic_key_dtor_shim_40, bionic_key_dtor_shim_41, bionic_key_dtor_shim_42, bionic_key_dtor_shim_43,
+    bionic_key_dtor_shim_44, bionic_key_dtor_shim_45, bionic_key_dtor_shim_46, bionic_key_dtor_shim_47,
+    bionic_key_dtor_shim_48, bionic_key_dtor_shim_49, bionic_key_dtor_shim_50, bionic_key_dtor_shim_51,
+    bionic_key_dtor_shim_52, bionic_key_dtor_shim_53, bionic_key_dtor_shim_54, bionic_key_dtor_shim_55,
+    bionic_key_dtor_shim_56, bionic_key_dtor_shim_57, bionic_key_dtor_shim_58, bionic_key_dtor_shim_59,
+    bionic_key_dtor_shim_60, bionic_key_dtor_shim_61, bionic_key_dtor_shim_62, bionic_key_dtor_shim_63,
+};
+
 static int bionic_pthread_key_create(uint32_t *key_out, void (*destructor)(void *)) {
     _Static_assert(sizeof(pthread_key_t) == sizeof(uint32_t), "pthread_key_t size check");
     if (!key_out) return EINVAL;
-    void (*wdtor)(void *) = destructor
-        ? (void (*)(void *))dijun_tramp_wrap_bionic_fn((void *)destructor)
-        : NULL;
+    if (!destructor) {
+        pthread_key_t hk = 0;
+        int rc = pthread_key_create(&hk, NULL);
+        if (rc == 0) {
+            *key_out = (uint32_t)hk;
+        }
+        return rc;
+    }
+
+    uint32_t slot = DIJUN_BIONIC_KEY_SLOTS;
+    pthread_mutex_lock(&g_bionic_key_lock);
+    for (uint32_t i = 0; i < DIJUN_BIONIC_KEY_SLOTS; ++i) {
+        if (!g_bionic_key_used[i]) {
+            g_bionic_key_used[i] = 1U;
+            __atomic_store_n(&g_bionic_key_dtors[i], destructor, __ATOMIC_RELEASE);
+            slot = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_bionic_key_lock);
+
+    void (*host_dtor)(void *) = NULL;
+    if (slot < DIJUN_BIONIC_KEY_SLOTS) {
+        host_dtor = k_bionic_key_shims[slot];
+    } else {
+        host_dtor = (void (*)(void *))dijun_tramp_wrap_bionic_fn((void *)destructor);
+    }
+
     pthread_key_t hk = 0;
-    int rc = pthread_key_create(&hk, wdtor);
+    int rc = pthread_key_create(&hk, host_dtor);
     if (rc == 0) {
+        dijun_tcb_register_bionic_dtor_hook();
+        if (slot < DIJUN_BIONIC_KEY_SLOTS) {
+            pthread_mutex_lock(&g_bionic_key_lock);
+            g_bionic_key_ids[slot] = (uint32_t)hk;
+            pthread_mutex_unlock(&g_bionic_key_lock);
+        }
         *key_out = (uint32_t)hk;
+    } else if (slot < DIJUN_BIONIC_KEY_SLOTS) {
+        pthread_mutex_lock(&g_bionic_key_lock);
+        __atomic_store_n(&g_bionic_key_dtors[slot], NULL, __ATOMIC_RELEASE);
+        g_bionic_key_used[slot] = 0U;
+        pthread_mutex_unlock(&g_bionic_key_lock);
+    }
+    return rc;
+}
+
+static int bionic_pthread_key_delete(uint32_t key) {
+    int rc = pthread_key_delete((pthread_key_t)key);
+    if (rc == 0) {
+        pthread_mutex_lock(&g_bionic_key_lock);
+        for (uint32_t i = 0; i < DIJUN_BIONIC_KEY_SLOTS; ++i) {
+            if (g_bionic_key_used[i] && g_bionic_key_ids[i] == key) {
+                __atomic_store_n(&g_bionic_key_dtors[i], NULL, __ATOMIC_RELEASE);
+                g_bionic_key_ids[i] = 0U;
+                g_bionic_key_used[i] = 0U;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_bionic_key_lock);
     }
     return rc;
 }
@@ -1754,6 +2131,7 @@ static int bionic_pthread_sigmask(int how, const bionic_sigset_t *set, bionic_si
     return rc;
 }
 
+static pthread_mutex_t g_bionic_sig_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *g_bionic_sig_handlers[65];
 static int g_bionic_sig_flags[65];
 
@@ -1779,9 +2157,14 @@ static int bionic_sigaction(int sig, const bionic_sigaction_t *act, bionic_sigac
         *bionic_errno_fn() = EINVAL;
         return -1;
     }
+    pthread_mutex_lock(&g_bionic_sig_lock);
+    void *saved_prev_fn = __atomic_load_n(&g_bionic_sig_handlers[sig], __ATOMIC_ACQUIRE);
+    int saved_prev_fl = __atomic_load_n(&g_bionic_sig_flags[sig], __ATOMIC_RELAXED);
+
     struct sigaction ha, hold;
     memset(&ha, 0, sizeof(ha));
     memset(&hold, 0, sizeof(hold));
+    int installed_custom = 0;
     if (act) {
         sigset_bionic_to_host(&act->sa_mask, &ha.sa_mask);
         ha.sa_flags = act->sa_flags;
@@ -1795,20 +2178,34 @@ static int bionic_sigaction(int sig, const bionic_sigaction_t *act, bionic_sigac
             __atomic_store_n(&g_bionic_sig_flags[sig], act->sa_flags, __ATOMIC_RELAXED);
             ha.sa_flags |= SA_SIGINFO;
             ha.sa_sigaction = signal_tcb_proxy;
+            installed_custom = 1;
         }
     }
     int rc = sigaction(sig, act ? &ha : NULL, oldact ? &hold : NULL);
+    if (rc != 0 && act) {
+        __atomic_store_n(&g_bionic_sig_handlers[sig], saved_prev_fn, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_bionic_sig_flags[sig], saved_prev_fl, __ATOMIC_RELAXED);
+    }
+    if (rc == 0 && installed_custom) {
+        /* Re-ensure kernel TPIDR_EL0 domain guard stays above OHOS MUSL-SIGCHAIN */
+        (void)dijun_tcb_install_host_signal_guard_for_sig(sig);
+    }
     if (rc == 0 && oldact) {
         memset(oldact, 0, sizeof(*oldact));
         oldact->sa_flags = hold.sa_flags;
         sigset_host_to_bionic(&hold.sa_mask, &oldact->sa_mask);
-        void *prev_fn = __atomic_load_n(&g_bionic_sig_handlers[sig], __ATOMIC_ACQUIRE);
-        if (hold.sa_sigaction == signal_tcb_proxy && prev_fn) {
-            oldact->b_handler = (void (*)(int))prev_fn;
+        void *raw_old = (hold.sa_flags & SA_SIGINFO)
+            ? (void *)hold.sa_sigaction
+            : (void *)hold.sa_handler;
+        void *unwrapped = dijun_tcb_signal_guard_unwrap(sig, raw_old);
+        if (unwrapped == (void *)signal_tcb_proxy && saved_prev_fn) {
+            oldact->b_handler = (void (*)(int))saved_prev_fn;
+            oldact->sa_flags = saved_prev_fl;
         } else {
-            oldact->b_handler = hold.sa_handler;
+            oldact->b_handler = (void (*)(int))unwrapped;
         }
     }
+    pthread_mutex_unlock(&g_bionic_sig_lock);
     return rc;
 }
 
@@ -1943,23 +2340,37 @@ static void env_prop_name(const char *prop, char *out, size_t cap) {
     out[j] = '\0';
 }
 
-static void read_dpu_afbc_scramble_conf(char *out, size_t cap) {
-    if (!out || cap < 2U) return;
-    out[0] = '1';
+static void read_dpu_afbc_conf_flag(const char *key_eq, const char *alt_key_eq,
+                                    int true_requires_one, char default_val,
+                                    char *out, size_t cap) {
+    if (!out || cap < 2U || !key_eq) return;
+    out[0] = default_val;
     out[1] = '\0';
+    const size_t key_len = strlen(key_eq);
+    if (key_len == 0U) return;
+    const size_t alt_len = (alt_key_eq && alt_key_eq[0]) ? strlen(alt_key_eq) : 0U;
     const char *env_conf = getenv("DIJUN_DPU_AFBC_CONF_PATH");
     const char *env_vendor_ro = getenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH");
-    const char *vendor_ro = (env_vendor_ro && env_vendor_ro[0])
+    const char *env_vendor_alt = getenv("DIJUN_DPU_AFBC_VENDOR_ALT_DEFAULT_PATH");
+    const int has_env_vendor_ro = (env_vendor_ro && env_vendor_ro[0]) ? 1 : 0;
+    const char *vendor_ro = has_env_vendor_ro
         ? env_vendor_ro
         : "/vendor/etc/dijun/dpu_afbc.conf.default";
-    const char *paths[4] = {
+    /* dpu_afbc_default.conf carries dijun_gpu_state_file (readable by normal/system_*_hap),
+     * whereas dpu_afbc.conf.default carries vendor_etc_file (denied to unprivileged hap domains).
+     * Keep explicit DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH overrides isolated unless ALT is set. */
+    const char *vendor_ro_alt = (env_vendor_alt && env_vendor_alt[0])
+        ? env_vendor_alt
+        : (has_env_vendor_ro ? NULL : "/vendor/etc/dijun/dpu_afbc_default.conf");
+    const char *paths[5] = {
         (env_conf && env_conf[0]) ? env_conf : NULL,
         "/data/vendor/dijun/dpu_afbc.conf",
         "/data/local/tmp/dpu_afbc.conf",
-        vendor_ro
+        vendor_ro,
+        vendor_ro_alt
     };
     int fd = -1;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         if (!paths[i]) continue;
         fd = open(paths[i], O_RDONLY | O_CLOEXEC);
         if (fd >= 0) break;
@@ -1986,9 +2397,20 @@ static void read_dpu_afbc_scramble_conf(char *out, size_t cap) {
         const char *le = p;
         while (le < end && *le != '\n' && *le != '\r') ++le;
         while (p < le && (*p == ' ' || *p == '\t')) ++p;
-        if (p < le && *p != '#' && (size_t)(le - p) >= 10U && memcmp(p, "scramble=", 9) == 0) {
-            out[0] = (p[9] == '0') ? '0' : '1';
-            out[1] = '\0';
+        if (p < le && *p != '#') {
+            const size_t ll = (size_t)(le - p);
+            size_t mlen = 0U;
+            if (ll >= key_len + 1U && memcmp(p, key_eq, key_len) == 0) {
+                mlen = key_len;
+            } else if (alt_len > 0U && ll >= alt_len + 1U && memcmp(p, alt_key_eq, alt_len) == 0) {
+                mlen = alt_len;
+            }
+            if (mlen > 0U) {
+                out[0] = true_requires_one
+                    ? ((p[mlen] == '1') ? '1' : '0')
+                    : ((p[mlen] == '0') ? '0' : '1');
+                out[1] = '\0';
+            }
         }
         p = le;
         while (p < end && (*p == '\n' || *p == '\r')) ++p;
@@ -2000,10 +2422,13 @@ static const bionic_prop_entry_t *bionic_prop_find(const char *name) {
     char envk[128];
     env_prop_name(name, envk, sizeof(envk));
     const char *ev = getenv(envk);
-    char scramble_buf[4];
+    char conf_buf[4];
     if (!ev && strcmp(name, "vendor.xring.gralloc.afbc_scramble") == 0) {
-        read_dpu_afbc_scramble_conf(scramble_buf, sizeof(scramble_buf));
-        ev = scramble_buf;
+        read_dpu_afbc_conf_flag("scramble=", NULL, 0, '1', conf_buf, sizeof(conf_buf));
+        ev = conf_buf;
+    } else if (!ev && strcmp(name, "vendor.xring.gralloc.afbc_enable") == 0) {
+        read_dpu_afbc_conf_flag("enable=", "afbc=", 1, '1', conf_buf, sizeof(conf_buf));
+        ev = conf_buf;
     }
 
     pthread_mutex_lock(&g_prop_lock);
@@ -2189,11 +2614,26 @@ static bionic_native_handle_t *bionic_native_handle_init(char *storage, int numF
  * ========================================================================= */
 
 static int g_fake_mapper_handle_tag = 0x4d415035;
-static _Thread_local char g_dl_err[128];
+
+static char *bionic_dlerr_buf(void) {
+    dijun_bionic_tcb_t *tcb = dijun_tcb_lookup_current();
+    return tcb ? tcb->dlerror_buf : NULL;
+}
+
+static void bionic_set_dlerr(const char *fmt, const char *arg) {
+    char *buf = bionic_dlerr_buf();
+    if (!buf) return;
+    snprintf(buf, sizeof(((dijun_bionic_tcb_t *)0)->dlerror_buf), fmt, arg ? arg : "(null)");
+}
+
+static void bionic_clear_dlerr(void) {
+    char *buf = bionic_dlerr_buf();
+    if (buf) buf[0] = '\0';
+}
 
 static void *bionic_dlopen(const char *filename, int flag) {
     (void)flag;
-    g_dl_err[0] = '\0';
+    bionic_clear_dlerr();
     if (filename && strstr(filename, "mapper.") != NULL) {
         dijun_trace_logf("DLOPEN", 0, "mapper intercept: %s", filename);
         return &g_fake_mapper_handle_tag;
@@ -2209,21 +2649,30 @@ static void *bionic_dlopen(const char *filename, int flag) {
         dijun_bionic_dso_t *d = dijun_bionic_ns_find_by_name(ns, "libGLES_mali.so");
         if (d) return d;
     }
-    snprintf(g_dl_err, sizeof(g_dl_err), "not found in bionic ns: %s", filename ? filename : "(null)");
+    bionic_set_dlerr("not found in bionic ns: %s", filename);
     return NULL;
 }
 
 static void *bionic_dlsym(void *handle, const char *symbol) {
+    bionic_clear_dlerr();
     if (!symbol) return NULL;
     if (handle == &g_fake_mapper_handle_tag) {
         return dijun_aimapper_v5_lookup_symbol(symbol);
     }
     dijun_bionic_namespace_t *ns = dijun_bionic_ns_get_active();
     if (ns) {
-        dijun_bionic_dso_t *opt = (handle && handle != RTLD_DEFAULT) ? (dijun_bionic_dso_t *)handle : NULL;
+        dijun_bionic_dso_t *opt = NULL;
+        if (handle != NULL && handle != RTLD_DEFAULT && handle != RTLD_NEXT) {
+            if (!dijun_bionic_ns_contains_dso(ns, handle)) {
+                bionic_set_dlerr("invalid handle in bionic_dlsym: %s", symbol);
+                return NULL;
+            }
+            opt = (dijun_bionic_dso_t *)handle;
+        }
         void *p = dijun_bionic_ns_dlsym_raw(ns, opt, symbol);
         if (p) return p;
     }
+    bionic_set_dlerr("symbol not found in bionic ns: %s", symbol);
     return NULL;
 }
 
@@ -2233,7 +2682,9 @@ static int bionic_dlclose(void *handle) {
 }
 
 static const char *bionic_dlerror(void) {
-    return g_dl_err[0] ? g_dl_err : NULL;
+    char *buf = bionic_dlerr_buf();
+    if (!buf || !buf[0]) return NULL;
+    return buf;
 }
 
 static int bionic_dladdr(const void *addr, void *info) {
@@ -2281,7 +2732,30 @@ static const bridge_sym_entry_t g_bionic_libc_table[] = {
     { "fprintf",                         (void *)bionic_fprintf, 0 },
     { "vfprintf",                        (void *)bionic_vfprintf, 0 },
     { "fwrite",                          (void *)bionic_fwrite, 0 },
+    { "__fwrite_chk",                    (void *)bionic_fwrite_chk, 0 },
     { "fflush",                          (void *)bionic_fflush, 0 },
+    { "fputc",                           (void *)bionic_fputc, 0 },
+    { "fputs",                           (void *)bionic_fputs, 0 },
+    { "fread",                           (void *)bionic_fread, 0 },
+    { "fgets",                           (void *)bionic_fgets, 0 },
+    { "fclose",                          (void *)bionic_fclose, 0 },
+    { "feof",                            (void *)bionic_feof, 0 },
+    { "ferror",                          (void *)bionic_ferror, 0 },
+    { "clearerr",                        (void *)bionic_clearerr, 0 },
+    { "fileno",                          (void *)bionic_fileno, 0 },
+    { "fseek",                           (void *)bionic_fseek, 0 },
+    { "fseeko",                          (void *)bionic_fseeko, 0 },
+    { "ftello",                          (void *)bionic_ftello, 0 },
+    { "getc",                            (void *)bionic_getc, 0 },
+    { "fgetc",                           (void *)bionic_getc, 0 },
+    { "ungetc",                          (void *)bionic_ungetc, 0 },
+    { "setbuf",                          (void *)bionic_setbuf, 0 },
+    { "getrusage",                       (void *)bionic_getrusage, 0 },
+    { "wait4",                           (void *)bionic_wait4, 0 },
+    { "pthread_setschedparam",           (void *)bionic_pthread_setschedparam, 0 },
+    { "pthread_getschedparam",           (void *)bionic_pthread_getschedparam, 0 },
+    { "getaddrinfo",                     (void *)bionic_getaddrinfo, 0 },
+    { "freeaddrinfo",                    (void *)bionic_freeaddrinfo, 0 },
     { "abort",                           (void *)bionic_abort, 0 },
 
     /* fortify */
@@ -2340,6 +2814,7 @@ static const bridge_sym_entry_t g_bionic_libc_table[] = {
     { "pthread_exit",                    (void *)bionic_pthread_exit, 0 },
     { "pthread_once",                    (void *)bionic_pthread_once, 0 },
     { "pthread_key_create",              (void *)bionic_pthread_key_create, 0 },
+    { "pthread_key_delete",              (void *)bionic_pthread_key_delete, 0 },
     { "exit",                            (void *)bionic_exit, 0 },
     { "_exit",                           (void *)bionic__exit, 0 },
     { "_Exit",                           (void *)bionic__exit, 0 },
@@ -2506,3 +2981,35 @@ int dijun_test_bionic_pthread_create(pthread_t *t, const bionic_pthread_attr_t *
 __attribute__((noreturn)) void dijun_test_bionic_pthread_exit(void *retval) {
     bionic_pthread_exit(retval);
 }
+int dijun_test_bionic_getrusage(int who, bionic_rusage_t *bru) {
+    return bionic_getrusage(who, bru);
+}
+pid_t dijun_test_bionic_wait4(pid_t pid, int *wstatus, int options, bionic_rusage_t *bru) {
+    return bionic_wait4(pid, wstatus, options, bru);
+}
+int dijun_test_bionic_pthread_key_create(uint32_t *key_out, void (*dtor)(void *)) {
+    return bionic_pthread_key_create(key_out, dtor);
+}
+int dijun_test_bionic_pthread_key_delete(uint32_t key) {
+    return bionic_pthread_key_delete(key);
+}
+int dijun_test_bionic_pthread_setschedparam(pthread_t th, int policy, const bionic_sched_param_t *p) {
+    return bionic_pthread_setschedparam(th, policy, p);
+}
+int dijun_test_bionic_getaddrinfo(const char *node, const char *service,
+                                  const bionic_addrinfo_t *hints, bionic_addrinfo_t **res) {
+    return bionic_getaddrinfo(node, service, hints, res);
+}
+void dijun_test_bionic_freeaddrinfo(bionic_addrinfo_t *res) {
+    bionic_freeaddrinfo(res);
+}
+void *dijun_test_bionic_sF_slot(int idx) {
+    if (idx < 0 || idx > 2) return NULL;
+    return (void *)&g_bionic_sF[idx];
+}
+int dijun_test_bionic_fileno(FILE *fp) { return bionic_fileno(fp); }
+int dijun_test_bionic_fputs(const char *s, FILE *fp) { return bionic_fputs(s, fp); }
+size_t dijun_test_bionic_fwrite_chk(const void *ptr, size_t sz, size_t nm, FILE *fp, size_t bos) {
+    return bionic_fwrite_chk(ptr, sz, nm, fp, bos);
+}
+const char *dijun_test_bionic_dlerror(void) { return bionic_dlerror(); }

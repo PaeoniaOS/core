@@ -238,7 +238,7 @@ export class Index extends ViewPU {
       Button.height(28);
       Button.fontSize(11);
       Button.fontColor("#FFFFFF");
-      Button.backgroundColor("#2563EB");
+      Button.backgroundColor("#AD1D38");
       Button.borderRadius(14);
       Button.onClick(() => {
         this.__showPanel.set(!this.__showPanel.get());
@@ -266,7 +266,7 @@ export class Index extends ViewPU {
     this.observeComponentCreation2(() => {
       Text.create(this.__clipBanner.get());
       Text.fontSize(11);
-      Text.fontColor("#38BDF8");
+      Text.fontColor("#F38FA3");
     }, Text);
     Text.pop();
 

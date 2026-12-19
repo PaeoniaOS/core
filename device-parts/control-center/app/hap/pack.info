@@ -1,11 +1,11 @@
 {
   "summary": {
     "app": {
-      "bundleName": "com.dijun.control",
+      "bundleName": "org.uniohos.device.services",
       "bundleType": "app",
       "version": {
-        "code": 2000000,
-        "name": "2.0.0"
+        "code": 3000001,
+        "name": "3.0.1"
       }
     },
     "modules": [
@@ -33,8 +33,20 @@
             "type": "sys/commonUI"
           },
           {
+            "name": "SettingsUIExtAbility",
+            "type": "sys/commonUI"
+          },
+          {
+            "name": "PowerDialogExtAbility",
+            "type": "sysDialog/common"
+          },
+          {
             "name": "QuickControlTileExtAbility",
             "type": "sys/commonUI"
+          },
+          {
+            "name": "GameBridgeExtAbility",
+            "type": "service"
           }
         ],
         "distro": {

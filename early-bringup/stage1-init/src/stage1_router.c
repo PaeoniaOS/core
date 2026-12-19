@@ -594,6 +594,145 @@ static int unpack_newc_cpio(const uint8_t *cpio, size_t cpio_len,
     return 0;
 }
 
+static int normalize_in_root_relpath(const char *rel_in, char *rel_out, size_t out_cap) {
+    if (!rel_in || !rel_out || out_cap < 2U) return -1;
+    const char *segs[64];
+    size_t seg_lens[64];
+    size_t depth = 0U;
+
+    const char *p = rel_in;
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *end = p;
+        while (*end != '\0' && *end != '/') end++;
+        size_t slen = (size_t)(end - p);
+        if (slen == 1U && p[0] == '.') {
+            /* skip */
+        } else if (slen == 2U && p[0] == '.' && p[1] == '.') {
+            if (depth == 0U) return -2; /* attempted escape above dest_root_dir */
+            depth--;
+        } else {
+            if (depth >= 64U) return -3;
+            segs[depth] = p;
+            seg_lens[depth] = slen;
+            depth++;
+        }
+        p = end;
+    }
+
+    if (depth == 0U) return -4;
+    size_t pos = 0U;
+    for (size_t i = 0U; i < depth; ++i) {
+        if (i > 0U) {
+            if (pos + 1U >= out_cap) return -5;
+            rel_out[pos++] = '/';
+        }
+        if (pos + seg_lens[i] >= out_cap) return -5;
+        memcpy(rel_out + pos, segs[i], seg_lens[i]);
+        pos += seg_lens[i];
+    }
+    rel_out[pos] = '\0';
+    return 0;
+}
+
+int stage1_verify_recovery_init(const char *dest_root_dir,
+                                char *err_buf, size_t err_cap) {
+    if (!dest_root_dir || dest_root_dir[0] == '\0') {
+        s1_set_err(err_buf, err_cap, "empty recovery root directory");
+        return -1;
+    }
+
+    char cur_rel[512];
+    snprintf(cur_rel, sizeof(cur_rel), "init");
+
+    for (int hop = 0; hop < 8; ++hop) {
+        char full[768];
+        int fn = snprintf(full, sizeof(full), "%s/%s", dest_root_dir, cur_rel);
+        if (fn <= 0 || (size_t)fn >= sizeof(full)) {
+            s1_set_err(err_buf, err_cap, "recovery /init path too long");
+            return -2;
+        }
+
+        struct stat st;
+        if (lstat(full, &st) != 0) {
+            s1_set_err(err_buf, err_cap, "unpacked recovery ramdisk missing /init or broken symlink");
+            return -3;
+        }
+
+        if (S_ISLNK(st.st_mode)) {
+            char target[384];
+            ssize_t tlen = readlink(full, target, sizeof(target) - 1U);
+            if (tlen <= 0 || (size_t)tlen >= sizeof(target)) {
+                s1_set_err(err_buf, err_cap, "unreadable recovery /init symlink");
+                return -4;
+            }
+            target[tlen] = '\0';
+
+            char combined[768];
+            if (target[0] == '/') {
+                snprintf(combined, sizeof(combined), "%s", target);
+            } else {
+                const char *slash = strrchr(cur_rel, '/');
+                if (slash) {
+                    size_t dir_len = (size_t)(slash - cur_rel);
+                    if (dir_len + 1U + (size_t)tlen >= sizeof(combined)) {
+                        s1_set_err(err_buf, err_cap, "recovery /init symlink resolution overflow");
+                        return -4;
+                    }
+                    memcpy(combined, cur_rel, dir_len);
+                    combined[dir_len] = '/';
+                    memcpy(combined + dir_len + 1U, target, (size_t)tlen + 1U);
+                } else {
+                    snprintf(combined, sizeof(combined), "%s", target);
+                }
+            }
+            char next_rel[512];
+            if (normalize_in_root_relpath(combined, next_rel, sizeof(next_rel)) != 0) {
+                s1_set_err(err_buf, err_cap, "BLOCKED: recovery /init symlink escapes newroot");
+                return -5;
+            }
+            snprintf(cur_rel, sizeof(cur_rel), "%s", next_rel);
+            continue;
+        }
+
+        if (!S_ISREG(st.st_mode)) {
+            s1_set_err(err_buf, err_cap, "BLOCKED: recovery /init is not a regular file");
+            return -6;
+        }
+        if (st.st_size < 2) {
+            s1_set_err(err_buf, err_cap, "BLOCKED: recovery /init is empty");
+            return -7;
+        }
+        if ((st.st_mode & 0111U) == 0U || access(full, X_OK) != 0) {
+            s1_set_err(err_buf, err_cap, "BLOCKED: recovery /init is not executable");
+            return -8;
+        }
+
+        int fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            s1_set_err(err_buf, err_cap, "BLOCKED: cannot open recovery /init");
+            return -9;
+        }
+        uint8_t magic[4] = {0, 0, 0, 0};
+        ssize_t n = read(fd, magic, sizeof(magic));
+        close(fd);
+        int is_elf = (n >= 4 && magic[0] == 0x7FU && magic[1] == 'E' &&
+                      magic[2] == 'L' && magic[3] == 'F');
+        int is_shebang = (n >= 2 && magic[0] == '#' && magic[1] == '!');
+        if (!is_elf && !is_shebang) {
+            s1_set_err(err_buf, err_cap, "BLOCKED: recovery /init lacks ELF or #! header");
+            return -10;
+        }
+
+        s1_set_err(err_buf, err_cap, "");
+        return 0;
+    }
+
+    s1_set_err(err_buf, err_cap, "BLOCKED: recovery /init symlink loop exceeded limit");
+    return -11;
+}
+
 int stage1_unpack_recovery_bootimg(const char *recovery_img_path,
                                    const char *dest_root_dir,
                                    uint32_t *out_files_unpacked,
@@ -676,11 +815,7 @@ int stage1_unpack_recovery_bootimg(const char *recovery_img_path,
     free(cpio_buf);
     if (crc != 0) return -9;
 
-    char init_path[512];
-    snprintf(init_path, sizeof(init_path), "%s/init", dest_root_dir);
-    struct stat ist;
-    if (lstat(init_path, &ist) != 0) {
-        s1_set_err(err_buf, err_cap, "unpacked recovery ramdisk missing /init");
+    if (stage1_verify_recovery_init(dest_root_dir, err_buf, err_cap) != 0) {
         return -10;
     }
 
@@ -715,24 +850,55 @@ int stage1_prepare_recovery_or_fallback(const char *recovery_img_path,
     /* Persist mode file into unpacked recovery /run/dijun_recovery_mode */
     char run_dir[512], mode_file[512];
     snprintf(run_dir, sizeof(run_dir), "%s/run", dest_root_dir);
-    (void)mkdir(run_dir, 0755);
-    (void)chmod(run_dir, 0755);
+    if ((mkdir(run_dir, 0755) != 0 && errno != EEXIST) || chmod(run_dir, 0755) != 0) {
+        s1_set_err(err_buf, err_cap, "cannot prepare recovery /run directory");
+        io_plan->route = STAGE1_ROUTE_HMOS_MAIN;
+        io_plan->fallback_from_corrupt_recovery = 1;
+        snprintf(io_plan->reason, sizeof(io_plan->reason), "fallback_hmos_recovery_mode_write_fail");
+        return 1;
+    }
     snprintf(mode_file, sizeof(mode_file), "%s/run/dijun_recovery_mode", dest_root_dir);
-    int mfd = open(mode_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (mfd >= 0) {
-        char mline[128];
-        if (io_plan->route == STAGE1_ROUTE_FASTBOOTD) {
-            snprintf(mline, sizeof(mline), "fastbootd\n");
-        } else if (io_plan->route == STAGE1_ROUTE_RECOVERY_AUTO_OTA) {
-            snprintf(mline, sizeof(mline), "auto_ota:%s\n", io_plan->ota_pkg_path);
-        } else if (io_plan->route == STAGE1_ROUTE_CHARGER_UI) {
-            snprintf(mline, sizeof(mline), "charger\n");
-        } else {
-            snprintf(mline, sizeof(mline), "ui\n");
+    int mfd = open(mode_file, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (mfd < 0) {
+        s1_set_err(err_buf, err_cap, "cannot open /run/dijun_recovery_mode");
+        io_plan->route = STAGE1_ROUTE_HMOS_MAIN;
+        io_plan->fallback_from_corrupt_recovery = 1;
+        snprintf(io_plan->reason, sizeof(io_plan->reason), "fallback_hmos_recovery_mode_write_fail");
+        return 1;
+    }
+    char mline[128];
+    if (io_plan->route == STAGE1_ROUTE_FASTBOOTD) {
+        snprintf(mline, sizeof(mline), "fastbootd\n");
+    } else if (io_plan->route == STAGE1_ROUTE_RECOVERY_AUTO_OTA) {
+        snprintf(mline, sizeof(mline), "auto_ota:%s\n", io_plan->ota_pkg_path);
+    } else if (io_plan->route == STAGE1_ROUTE_CHARGER_UI) {
+        snprintf(mline, sizeof(mline), "charger\n");
+    } else {
+        snprintf(mline, sizeof(mline), "ui\n");
+    }
+    size_t mlen = strlen(mline);
+    size_t sent = 0U;
+    int wfail = 0;
+    while (sent < mlen) {
+        ssize_t wr = write(mfd, mline + sent, mlen - sent);
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            wfail = 1;
+            break;
         }
-        ssize_t wr = write(mfd, mline, strlen(mline));
-        (void)wr;
-        close(mfd);
+        if (wr == 0) {
+            wfail = 1;
+            break;
+        }
+        sent += (size_t)wr;
+    }
+    if (close(mfd) != 0) wfail = 1;
+    if (wfail) {
+        s1_set_err(err_buf, err_cap, "failed writing /run/dijun_recovery_mode");
+        io_plan->route = STAGE1_ROUTE_HMOS_MAIN;
+        io_plan->fallback_from_corrupt_recovery = 1;
+        snprintf(io_plan->reason, sizeof(io_plan->reason), "fallback_hmos_recovery_mode_write_fail");
+        return 1;
     }
     return 0;
 }

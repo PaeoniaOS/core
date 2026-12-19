@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +41,7 @@ typedef struct dijun_router_decision {
 #define DIJUN_VK_FALLBACK_DEFAULT            "/data/vendor/dijun/mali_hybris/fallback/libvulkan_panfrost_fallback.so"
 #define DIJUN_MALI_SO_STAGED                 "/data/vendor/dijun/mali_hybris/os4_lib64/libGLES_mali.so"
 #define DIJUN_MALI_SO_STAGED_HYBRIS          "/data/vendor/dijun/mali_hybris/lib64/libGLES_mali.so"
+#define DIJUN_MALI_SO_VENDOR_BIONIC          "/vendor/lib64/mali_hybris/bionic/libGLES_mali.so"
 #define DIJUN_MALI_SO_VENDOR_OS4             "/vendor/lib64/mali_hybris/os4_lib64/libGLES_mali.so"
 #define DIJUN_MALI_SO_VENDOR_HYBRIS          "/vendor/lib64/mali_hybris/libGLES_mali.so"
 #define DIJUN_MALI_SO_VENDOR_EGL             "/vendor/lib64/egl/libGLES_mali.so"
@@ -48,8 +50,20 @@ typedef struct dijun_router_decision {
 #define DIJUN_MALI_OS4_LIB_DIR               "/data/vendor/dijun/mali_hybris/os4_lib64"
 #define DIJUN_MALI_HYBRIS_DIR                "/data/vendor/dijun/mali_hybris/lib64"
 #define DIJUN_MALI_VENDOR_HYBRIS_DIR         "/vendor/lib64/mali_hybris"
+#define DIJUN_MALI_VENDOR_BIONIC_DIR         "/vendor/lib64/mali_hybris/bionic"
 #define DIJUN_MALI_VENDOR_OS4_LIB_DIR        "/vendor/lib64/mali_hybris/os4_lib64"
 #define DIJUN_MALI_VENDOR_ROOT_DIR           "/vendor/lib64"
+
+/* U-2 opt-in switch: default (unset or any value != "1") keeps the
+ * W48-P1 PanVK LINEAR defense gate (DIJUN_HBM_USE_CPU_READ) 100% active to
+ * protect stock W43 Mesa; setting DIJUN_PANVK_ALLOW_AFBC=1 skips injecting
+ * DIJUN_HBM_USE_CPU_READ so Mesa 27.0 + Kraid can negotiate hardware AFBC. */
+#define DIJUN_PANVK_ALLOW_AFBC_ENV           "DIJUN_PANVK_ALLOW_AFBC"
+
+static inline int dijun_panvk_allow_afbc_enabled(void) {
+    const char *v = getenv(DIJUN_PANVK_ALLOW_AFBC_ENV);
+    return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+}
 
 void dijun_router_eval(const char *opt_conf_path,
                        const char *opt_proc_override,

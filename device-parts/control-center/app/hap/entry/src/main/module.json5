@@ -12,6 +12,12 @@
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",
+    "metadata": [
+      {
+        "name": "action.settings.search.path",
+        "value": "searchConfig/searchPage.json"
+      }
+    ],
     "compileMode": "esmodule",
     "virtualMachine": "ark12.0.2.0",
     "abilities": [
@@ -29,14 +35,16 @@
           {
             "actions": [
               "action.settings.menu.v1",
-              "com.dijun.control.OPEN_SETTINGS"
+              "org.uniohos.device.services.OPEN_SETTINGS",
+              "org.uniohos.device.services.OPEN_POWER_MENU",
+              "org.uniohos.device.services.OPEN_TORCH_PANEL"
             ]
           }
         ],
         "metadata": [
           {
             "name": "metadata.settings.menu.v1",
-            "value": "dijun_xring_advanced_settings",
+            "value": "uniohos_device_services_settings",
             "resource": "$profile:settings_menu"
           }
         ]
@@ -118,15 +126,44 @@
         "skills": [
           {
             "actions": [
-              "action.settings.menu.v1"
+              "action.settings.menu.v1",
+              "org.uniohos.device.services.SETTINGS_SECTION"
             ]
           }
         ],
         "metadata": [
           {
             "name": "metadata.settings.menu.v1",
-            "value": "dijun_xring_advanced_settings",
+            "value": "uniohos_device_services_settings",
             "resource": "$profile:settings_menu"
+          }
+        ]
+      },
+      {
+        "name": "SettingsUIExtAbility",
+        "srcEntry": "./ets/extension/TouchAssistExtAbility.ets",
+        "description": "$string:SettingsTouchExt_desc",
+        "icon": "$media:app_icon",
+        "label": "$string:SectionTouchAssist_label",
+        "type": "sys/commonUI",
+        "exported": true,
+        "permissions": [
+          "ohos.permission.ACCESS_SYSTEM_SETTINGS"
+        ]
+      },
+      {
+        "name": "PowerDialogExtAbility",
+        "srcEntry": "./ets/extension/PowerDialogExtAbility.ets",
+        "description": "$string:PowerDialog_desc",
+        "icon": "$media:app_icon",
+        "label": "$string:PowerDialog_label",
+        "type": "sysDialog/common",
+        "exported": true,
+        "skills": [
+          {
+            "actions": [
+              "org.uniohos.device.services.POWER_DIALOG"
+            ]
           }
         ]
       },
@@ -141,7 +178,36 @@
         "skills": [
           {
             "actions": [
-              "com.dijun.control.QUICK_TILE"
+              "org.uniohos.device.services.QUICK_TILE",
+              "org.uniohos.device.services.TORCH_DIMMER_TILE"
+            ]
+          }
+        ],
+        "metadata": [
+          {
+            "name": "ohos.controlcenter.tile",
+            "value": "uniohos_torch_dimmer_and_power_tile"
+          },
+          {
+            "name": "org.uniohos.device.services.tile.capabilities",
+            "value": "torch_256_dimmer,advanced_reboot_companion"
+          }
+        ]
+      },
+      {
+        "name": "GameBridgeExtAbility",
+        "srcEntry": "./ets/extension/GameBridgeExtAbility.ets",
+        "description": "$string:GameBridge_desc",
+        "icon": "$media:app_icon",
+        "label": "$string:GameBridge_label",
+        "type": "service",
+        "exported": true,
+        "skills": [
+          {
+            "actions": [
+              "org.uniohos.device.services.GAME_BRIDGE",
+              "usual.event.gameservice.GAME_STATUS_CHANGE_UNI",
+              "usual.event.gameservice.GAME_STATUS_PROPERTY_CHANGE_UNI"
             ]
           }
         ]
@@ -154,7 +220,21 @@
         "usedScene": {
           "abilities": [
             "EntryAbility",
-            "SettingsMenuExtAbility"
+            "SettingsMenuExtAbility",
+            "SettingsUIExtAbility"
+          ],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.VIBRATE",
+        "reason": "$string:perm_vibrate_reason",
+        "usedScene": {
+          "abilities": [
+            "EntryAbility",
+            "SettingsMenuExtAbility",
+            "SettingsUIExtAbility",
+            "QuickControlTileExtAbility"
           ],
           "when": "inuse"
         }

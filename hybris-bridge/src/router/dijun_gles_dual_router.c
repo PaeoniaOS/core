@@ -23,6 +23,52 @@ static pthread_mutex_t g_gles_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_gles_inited = 0;
 static void *g_fb_gles_hdl = NULL;
 
+typedef void (*dijun_gles_debug_proc_t)(uint32_t source, uint32_t type, uint32_t id,
+                                        uint32_t severity, int32_t length,
+                                        const char *message, const void *userParam);
+typedef void (*pfn_gles_debug_msg_cb_t)(dijun_gles_debug_proc_t, const void *);
+
+static pfn_gles_debug_msg_cb_t g_mali_gles_debug_cb_core = NULL;
+static pfn_gles_debug_msg_cb_t g_mali_gles_debug_cb_khr = NULL;
+static void *(*g_gles_test_wrap_host_hook)(void *) = NULL;
+static int g_gles_test_wrap_host_override = 0;
+
+static void *gles_wrap_host_fn(void *fn) {
+    if (!fn) return NULL;
+    if (__atomic_load_n(&g_gles_test_wrap_host_override, __ATOMIC_ACQUIRE)) {
+        void *(*hook)(void *) = __atomic_load_n(&g_gles_test_wrap_host_hook, __ATOMIC_ACQUIRE);
+        return hook ? hook(fn) : NULL;
+    }
+    return dijun_tramp_wrap_host_fn(fn);
+}
+
+static void gles_debug_cb_common(pfn_gles_debug_msg_cb_t mali_fn, const char *sym,
+                                 dijun_gles_debug_proc_t callback, const void *userParam) {
+    if (!mali_fn) {
+        return;
+    }
+    dijun_gles_debug_proc_t wrapped_cb = NULL;
+    if (callback) {
+        void *w = gles_wrap_host_fn((void *)callback);
+        if (!w) {
+            dijun_trace_logf("GLES_DBG", -1, "Fail-Closed: host trampoline wrap failed for %s", sym);
+            return;
+        }
+        wrapped_cb = (dijun_gles_debug_proc_t)w;
+    }
+    mali_fn(wrapped_cb, userParam);
+}
+
+static void dijun_gles_wrap_debug_message_callback(dijun_gles_debug_proc_t cb, const void *up) {
+    pfn_gles_debug_msg_cb_t fn = __atomic_load_n(&g_mali_gles_debug_cb_core, __ATOMIC_ACQUIRE);
+    gles_debug_cb_common(fn, "glDebugMessageCallback", cb, up);
+}
+
+static void dijun_gles_wrap_debug_message_callback_khr(dijun_gles_debug_proc_t cb, const void *up) {
+    pfn_gles_debug_msg_cb_t fn = __atomic_load_n(&g_mali_gles_debug_cb_khr, __ATOMIC_ACQUIRE);
+    gles_debug_cb_common(fn, "glDebugMessageCallbackKHR", cb, up);
+}
+
 /* BH#13 Null-Safe Stub: MUST explicitly return 0 (clearing AArch64 x0 and v0) so pointer-returning
  * GLES entrypoints such as glGetString(0x1f01) safely return NULL instead of leaving the caller's
  * first argument in x0 and crashing in printf("%s") with SIGSEGV@0x1f00! */
@@ -117,7 +163,16 @@ static void init_gles_dual_unlocked(int gles_ver) {
             void *raw = fn_gpa(nm);
             if (raw) w = dijun_tramp_wrap_bionic_fn(raw);
         }
-        if (w) resolved++;
+        if (w) {
+            resolved++;
+            if (strcmp(nm, "glDebugMessageCallback") == 0) {
+                __atomic_store_n(&g_mali_gles_debug_cb_core, (pfn_gles_debug_msg_cb_t)w, __ATOMIC_RELEASE);
+                w = (void *)dijun_gles_wrap_debug_message_callback;
+            } else if (strcmp(nm, "glDebugMessageCallbackKHR") == 0) {
+                __atomic_store_n(&g_mali_gles_debug_cb_khr, (pfn_gles_debug_msg_cb_t)w, __ATOMIC_RELEASE);
+                w = (void *)dijun_gles_wrap_debug_message_callback_khr;
+            }
+        }
         __atomic_store_n(&g_dijun_gles_targets[i], w ? w : (void *)gles_noop_stub, __ATOMIC_RELEASE);
     }
 
@@ -164,6 +219,37 @@ void dijun_gles_reset_for_test(void) {
         dlclose(g_fb_gles_hdl);
         g_fb_gles_hdl = NULL;
     }
+    __atomic_store_n(&g_mali_gles_debug_cb_core, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_gles_debug_cb_khr, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gles_test_wrap_host_override, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gles_test_wrap_host_hook, NULL, __ATOMIC_RELEASE);
     g_gles_inited = 0;
     pthread_mutex_unlock(&g_gles_lock);
+}
+
+void dijun_gles_test_bind_mali_debug_mock(
+    pfn_gles_debug_msg_cb_t raw_core,
+    pfn_gles_debug_msg_cb_t raw_khr,
+    int override_wrap_host,
+    void *(*wrap_host_hook)(void *)) {
+    pthread_mutex_lock(&g_gles_lock);
+    for (size_t i = 0; i < DIJUN_GLES_DUAL_SYM_COUNT; ++i) {
+        if (raw_core && strcmp(g_dijun_gles_sym_names[i], "glDebugMessageCallback") == 0) {
+            __atomic_store_n(&g_dijun_gles_targets[i],
+                             (void *)dijun_gles_wrap_debug_message_callback,
+                             __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&g_dijun_gles_targets[i], (void *)gles_noop_stub, __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_store_n(&g_mali_gles_debug_cb_core, raw_core, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_gles_debug_cb_khr, raw_khr, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gles_test_wrap_host_hook, wrap_host_hook, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gles_test_wrap_host_override, override_wrap_host ? 1 : 0, __ATOMIC_RELEASE);
+    g_gles_inited = (raw_core || raw_khr) ? 1 : 0;
+    pthread_mutex_unlock(&g_gles_lock);
+}
+
+void *dijun_gles_test_get_debug_khr_wrapper(void) {
+    return (void *)dijun_gles_wrap_debug_message_callback_khr;
 }

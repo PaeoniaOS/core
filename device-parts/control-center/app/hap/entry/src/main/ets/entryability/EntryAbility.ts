@@ -1,83 +1,76 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-import { updateSafeArea } from "../model/SafeAreaBus";
+import {
+  updateSafeArea,
+  readAvoidAreaMetrics,
+  configureStandaloneWindow,
+  applyWindowThemeColors,
+  syncColorModeFromConfig,
+  getDarkMode,
+  setHostEmbedded
+} from "../model/SafeAreaBus";
+import { resolveSectionFromWant, initSectionEntry } from "../model/SectionBus";
 import UIAbility from "@ohos:app.ability.UIAbility";
 import hilog from "@ohos:hilog";
 import router from "@ohos:router";
 
 declare const AppStorage: any;
-declare const px2vp: any;
-
-function computeSafeVp(pxVal: number, minVp: number, extraVp: number): number {
-  if (!pxVal || pxVal <= 0) return minVp;
-  let vp = 0;
-  try {
-    vp = (typeof px2vp === "function") ? Number(px2vp(pxVal)) : (pxVal / 4.0);
-  } catch (_e) {
-    vp = pxVal / 4.0;
-  }
-  const res = Math.ceil(vp) + extraVp;
-  return res > minVp ? res : minVp;
-}
 
 export default class EntryAbility extends UIAbility {
   private mainWinRef: any = undefined;
+  private avoidChangeCb: (() => void) | undefined = undefined;
+  private fullScreenActive: boolean = true;
   private initialPage: string = "pages/Index";
 
   private updateAvoidArea(mainWin: any): void {
     try {
-      let topPx = 0;
-      let botPx = 0;
-      if (mainWin && typeof mainWin.getWindowAvoidArea === "function") {
-        const sysArea = mainWin.getWindowAvoidArea(0);
-        if (sysArea && sysArea.topRect && Number(sysArea.topRect.height) > topPx) {
-          topPx = Number(sysArea.topRect.height);
-        }
-        if (sysArea && sysArea.bottomRect && Number(sysArea.bottomRect.height) > botPx) {
-          botPx = Number(sysArea.bottomRect.height);
-        }
-        const cutArea = mainWin.getWindowAvoidArea(1);
-        if (cutArea && cutArea.topRect) {
-          const cutEnd = Number(cutArea.topRect.top || 0) + Number(cutArea.topRect.height || 0);
-          if (cutEnd > topPx) topPx = cutEnd;
-        }
-        const navArea = mainWin.getWindowAvoidArea(4);
-        if (navArea && navArea.bottomRect && Number(navArea.bottomRect.height) > botPx) {
-          botPx = Number(navArea.bottomRect.height);
-        }
+      const m = readAvoidAreaMetrics([mainWin], {
+        hintTopVp: 0,
+        embedded: false,
+        fullScreenActive: this.fullScreenActive,
+        fallbackTopVp: 48,
+        fallbackBotVp: 16
+      });
+      if (typeof AppStorage !== "undefined" && typeof AppStorage.setOrCreate === "function") {
+        AppStorage.setOrCreate("safeTopVp", m.topVp);
+        AppStorage.setOrCreate("safeBottomVp", m.botVp);
       }
-      const topVp = computeSafeVp(topPx, 48, 8);
-      const botVp = computeSafeVp(botPx, 16, 4);
-      AppStorage.setOrCreate("safeTopVp", topVp);
-      AppStorage.setOrCreate("safeBottomVp", botVp);
-      updateSafeArea(topVp, botVp);
+      updateSafeArea(m.topVp, m.botVp, m.leftVp, m.rightVp);
     } catch (_e) {
     }
-  }
-
-  private resolveTargetPage(want: any): string {
-    try {
-      const mkey = want && want.parameters ? String(want.parameters.menuKey || want.parameters.page || "") : "";
-      if (mkey === "dijun_feedback_and_logs" || mkey === "pages/FeedbackLogPage") {
-        return "pages/FeedbackLogPage";
-      }
-    } catch (_e) {
-    }
-    return "pages/Index";
   }
 
   onCreate(want: any, _launchParam: any): void {
-    AppStorage.setOrCreate("safeTopVp", 48);
-    AppStorage.setOrCreate("safeBottomVp", 16);
-    this.initialPage = this.resolveTargetPage(want);
-    hilog.info(0xD148, "DijunControl", "Settings embedded EntryAbility v2.1.0 onCreate");
+    setHostEmbedded(false);
+    syncColorModeFromConfig((this as any).context ? (this as any).context.config : undefined);
+    if (typeof AppStorage !== "undefined" && typeof AppStorage.setOrCreate === "function") {
+      AppStorage.setOrCreate("safeTopVp", 48);
+      AppStorage.setOrCreate("safeBottomVp", 16);
+    }
+    updateSafeArea(48, 16, 0, 0);
+    const route = resolveSectionFromWant(want);
+    initSectionEntry(route.section);
+    this.initialPage = route.page;
+    hilog.info(0xD148, "DeviceServices", "EntryAbility v3.0.1 section=%{public}s", route.section);
+  }
+
+  onConfigurationUpdate(newConfig: any): void {
+    const dark = syncColorModeFromConfig(newConfig);
+    if (this.mainWinRef) {
+      applyWindowThemeColors(this.mainWinRef, dark);
+    }
   }
 
   onNewWant(want: any, _launchParam: any): void {
-    const target = this.resolveTargetPage(want);
-    this.initialPage = target;
+    setHostEmbedded(false);
+    if (this.mainWinRef) {
+      this.updateAvoidArea(this.mainWinRef);
+    }
+    const route = resolveSectionFromWant(want);
+    initSectionEntry(route.section);
+    this.initialPage = route.page;
     try {
-      if (target === "pages/FeedbackLogPage") {
-        router.pushUrl({ url: "pages/FeedbackLogPage" });
+      if (route.page !== "pages/Index") {
+        router.pushUrl({ url: route.page });
       }
     } catch (_e) {
     }
@@ -87,32 +80,49 @@ export default class EntryAbility extends UIAbility {
     try {
       windowStage.getMainWindow((wErr: any, mainWin: any) => {
         if (!wErr && mainWin) {
+          this.detachAvoidListener();
           this.mainWinRef = mainWin;
+          this.fullScreenActive = true;
+          configureStandaloneWindow(mainWin, (active: boolean) => {
+            if (this.mainWinRef !== mainWin) return;
+            this.fullScreenActive = active;
+            this.updateAvoidArea(mainWin);
+          });
           this.updateAvoidArea(mainWin);
           try {
             if (typeof mainWin.on === "function") {
-              mainWin.on("avoidAreaChange", () => { this.updateAvoidArea(mainWin); });
+              this.avoidChangeCb = () => { this.updateAvoidArea(mainWin); };
+              mainWin.on("avoidAreaChange", this.avoidChangeCb);
             }
-          } catch (_e2) {
-          }
+          } catch (_e2) {}
         }
       });
-    } catch (_e1) {
-    }
+    } catch (_e1) {}
     windowStage.loadContent(this.initialPage, (err: any) => {
       if (err && err.code) {
-        hilog.error(0xD148, "DijunControl", "loadContent err=%{public}d", Number(err.code));
+        hilog.error(0xD148, "DeviceServices", "loadContent err=%{public}d", Number(err.code));
+      } else if (this.mainWinRef) {
+        applyWindowThemeColors(this.mainWinRef, getDarkMode());
       }
     });
   }
 
-  onDestroy(): void {
+  private detachAvoidListener(): void {
     try {
       if (this.mainWinRef && typeof this.mainWinRef.off === "function") {
-        this.mainWinRef.off("avoidAreaChange");
+        if (this.avoidChangeCb) {
+          this.mainWinRef.off("avoidAreaChange", this.avoidChangeCb);
+        } else {
+          this.mainWinRef.off("avoidAreaChange");
+        }
       }
     } catch (_e) {
     }
+    this.avoidChangeCb = undefined;
     this.mainWinRef = undefined;
+  }
+
+  onDestroy(): void {
+    this.detachAvoidListener();
   }
 }

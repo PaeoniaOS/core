@@ -312,8 +312,9 @@ static void ns_tls_template_provider(uint32_t mod_id,
     if (!ns) {
         return;
     }
-    for (size_t i = 0; i < ns->count; ++i) {
-        dijun_bionic_dso_t *d = ns->dsos[i];
+    size_t cnt = __atomic_load_n(&ns->count, __ATOMIC_ACQUIRE);
+    for (size_t i = 0; i < cnt && i < DIJUN_LOADER_MAX_DSOS; ++i) {
+        dijun_bionic_dso_t *d = __atomic_load_n(&ns->dsos[i], __ATOMIC_ACQUIRE);
         if (d && d->has_tls && d->mod_id == mod_id) {
             *out_init_img = d->tls_init_img;
             *out_filesz = d->tls_filesz;
@@ -1227,7 +1228,9 @@ static dijun_bionic_dso_t *open_and_parse_dso(dijun_bionic_namespace_t *ns,
     d->tls_args_cap = rela_cnt + 256U;
     d->tls_args = (dijun_tlsdesc_arg_t *)calloc(d->tls_args_cap, sizeof(dijun_tlsdesc_arg_t));
 
-    ns->dsos[ns->count++] = d;
+    size_t idx = __atomic_load_n(&ns->count, __ATOMIC_RELAXED);
+    __atomic_store_n(&ns->dsos[idx], d, __ATOMIC_RELEASE);
+    __atomic_store_n(&ns->count, idx + 1U, __ATOMIC_RELEASE);
     return d;
 }
 
@@ -1370,10 +1373,11 @@ int dijun_bionic_ns_load_live_batch(dijun_bionic_namespace_t *ns,
     return 0;
 
 fail:
-    while (ns->count > base_count) {
-        ns->count--;
-        destroy_dso(ns->dsos[ns->count]);
-        ns->dsos[ns->count] = NULL;
+    while (__atomic_load_n(&ns->count, __ATOMIC_RELAXED) > base_count) {
+        size_t next_c = __atomic_load_n(&ns->count, __ATOMIC_RELAXED) - 1U;
+        __atomic_store_n(&ns->count, next_c, __ATOMIC_RELEASE);
+        dijun_bionic_dso_t *old_d = __atomic_exchange_n(&ns->dsos[next_c], NULL, __ATOMIC_ACQ_REL);
+        destroy_dso(old_d);
     }
     ns->next_tls_mod_id = base_tls_mod_id;
     pthread_mutex_unlock(&ns->lock);
@@ -1405,8 +1409,12 @@ void *dijun_bionic_ns_dlsym_raw(dijun_bionic_namespace_t *ns,
     if (opt_dso) {
         return dso_lookup_defined(opt_dso, name, &dummy);
     }
-    for (size_t i = ns->count; i > 0; --i) {
-        void *p = dso_lookup_defined(ns->dsos[i - 1], name, &dummy);
+    size_t cnt = __atomic_load_n(&ns->count, __ATOMIC_ACQUIRE);
+    if (cnt > DIJUN_LOADER_MAX_DSOS) cnt = DIJUN_LOADER_MAX_DSOS;
+    for (size_t i = cnt; i > 0; --i) {
+        dijun_bionic_dso_t *d = __atomic_load_n(&ns->dsos[i - 1], __ATOMIC_ACQUIRE);
+        if (!d) continue;
+        void *p = dso_lookup_defined(d, name, &dummy);
         if (p) {
             return p;
         }
@@ -1476,13 +1484,29 @@ dijun_bionic_dso_t *dijun_bionic_ns_find_by_name(dijun_bionic_namespace_t *ns, c
     }
     const char *base_name = strrchr(name, '/');
     const char *needle = base_name ? base_name + 1 : name;
-    for (size_t i = 0; i < ns->count; ++i) {
-        dijun_bionic_dso_t *d = ns->dsos[i];
+    size_t cnt = __atomic_load_n(&ns->count, __ATOMIC_ACQUIRE);
+    if (cnt > DIJUN_LOADER_MAX_DSOS) cnt = DIJUN_LOADER_MAX_DSOS;
+    for (size_t i = 0; i < cnt; ++i) {
+        dijun_bionic_dso_t *d = __atomic_load_n(&ns->dsos[i], __ATOMIC_ACQUIRE);
         if (d && (strcmp(d->soname, needle) == 0 || strcmp(d->path, name) == 0)) {
             return d;
         }
     }
     return NULL;
+}
+
+int dijun_bionic_ns_contains_dso(dijun_bionic_namespace_t *ns, const void *cand) {
+    if (!ns || !cand) {
+        return 0;
+    }
+    size_t cnt = __atomic_load_n(&ns->count, __ATOMIC_ACQUIRE);
+    if (cnt > DIJUN_LOADER_MAX_DSOS) cnt = DIJUN_LOADER_MAX_DSOS;
+    for (size_t i = 0; i < cnt; ++i) {
+        if ((const void *)__atomic_load_n(&ns->dsos[i], __ATOMIC_ACQUIRE) == cand) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 struct compat_dl_phdr_info {
@@ -1501,8 +1525,10 @@ int dijun_bionic_ns_iterate_phdr(int (*cb)(void *info, size_t size, void *data),
     if (!cb || !ns) {
         return 0;
     }
-    for (size_t i = 0; i < ns->count; ++i) {
-        dijun_bionic_dso_t *d = ns->dsos[i];
+    size_t cnt = __atomic_load_n(&ns->count, __ATOMIC_ACQUIRE);
+    if (cnt > DIJUN_LOADER_MAX_DSOS) cnt = DIJUN_LOADER_MAX_DSOS;
+    for (size_t i = 0; i < cnt; ++i) {
+        dijun_bionic_dso_t *d = __atomic_load_n(&ns->dsos[i], __ATOMIC_ACQUIRE);
         if (!d || d->audit_only) {
             continue;
         }
@@ -1512,7 +1538,7 @@ int dijun_bionic_ns_iterate_phdr(int (*cb)(void *info, size_t size, void *data),
         info.dlpi_name = d->path;
         info.dlpi_phdr = d->phdrs;
         info.dlpi_phnum = d->phnum;
-        info.dlpi_adds = ns->count;
+        info.dlpi_adds = cnt;
         info.dlpi_tls_modid = d->mod_id + 1U;
         uintptr_t prev_tp = 0;
         (void)dijun_tcb_enter_bionic_c(&prev_tp);
@@ -1539,8 +1565,10 @@ int dijun_bionic_ns_dladdr(const void *addr, void *dlinfo_out) {
         return 0;
     }
     uintptr_t u = (uintptr_t)addr;
-    for (size_t i = 0; i < ns->count; ++i) {
-        dijun_bionic_dso_t *d = ns->dsos[i];
+    size_t cnt = __atomic_load_n(&ns->count, __ATOMIC_ACQUIRE);
+    if (cnt > DIJUN_LOADER_MAX_DSOS) cnt = DIJUN_LOADER_MAX_DSOS;
+    for (size_t i = 0; i < cnt; ++i) {
+        dijun_bionic_dso_t *d = __atomic_load_n(&ns->dsos[i], __ATOMIC_ACQUIRE);
         if (!d || d->audit_only) {
             continue;
         }

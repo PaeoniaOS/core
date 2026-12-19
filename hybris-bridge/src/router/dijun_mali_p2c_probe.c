@@ -1486,19 +1486,27 @@ static int run_p2c_4_yuv_nv12_p010(p2c_gl_env_t *g) {
  * ========================================================================= */
 static int run_p2c_5_panvk_child_body(void) {
     setenv("DIJUN_GPU_ENGINE", "panvk", 1);
-    /* In zero-overwrite probe mode, fallback backup mounts may not exist yet;
-     * point fallback paths to stock /vendor PanVK/Zink libraries if absent. */
+    /* Prefer solidified /vendor/lib64/mali_hybris/fallback/ libraries before stock
+     * passthrough paths so p2c_5 never self-recurses into dual wrappers. */
     if (access(DIJUN_EGL_FALLBACK_DEFAULT, R_OK) != 0) {
-        setenv("DIJUN_EGL_FALLBACK_PATH", "/vendor/lib64/passthrough/libEGL_impl.so", 1);
+        const char *vfb = "/vendor/lib64/mali_hybris/fallback/libEGL_panvk_fallback.so";
+        setenv("DIJUN_EGL_FALLBACK_PATH",
+               access(vfb, R_OK) == 0 ? vfb : "/vendor/lib64/passthrough/libEGL_impl.so", 1);
     }
     if (access(DIJUN_GLESV2_FALLBACK_DEFAULT, R_OK) != 0) {
-        setenv("DIJUN_GLESV2_FALLBACK_PATH", "/vendor/lib64/passthrough/libGLESv2_impl.so", 1);
+        const char *vfb = "/vendor/lib64/mali_hybris/fallback/libGLESv2_panvk_fallback.so";
+        setenv("DIJUN_GLESV2_FALLBACK_PATH",
+               access(vfb, R_OK) == 0 ? vfb : "/vendor/lib64/passthrough/libGLESv2_impl.so", 1);
     }
     if (access(DIJUN_GLESV3_FALLBACK_DEFAULT, R_OK) != 0) {
-        setenv("DIJUN_GLESV3_FALLBACK_PATH", "/vendor/lib64/passthrough/libGLESv3_impl.so", 1);
+        const char *vfb = "/vendor/lib64/mali_hybris/fallback/libGLESv3_panvk_fallback.so";
+        setenv("DIJUN_GLESV3_FALLBACK_PATH",
+               access(vfb, R_OK) == 0 ? vfb : "/vendor/lib64/passthrough/libGLESv3_impl.so", 1);
     }
     if (access(DIJUN_VK_FALLBACK_DEFAULT, R_OK) != 0) {
-        setenv("DIJUN_VK_FALLBACK_PATH", "/vendor/lib64/libvulkan_panfrost.so", 1);
+        const char *vfb = "/vendor/lib64/mali_hybris/fallback/libvulkan_panfrost_fallback.so";
+        setenv("DIJUN_VK_FALLBACK_PATH",
+               access(vfb, R_OK) == 0 ? vfb : "/vendor/lib64/libvulkan_panfrost.so", 1);
     }
 
     dijun_router_decision_t dec;

@@ -2,6 +2,9 @@
 # Android 17 Container 64KB Large-Folio (PTE_CONT) EROFS Rules
 # Paired with CONFIG_EROFS_FS_BACKED_BY_FILE=y + CONFIG_FUSE_PASSTHROUGH=y
 # Strictly Android-only (Pool 4 suspended: zero Linux desktop/translator entries)
+# Recommended mkfs.erofs CLI (erofs-utils 1.9.4 + patch 0003, unified single profile):
+#   mkfs.erofs --workers=16 -b4096 -C65536 --MZ=id -zlz4hc,level=12:zstd,level=9 \
+#              -Eztailpacking --compress-hints=<this_file>
 0 ^/?(.*/)?(linker64|libc\.so|libc\+\+\.so|libm\.so|libdl\.so|libselinux\.so)$
 0 ^/?(.*/)?(libart\.so|libartbase\.so|libartpalette.*\.so|libdexfile\.so|libopenjdk.*\.so|libandroid_runtime\.so)$
 0 ^/?(.*/)?(libbinder\.so|libbinder_ndk\.so|libhwui\.so|libskia.*\.so|libEGL.*\.so|libGLESv[23].*\.so|libvulkan.*\.so|libGLES_mali\.so|libgui\.so|libui\.so|libsurfaceflinger.*\.so|libutils\.so|libcutils\.so|liblog\.so)$

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * dijun_ctrl_agent_main.c - Entry point for on-demand oneshot ARM64 OHOS
- * privileged hardware control and package direct-install dispatcher.
+ * privileged hardware control, 256-level torch, advanced reboot, game bridge,
+ * privacy-apply trigger, and package direct-install dispatcher.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -18,7 +19,7 @@
 static dijun_ctrl_server_t *g_ctrl_srv = NULL;
 
 __attribute__((used))
-static const char kCtrlAgentBuildAnchor[] = "mod11-w6-dijun-ctrl-agent-v1-20261206";
+static const char kCtrlAgentBuildAnchor[] = "r4p10-s2-dijun-ctrl-agent-v3-20261214";
 
 static void on_ctrl_term_signal(int sig) {
     (void)sig;
@@ -31,21 +32,52 @@ static void on_ctrl_term_signal(int sig) {
 static void print_ctrl_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [options]\n"
-            "  --socket-env <NAME>    Adopt init-created socket fd (default %s)\n"
-            "  --socket <PATH>        Bind standalone AF_UNIX socket\n"
-            "  --idle-timeout <SEC>   Auto-exit after idle seconds (default %u, max 30)\n"
-            "  --vendor-dir <DIR>     Hardware config directory (default /data/vendor/dijun)\n"
-            "  --default-dir <DIR>    Read-only default config dir (default /vendor/etc/dijun)\n"
-            "  --misc-path <PATH>     Misc block device for DJBC (default /dev/block/by-name/misc)\n"
-            "  --installer-bin <PATH> Package direct installer binary\n"
-            "  --version              Print version and exit\n",
-            prog, DIJUN_CTRL_SOCKET_ENV, (unsigned)DIJUN_CTRL_DEFAULT_IDLE_SEC);
+            "  --socket-env <NAME>      Adopt init-created socket fd (default %s)\n"
+            "  --socket <PATH>          Bind standalone AF_UNIX socket\n"
+            "  --idle-timeout <SEC>     Auto-exit after idle seconds (default %u, max 30)\n"
+            "  --vendor-dir <DIR>       Hardware config directory (default /data/vendor/dijun)\n"
+            "  --default-dir <DIR>      Default config directory (default /vendor/etc/dijun)\n"
+            "  --sysfs-root <DIR>       Sysfs root (default /sys)\n"
+            "  --misc-path <PATH>       misc partition path (default /dev/block/by-name/misc)\n"
+            "  --torch-lock <PATH>      Torch flock path (default /data/vendor/dijun_torch.lock)\n"
+            "  --installer-bin <PATH>   Direct package installer binary path\n"
+            "  --privacy-bin <PATH>     Oneshot privacy executor binary path\n"
+            "  --param-bin <PATH>       OHOS param binary path\n"
+            "  --shared-hald8_color-dir <D>   Shared hald8_color_lut.conf mirror dir (default /dev/unix/socket/dijun)\n"
+            "  --f2f3-overlay-dir <D>   Read-only F-2/F-3 preset overlay dir\n"
+            "  --self-test              Run offline self-check and exit 0\n",
+            prog, DIJUN_CTRL_SOCKET_ENV, DIJUN_CTRL_DEFAULT_IDLE_SEC);
+}
+
+static int run_ctrl_agent_selftest(void) {
+    dijun_torch_solution_t sol;
+    int32_t norm_mc = 0;
+    if (dijun_torch_normalize_sysfs_temp_mc(650L, &norm_mc) != 0 || norm_mc != 65000) return 11;
+    if (dijun_torch_solve(255U, 100U, 0U, 0U, 30000, &sol) != 0) return 1;
+    if (sol.eff_total_ma != 500U || sol.led1_ma != 250U || sol.led2_ma != 250U) return 2;
+    if (dijun_torch_solve(255U, 100U, 0U, 0U, 66000, &sol) != 0) return 3;
+    if (sol.eff_total_ma != 120U) return 4;
+    if (dijun_torch_solve(255U, 100U, 0U, 0U, DIJUN_TORCH_THERM_UNKNOWN_MC, &sol) != 0) return 12;
+    if (sol.eff_total_ma != 120U || sol.thermal_sensor_ok != 0U) return 13;
+    if (dijun_torch_solve(255U, 100U, 0U, 0U, 75000, &sol) != 0) return 14;
+    if (sol.eff_total_ma != 0U || sol.thermal_state != DIJUN_TORCH_THERM_STATE_SHUTOFF) return 15;
+    if (dijun_torch_solve(256U, 50U, 0U, 0U, 30000, &sol) != -ERANGE) return 5;
+    char err[128] = "";
+    if (dijun_ctrl_validate_conf("gnss_nlp.conf", "offline_nlp_on=1\n", err, sizeof(err)) != -EACCES) return 6;
+    if (dijun_ctrl_validate_conf("audio_effects.conf", "dual_spk_vocal_200=1\n", err, sizeof(err)) != -EINVAL) return 7;
+    if (dijun_ctrl_validate_conf("audio_effects.conf", "dijun_spatial_dap_profile=1\n", err, sizeof(err)) != -EINVAL) return 16;
+    if (dijun_ctrl_validate_conf("power_menu_policy.conf", "power_menu_advanced=1\n", err, sizeof(err)) != -EPERM) return 17;
+    if (dijun_ctrl_validate_conf("gpu_engine.conf", "gpu_mode=2\n", err, sizeof(err)) != -EACCES) return 8;
+    if (dijun_ctrl_validate_conf("android_compat.conf", "anco_enabled=1\n", err, sizeof(err)) != -EACCES) return 18;
+    dijun_ctrl_cfg_t scfg;
+    dijun_ctrl_cfg_defaults(&scfg);
+    if (scfg.anco_native_ctl_bin[0] != '\0') return 19;
+    printf("CTRL_AGENT_SELFTEST_OK slim_allowlist=1 torch256_max500=1 therm65_120=1 therm_fail_safe=1 p009_stock_power=1 p003_no_lxc_fallback=1 p101_no_fake_conf=1\n");
+    return 0;
 }
 
 int main(int argc, char **argv) {
-    umask(0022);
-    signal(SIGPIPE, SIG_IGN);
-
+    (void)signal(SIGPIPE, SIG_IGN);
     dijun_ctrl_cfg_t cfg;
     dijun_ctrl_cfg_defaults(&cfg);
 
@@ -53,29 +85,40 @@ int main(int argc, char **argv) {
     const char *sock_path = NULL;
 
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--version") == 0) {
-            printf("dijun_ctrl_agent 1.0.0 (%s)\n", kCtrlAgentBuildAnchor);
-            return 0;
-        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_ctrl_usage(argv[0]);
             return 0;
+        } else if (strcmp(argv[i], "--self-test") == 0) {
+            return run_ctrl_agent_selftest();
         } else if (strcmp(argv[i], "--socket-env") == 0 && i + 1 < argc) {
             sock_env = argv[++i];
         } else if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (strcmp(argv[i], "--idle-timeout") == 0 && i + 1 < argc) {
-            unsigned long sec = strtoul(argv[++i], NULL, 10);
-            if (sec < 1UL) sec = 1UL;
-            if (sec > 30UL) sec = 30UL;
-            cfg.idle_timeout_ms = (uint32_t)(sec * 1000UL);
+            long sec = strtol(argv[++i], NULL, 10);
+            if (sec < 1) sec = 1;
+            if (sec > 30) sec = 30;
+            cfg.idle_timeout_ms = (uint32_t)sec * 1000U;
         } else if (strcmp(argv[i], "--vendor-dir") == 0 && i + 1 < argc) {
             snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--default-dir") == 0 && i + 1 < argc) {
             snprintf(cfg.default_conf_dir, sizeof(cfg.default_conf_dir), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--sysfs-root") == 0 && i + 1 < argc) {
+            snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--misc-path") == 0 && i + 1 < argc) {
             snprintf(cfg.misc_path, sizeof(cfg.misc_path), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--torch-lock") == 0 && i + 1 < argc) {
+            snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--installer-bin") == 0 && i + 1 < argc) {
             snprintf(cfg.pkg_installer_bin, sizeof(cfg.pkg_installer_bin), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--privacy-bin") == 0 && i + 1 < argc) {
+            snprintf(cfg.privacy_apply_bin, sizeof(cfg.privacy_apply_bin), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--param-bin") == 0 && i + 1 < argc) {
+            snprintf(cfg.param_bin, sizeof(cfg.param_bin), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--shared-hald8_color-dir") == 0 && i + 1 < argc) {
+            snprintf(cfg.shared_hald8_color_dir, sizeof(cfg.shared_hald8_color_dir), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--f2f3-overlay-dir") == 0 && i + 1 < argc) {
+            snprintf(cfg.f2f3_overlay_dir, sizeof(cfg.f2f3_overlay_dir), "%s", argv[++i]);
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_ctrl_usage(argv[0]);

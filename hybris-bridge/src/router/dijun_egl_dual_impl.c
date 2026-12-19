@@ -19,6 +19,7 @@ typedef int32_t EGLint;
 typedef unsigned int EGLBoolean;
 typedef unsigned int EGLenum;
 typedef intptr_t EGLAttrib;
+typedef intptr_t EGLsizeiANDROID;
 typedef uint64_t EGLTimeKHR;
 typedef void *EGLDisplay;
 typedef void *EGLConfig;
@@ -27,21 +28,37 @@ typedef void *EGLContext;
 typedef void *EGLClientBuffer;
 typedef void *EGLImage;
 typedef void *EGLSync;
+typedef void *EGLLabelKHR;
 typedef void *EGLNativeDisplayType;
 typedef void *EGLNativeWindowType;
 typedef void *EGLNativePixmapType;
 typedef void (*__eglMustCastToProperFunctionPointerType)(void);
+typedef void (*EGLSetBlobFuncANDROID)(const void *key, EGLsizeiANDROID keySize,
+                                      const void *value, EGLsizeiANDROID valueSize);
+typedef EGLsizeiANDROID (*EGLGetBlobFuncANDROID)(const void *key, EGLsizeiANDROID keySize,
+                                                 void *value, EGLsizeiANDROID valueSize);
+typedef void (*EGLDEBUGPROCKHR)(EGLenum error, const char *command, EGLint messageType,
+                                EGLLabelKHR threadLabel, EGLLabelKHR objectLabel,
+                                const char *message);
+typedef void (*dijun_egl_gl_debug_proc_t)(uint32_t source, uint32_t type, uint32_t id,
+                                          uint32_t severity, int32_t length,
+                                          const char *message, const void *userParam);
 
 #define EGL_FALSE                       0
 #define EGL_TRUE                        1
+#define EGL_SUCCESS                     0x3000
+#define EGL_BAD_ALLOC                   0x3003
+#define EGL_NONE                        0x3038
 #define EGL_NO_DISPLAY                  ((EGLDisplay)0)
 #define EGL_NO_CONTEXT                  ((EGLContext)0)
 #define EGL_NO_SURFACE                  ((EGLSurface)0)
 #define EGL_NO_IMAGE                    ((EGLImage)0)
 #define EGL_NO_SYNC                     ((EGLSync)0)
 #define EGL_DEFAULT_DISPLAY             ((EGLNativeDisplayType)0)
+#define EGL_PLATFORM_DEVICE_EXT         0x313F
 #define EGL_NATIVE_BUFFER_ANDROID       0x3140
 #define EGL_PLATFORM_ANDROID_KHR        0x3141
+#define EGL_PLATFORM_SURFACELESS_MESA   0x31DD
 #define EGL_NATIVE_BUFFER_OHOS          0x34e1
 #define EGL_PLATFORM_OHOS_KHR           0x34e0
 
@@ -98,6 +115,7 @@ struct egl_dispatch {
 static pthread_once_t g_egl_once = PTHREAD_ONCE_INIT;
 static dijun_router_decision_t g_egl_dec;
 static int g_use_mali = 0;
+static int g_egl_test_mock_mode = 0;
 static void *g_fb_egl_hdl = NULL;
 static struct egl_dispatch g_d;
 
@@ -110,7 +128,8 @@ static dijun_hybris_api_t g_egl_hybris;
 #define EGL_HYB_ROUTER_END_MALI(a, b, c)        g_egl_hybris.router_end_mali_init((a), (b), (c))
 #define EGL_HYB_RUNTIME_ACQUIRE(a, b)           g_egl_hybris.mali_runtime_acquire((a), (b))
 #define EGL_HYB_DLSYM_WRAPPED(a, b, c)          g_egl_hybris.bionic_ns_dlsym_wrapped((a), (b), (c))
-#define EGL_HYB_TRAMP_WRAP(a)                   g_egl_hybris.tramp_wrap_bionic_fn((a))
+#define EGL_HYB_TRAMP_WRAP(a)                   (g_egl_hybris.tramp_wrap_bionic_fn ? g_egl_hybris.tramp_wrap_bionic_fn((a)) : NULL)
+#define EGL_HYB_TRAMP_WRAP_HOST(a)              (g_egl_hybris.tramp_wrap_host_fn ? g_egl_hybris.tramp_wrap_host_fn((a)) : NULL)
 #define EGL_HYB_TRACE(cat, code, ...)           do { if (g_egl_hybris.trace_logf) g_egl_hybris.trace_logf((cat), (code), __VA_ARGS__); } while (0)
 #define EGL_HYB_WRAP_WINDOW(w)                  g_egl_hybris.ohos_wrap_window((w))
 #define EGL_HYB_RELEASE_WINDOW(w)               g_egl_hybris.ohos_release_wrapped_window((w))
@@ -125,6 +144,7 @@ static dijun_hybris_api_t g_egl_hybris;
 #define EGL_HYB_RUNTIME_ACQUIRE(a, b)           dijun_mali_runtime_acquire((a), (b))
 #define EGL_HYB_DLSYM_WRAPPED(a, b, c)          dijun_bionic_ns_dlsym_wrapped((a), (b), (c))
 #define EGL_HYB_TRAMP_WRAP(a)                   dijun_tramp_wrap_bionic_fn((a))
+#define EGL_HYB_TRAMP_WRAP_HOST(a)              dijun_tramp_wrap_host_fn((a))
 #define EGL_HYB_TRACE(cat, code, ...)           dijun_trace_logf((cat), (code), __VA_ARGS__)
 #define EGL_HYB_WRAP_WINDOW(w)                  dijun_ohos_wrap_window((w))
 #define EGL_HYB_RELEASE_WINDOW(w)               dijun_ohos_release_wrapped_window((w))
@@ -132,7 +152,15 @@ static dijun_hybris_api_t g_egl_hybris;
 #define EGL_HYB_RELEASE_NWB(b)                  dijun_ohos_release_nwb((b))
 #endif
 
+typedef EGLDisplay (*pfn_egl_get_platform_display_ext_t)(EGLenum, void *, const EGLint *);
+static pfn_egl_get_platform_display_ext_t g_mali_egl_get_plat_dpy_ext = NULL;
+static pfn_egl_get_platform_display_ext_t g_fb_egl_get_plat_dpy_ext = NULL;
+
 EGLDisplay eglGetDisplay(EGLNativeDisplayType nd);
+EGLDisplay eglGetPlatformDisplay(EGLenum plat, void *nd, const EGLAttrib *al);
+EGLDisplay eglGetPlatformDisplayEXT(EGLenum plat, void *nd, const EGLint *al);
+EGLBoolean eglInitialize(EGLDisplay dpy, EGLint *maj, EGLint *min);
+const char *eglQueryString(EGLDisplay dpy, EGLint name);
 
 #define MAX_WIN_SURFS 256U
 typedef struct win_surf_rec {
@@ -174,6 +202,8 @@ static bionic_ANativeWindow_t *pop_win_surf(EGLSurface s) {
 }
 
 static void load_fallback_egl(const char *why) {
+    __atomic_store_n(&g_mali_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fb_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
     if (why && why[0]) {
         EGL_HYB_ROUTER_MARK_FB(&g_egl_dec, why);
     }
@@ -199,6 +229,7 @@ static void load_fallback_egl(const char *why) {
     FB_SYM(CopyBuffers, "eglCopyBuffers");
     FB_SYM(CreateContext, "eglCreateContext");
     FB_SYM(CreateImage, "eglCreateImage");
+    if (!g_d.CreateImage) FB_SYM(CreateImage, "eglCreateImageKHR");
     FB_SYM(CreatePbufferFromClientBuffer, "eglCreatePbufferFromClientBuffer");
     FB_SYM(CreatePbufferSurface, "eglCreatePbufferSurface");
     FB_SYM(CreatePixmapSurface, "eglCreatePixmapSurface");
@@ -208,6 +239,7 @@ static void load_fallback_egl(const char *why) {
     FB_SYM(CreateWindowSurface, "eglCreateWindowSurface");
     FB_SYM(DestroyContext, "eglDestroyContext");
     FB_SYM(DestroyImage, "eglDestroyImage");
+    if (!g_d.DestroyImage) FB_SYM(DestroyImage, "eglDestroyImageKHR");
     FB_SYM(DestroySurface, "eglDestroySurface");
     FB_SYM(DestroySync, "eglDestroySync");
     FB_SYM(GetConfigAttrib, "eglGetConfigAttrib");
@@ -240,6 +272,12 @@ static void load_fallback_egl(const char *why) {
     FB_SYM(MesaFlush, "MesaGLInteropEGLFlushObjects");
     FB_SYM(MesaQuery, "MesaGLInteropEGLQueryDeviceInfo");
 #undef FB_SYM
+    void *fb_gpde = dlsym(h, "eglGetPlatformDisplayEXT");
+    if (fb_gpde && fb_gpde != (void *)eglGetPlatformDisplayEXT) {
+        __atomic_store_n(&g_fb_egl_get_plat_dpy_ext,
+                         (pfn_egl_get_platform_display_ext_t)fb_gpde,
+                         __ATOMIC_RELEASE);
+    }
 }
 
 static void init_egl_dual_once(void) {
@@ -376,7 +414,7 @@ static int is_bionic_anw_ptr(const void *p) {
 }
 
 EGLImage eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buf, const EGLAttrib *al) {
-    ensure_init();
+    if (!g_egl_test_mock_mode) ensure_init();
     if (!g_d.CreateImage) return EGL_NO_IMAGE;
     if (g_use_mali && (target == EGL_NATIVE_BUFFER_OHOS || target == EGL_NATIVE_BUFFER_ANDROID)) {
         if (!buf) return EGL_NO_IMAGE;
@@ -397,31 +435,86 @@ EGLImage eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClien
     return g_d.CreateImage(dpy, ctx, target, buf, al);
 }
 
+static const EGLAttrib *egl_convert_int_attribs_to_eglattrib(const EGLint *in,
+                                                             EGLAttrib *out,
+                                                             size_t cap) {
+    if (!in || !out || cap == 0U) return NULL;
+    if (cap > 64U) cap = 64U;
+    size_t i = 0U;
+    while (i + 2U < cap && in[i] != EGL_NONE) {
+        out[i] = (EGLAttrib)in[i];
+        out[i + 1U] = (EGLAttrib)in[i + 1U];
+        i += 2U;
+    }
+    out[i] = (EGLAttrib)EGL_NONE;
+    return out;
+}
+
+static EGLenum translate_mali_egl_platform(EGLenum plat) {
+    if (plat == EGL_PLATFORM_OHOS_KHR ||
+        plat == EGL_PLATFORM_SURFACELESS_MESA ||
+        plat == 0U) {
+        return EGL_PLATFORM_ANDROID_KHR;
+    }
+    return plat;
+}
+
+static int is_panvk_default_display_platform(EGLenum plat) {
+    return (plat == EGL_PLATFORM_OHOS_KHR ||
+            plat == EGL_PLATFORM_SURFACELESS_MESA ||
+            plat == 0U) ? 1 : 0;
+}
+
+/* Mesa libEGL_panvk_fallback.so only accepts EGL_PLATFORM_SURFACELESS_MESA (0x31DD)
+ * and EGL_PLATFORM_DEVICE_EXT (0x313F); OHOS OpenGLWrapper passes 0x34e0
+ * (EGL_PLATFORM_OHOS_KHR), which Mesa rejects with EGL_BAD_PARAMETER / EGL_NO_DISPLAY.
+ * Surfaceless also requires native_display == EGL_DEFAULT_DISPLAY (NULL), whereas
+ * EGL_PLATFORM_DEVICE_EXT requires the caller's EGLDeviceEXT handle intact. */
+static EGLenum translate_panvk_egl_platform(EGLenum plat) {
+    if (plat == EGL_PLATFORM_OHOS_KHR || plat == 0U) {
+        return EGL_PLATFORM_SURFACELESS_MESA;
+    }
+    return plat;
+}
+
+static void *normalize_panvk_native_display(EGLenum orig_plat, void *nd) {
+    if (is_panvk_default_display_platform(orig_plat)) {
+        return (void *)EGL_DEFAULT_DISPLAY;
+    }
+    return nd;
+}
+
+static int is_empty_egl_attrib_list(const EGLAttrib *al) {
+    return (!al || al[0] == (EGLAttrib)EGL_NONE) ? 1 : 0;
+}
+
+static int is_empty_egl_int_attrib_list(const EGLint *al) {
+    return (!al || al[0] == EGL_NONE) ? 1 : 0;
+}
+
 static EGLImage egl_create_image_khr_wrap(EGLDisplay dpy, EGLContext ctx, EGLenum target,
                                           EGLClientBuffer buf, const EGLint *al) {
-    ensure_init();
+    if (!g_egl_test_mock_mode) ensure_init();
     if (!g_use_mali) {
         typedef EGLImage (*pfn_khr)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint *);
-        pfn_khr fn = g_d.GetProcAddress ? (pfn_khr)g_d.GetProcAddress("eglCreateImageKHR") : NULL;
-        if (!fn) return EGL_NO_IMAGE;
-        if (target == EGL_NATIVE_BUFFER_ANDROID) {
-            EGLImage img = fn(dpy, ctx, EGL_NATIVE_BUFFER_OHOS, buf, al);
-            if (img != EGL_NO_IMAGE) return img;
+        void *raw = g_d.GetProcAddress ? (void *)g_d.GetProcAddress("eglCreateImageKHR") : NULL;
+        pfn_khr fn = (raw && raw != (void *)egl_create_image_khr_wrap) ? (pfn_khr)raw : NULL;
+        if (fn) {
+            if (target == EGL_NATIVE_BUFFER_ANDROID) {
+                EGLImage img = fn(dpy, ctx, EGL_NATIVE_BUFFER_OHOS, buf, al);
+                if (img != EGL_NO_IMAGE) return img;
+            }
+            return fn(dpy, ctx, target, buf, al);
         }
-        return fn(dpy, ctx, target, buf, al);
+        if (g_d.CreateImage) {
+            EGLAttrib conv[64];
+            const EGLAttrib *alp = egl_convert_int_attribs_to_eglattrib(al, conv, 64U);
+            return eglCreateImage(dpy, ctx, target, buf, alp);
+        }
+        return EGL_NO_IMAGE;
     }
     EGLAttrib conv[64];
-    const EGLAttrib *alp = NULL;
-    if (al) {
-        size_t i = 0;
-        while (i + 1 < 62U && al[i] != 0x3038) {
-            conv[i] = (EGLAttrib)al[i];
-            conv[i + 1] = (EGLAttrib)al[i + 1];
-            i += 2;
-        }
-        conv[i] = 0x3038;
-        alp = conv;
-    }
+    const EGLAttrib *alp = egl_convert_int_attribs_to_eglattrib(al, conv, 64U);
     return eglCreateImage(dpy, ctx, target, buf, alp);
 }
 
@@ -442,8 +535,170 @@ EGLSurface eglCreatePlatformPixmapSurface(EGLDisplay dpy, EGLConfig cfg, void *n
 typedef int32_t (*pfn_oh_nw_handle_opt_t)(void *window, int code, ...);
 static pfn_oh_nw_handle_opt_t g_panvk_nw_opt_resolved = NULL;
 static pthread_mutex_t g_panvk_nw_opt_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_egl_test_mock_mode = 0;
 static pfn_oh_nw_handle_opt_t g_egl_test_nw_opt_hook = NULL;
+static void *(*g_egl_test_wrap_host_hook)(void *) = NULL;
+static int g_egl_test_wrap_host_override = 0;
+
+typedef void (*pfn_egl_set_blob_cache_funcs_t)(EGLDisplay, EGLSetBlobFuncANDROID, EGLGetBlobFuncANDROID);
+typedef EGLint (*pfn_egl_debug_msg_ctrl_khr_t)(EGLDEBUGPROCKHR, const EGLAttrib *);
+typedef void (*pfn_egl_gl_debug_msg_cb_t)(dijun_egl_gl_debug_proc_t, const void *);
+
+static pfn_egl_set_blob_cache_funcs_t g_mali_egl_set_blob = NULL;
+static pfn_egl_debug_msg_ctrl_khr_t g_mali_egl_debug_ctrl = NULL;
+static pfn_egl_gl_debug_msg_cb_t g_mali_gl_debug_cb[3] = { NULL, NULL, NULL };
+
+static void *egl_wrap_host_fn(void *fn) {
+    if (!fn) return NULL;
+    if (g_egl_test_mock_mode && __atomic_load_n(&g_egl_test_wrap_host_override, __ATOMIC_ACQUIRE)) {
+        void *(*hook)(void *) = __atomic_load_n(&g_egl_test_wrap_host_hook, __ATOMIC_ACQUIRE);
+        return hook ? hook(fn) : NULL;
+    }
+    return EGL_HYB_TRAMP_WRAP_HOST(fn);
+}
+
+static void *egl_wrap_bionic_fn(void *fn) {
+    if (!fn) return NULL;
+    if (g_egl_test_mock_mode) {
+        return fn;
+    }
+    return EGL_HYB_TRAMP_WRAP(fn);
+}
+
+/* Intercept EGL_ANDROID_blob_cache callback registration so host musl callbacks
+ * invoked by Bionic libGLES_mali.so always cross the Bionic->Host TPIDR_EL0
+ * trampoline pool. Strictly Fail-Closed if wrapping returns NULL. */
+void eglSetBlobCacheFuncsANDROID(EGLDisplay dpy,
+                                 EGLSetBlobFuncANDROID set,
+                                 EGLGetBlobFuncANDROID get) {
+    if (!g_egl_test_mock_mode) ensure_init();
+    const char *dis = getenv("DIJUN_EGL_DISABLE_BLOB_CACHE");
+    if (dis && strcmp(dis, "1") == 0) {
+        return;
+    }
+    if (!g_d.GetProcAddress) {
+        return;
+    }
+    if (!g_use_mali) {
+        void *raw_fn = (void *)g_d.GetProcAddress("eglSetBlobCacheFuncsANDROID");
+        if (!raw_fn) {
+            return;
+        }
+        pfn_egl_set_blob_cache_funcs_t fb_fn = (pfn_egl_set_blob_cache_funcs_t)raw_fn;
+        fb_fn(dpy, set, get);
+        return;
+    }
+    pfn_egl_set_blob_cache_funcs_t mali_fn =
+        __atomic_load_n(&g_mali_egl_set_blob, __ATOMIC_ACQUIRE);
+    if (!mali_fn) {
+        void *raw_fn = (void *)g_d.GetProcAddress("eglSetBlobCacheFuncsANDROID");
+        if (!raw_fn) {
+            return;
+        }
+        mali_fn = (pfn_egl_set_blob_cache_funcs_t)egl_wrap_bionic_fn(raw_fn);
+        if (!mali_fn) {
+            EGL_HYB_TRACE("EGL_BLOB", -1, "Fail-Closed: bionic trampoline wrap failed for eglSetBlobCacheFuncsANDROID");
+            return;
+        }
+        __atomic_store_n(&g_mali_egl_set_blob, mali_fn, __ATOMIC_RELEASE);
+    }
+    EGLSetBlobFuncANDROID wrapped_set = NULL;
+    EGLGetBlobFuncANDROID wrapped_get = NULL;
+    if (set) {
+        void *w = egl_wrap_host_fn((void *)set);
+        if (!w) {
+            EGL_HYB_TRACE("EGL_BLOB", -1, "Fail-Closed: host trampoline wrap failed for SetBlobFunc");
+            return;
+        }
+        wrapped_set = (EGLSetBlobFuncANDROID)w;
+    }
+    if (get) {
+        void *w = egl_wrap_host_fn((void *)get);
+        if (!w) {
+            EGL_HYB_TRACE("EGL_BLOB", -1, "Fail-Closed: host trampoline wrap failed for GetBlobFunc");
+            return;
+        }
+        wrapped_get = (EGLGetBlobFuncANDROID)w;
+    }
+    mali_fn(dpy, wrapped_set, wrapped_get);
+}
+
+static EGLint egl_debug_message_control_khr_wrap(EGLDEBUGPROCKHR callback,
+                                                 const EGLAttrib *attrib_list) {
+    if (!g_egl_test_mock_mode) ensure_init();
+    pfn_egl_debug_msg_ctrl_khr_t mali_fn =
+        __atomic_load_n(&g_mali_egl_debug_ctrl, __ATOMIC_ACQUIRE);
+    if (!mali_fn && g_d.GetProcAddress) {
+        void *raw = (void *)g_d.GetProcAddress("eglDebugMessageControlKHR");
+        if (raw) {
+            mali_fn = (pfn_egl_debug_msg_ctrl_khr_t)(g_use_mali ? egl_wrap_bionic_fn(raw) : raw);
+            if (mali_fn) {
+                __atomic_store_n(&g_mali_egl_debug_ctrl, mali_fn, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    if (!mali_fn) {
+        return EGL_BAD_ALLOC;
+    }
+    if (!g_use_mali) {
+        return mali_fn(callback, attrib_list);
+    }
+    EGLDEBUGPROCKHR wrapped_cb = NULL;
+    if (callback) {
+        void *w = egl_wrap_host_fn((void *)callback);
+        if (!w) {
+            EGL_HYB_TRACE("EGL_DBG", -1, "Fail-Closed: host trampoline wrap failed for eglDebugMessageControlKHR");
+            return EGL_BAD_ALLOC;
+        }
+        wrapped_cb = (EGLDEBUGPROCKHR)w;
+    }
+    return mali_fn(wrapped_cb, attrib_list);
+}
+
+static void egl_gl_debug_cb_common(int kind, const char *sym,
+                                   dijun_egl_gl_debug_proc_t callback,
+                                   const void *userParam) {
+    if (!g_egl_test_mock_mode) ensure_init();
+    pfn_egl_gl_debug_msg_cb_t mali_fn =
+        __atomic_load_n(&g_mali_gl_debug_cb[kind], __ATOMIC_ACQUIRE);
+    if (!mali_fn && g_d.GetProcAddress) {
+        void *raw = (void *)g_d.GetProcAddress(sym);
+        if (raw) {
+            mali_fn = (pfn_egl_gl_debug_msg_cb_t)(g_use_mali ? egl_wrap_bionic_fn(raw) : raw);
+            if (mali_fn) {
+                __atomic_store_n(&g_mali_gl_debug_cb[kind], mali_fn, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    if (!mali_fn) {
+        return;
+    }
+    if (!g_use_mali) {
+        mali_fn(callback, userParam);
+        return;
+    }
+    dijun_egl_gl_debug_proc_t wrapped_cb = NULL;
+    if (callback) {
+        void *w = egl_wrap_host_fn((void *)callback);
+        if (!w) {
+            EGL_HYB_TRACE("EGL_GLDBG", -1, "Fail-Closed: host trampoline wrap failed for %s", sym);
+            return;
+        }
+        wrapped_cb = (dijun_egl_gl_debug_proc_t)w;
+    }
+    mali_fn(wrapped_cb, userParam);
+}
+
+static void egl_gl_debug_cb_core_wrap(dijun_egl_gl_debug_proc_t cb, const void *up) {
+    egl_gl_debug_cb_common(0, "glDebugMessageCallback", cb, up);
+}
+
+static void egl_gl_debug_cb_khr_wrap(dijun_egl_gl_debug_proc_t cb, const void *up) {
+    egl_gl_debug_cb_common(1, "glDebugMessageCallbackKHR", cb, up);
+}
+
+static void egl_gl_debug_cb_arb_wrap(dijun_egl_gl_debug_proc_t cb, const void *up) {
+    egl_gl_debug_cb_common(2, "glDebugMessageCallbackARB", cb, up);
+}
 
 static pfn_oh_nw_handle_opt_t resolve_panvk_nw_handle_opt(void) {
     pfn_oh_nw_handle_opt_t hook = __atomic_load_n(&g_egl_test_nw_opt_hook, __ATOMIC_ACQUIRE);
@@ -471,9 +726,12 @@ static pfn_oh_nw_handle_opt_t resolve_panvk_nw_handle_opt(void) {
 /* W48-P1 Defense Gate: When !g_use_mali falls back to PanVK / Mesa Gallium,
  * inject BUFFER_USAGE_CPU_READ (DIJUN_HBM_USE_CPU_READ = 1ULL << 0) onto the
  * OHNativeWindow BEFORE surface creation so allocator_host (dijun_buffer_vdi)
- * strips AFBC 0x71 + scramble=1 and guarantees 100% LINEAR (mod=0, scramble=0). */
+ * strips AFBC 0x71 + scramble=1 and guarantees 100% LINEAR (mod=0, scramble=0).
+ * U-2 opt-in: setting DIJUN_PANVK_ALLOW_AFBC=1 skips this override so
+ * Mesa 27.0 + Kraid can negotiate native hardware AFBC surfaces. */
 static void panvk_force_linear_window_usage(void *oh_nw) {
     if (!oh_nw || is_bionic_anw_ptr(oh_nw)) return;
+    if (dijun_panvk_allow_afbc_enabled()) return;
     pfn_oh_nw_handle_opt_t nw_opt = resolve_panvk_nw_handle_opt();
     if (!nw_opt) return;
     uint64_t cur_usage = 0ULL;
@@ -506,10 +764,15 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig cfg, EGLNativeWindow
 EGLSurface eglCreatePlatformWindowSurface(EGLDisplay dpy, EGLConfig cfg, void *nwin, const EGLAttrib *al) {
     if (!g_egl_test_mock_mode) ensure_init();
     if (!g_use_mali) {
+        if (!nwin) return EGL_NO_SURFACE;
         panvk_force_linear_window_usage(nwin);
-        return g_d.CreatePlatformWindowSurface
-            ? g_d.CreatePlatformWindowSurface(dpy, cfg, nwin, al)
-            : EGL_NO_SURFACE;
+        if (g_d.CreatePlatformWindowSurface) {
+            return g_d.CreatePlatformWindowSurface(dpy, cfg, nwin, al);
+        }
+        if (g_d.CreateWindowSurface && is_empty_egl_attrib_list(al)) {
+            return g_d.CreateWindowSurface(dpy, cfg, (EGLNativeWindowType)nwin, NULL);
+        }
+        return EGL_NO_SURFACE;
     }
     if (!nwin) return EGL_NO_SURFACE;
     if (is_bionic_anw_ptr(nwin)) {
@@ -530,11 +793,28 @@ EGLSurface eglCreatePlatformWindowSurface(EGLDisplay dpy, EGLConfig cfg, void *n
     return s;
 }
 
+static EGLSurface egl_create_platform_window_surface_ext_wrap(EGLDisplay dpy,
+                                                             EGLConfig cfg,
+                                                             void *nwin,
+                                                             const EGLint *al) {
+    if (!g_egl_test_mock_mode) ensure_init();
+    if (!g_use_mali && !g_d.CreatePlatformWindowSurface && g_d.CreateWindowSurface) {
+        if (!nwin) return EGL_NO_SURFACE;
+        return eglCreateWindowSurface(dpy, cfg, (EGLNativeWindowType)nwin, al);
+    }
+    EGLAttrib conv[64];
+    const EGLAttrib *alp = egl_convert_int_attribs_to_eglattrib(al, conv, 64U);
+    return eglCreatePlatformWindowSurface(dpy, cfg, nwin, alp);
+}
+
 EGLSync eglCreateSync(EGLDisplay dpy, EGLenum type, const EGLAttrib *al) { return CALL_D(CreateSync, EGL_NO_SYNC, dpy, type, al); }
 EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) { return CALL_D(DestroyContext, EGL_FALSE, dpy, ctx); }
-EGLBoolean eglDestroyImage(EGLDisplay dpy, EGLImage img) { return CALL_D(DestroyImage, EGL_FALSE, dpy, img); }
+EGLBoolean eglDestroyImage(EGLDisplay dpy, EGLImage img) {
+    if (!g_egl_test_mock_mode) ensure_init();
+    return g_d.DestroyImage ? g_d.DestroyImage(dpy, img) : EGL_FALSE;
+}
 EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surf) {
-    ensure_init();
+    if (!g_egl_test_mock_mode) ensure_init();
     EGLBoolean ok = g_d.DestroySurface ? g_d.DestroySurface(dpy, surf) : EGL_FALSE;
     bionic_ANativeWindow_t *anw = pop_win_surf(surf);
     if (anw) EGL_HYB_RELEASE_WINDOW(anw);
@@ -551,16 +831,30 @@ EGLContext eglGetCurrentContext(void) { return CALL_D(GetCurrentContext, EGL_NO_
 EGLDisplay eglGetCurrentDisplay(void) { return CALL_D(GetCurrentDisplay, EGL_NO_DISPLAY); }
 EGLSurface eglGetCurrentSurface(EGLint r) { return CALL_D(GetCurrentSurface, EGL_NO_SURFACE, r); }
 EGLDisplay eglGetDisplay(EGLNativeDisplayType nd) {
-    ensure_init();
-    return g_d.GetDisplay ? g_d.GetDisplay(g_use_mali ? EGL_DEFAULT_DISPLAY : nd) : EGL_NO_DISPLAY;
+    (void)nd;
+    if (!g_egl_test_mock_mode) ensure_init();
+    return g_d.GetDisplay ? g_d.GetDisplay(EGL_DEFAULT_DISPLAY) : EGL_NO_DISPLAY;
 }
 EGLint eglGetError(void) { return CALL_D(GetError, 0x3001); }
 EGLDisplay eglGetPlatformDisplay(EGLenum plat, void *nd, const EGLAttrib *al) {
-    ensure_init();
+    if (!g_egl_test_mock_mode) ensure_init();
     if (!g_use_mali) {
-        return g_d.GetPlatformDisplay ? g_d.GetPlatformDisplay(plat, nd, al) : EGL_NO_DISPLAY;
+        const int is_default_plat = is_panvk_default_display_platform(plat);
+        const EGLenum fplat = translate_panvk_egl_platform(plat);
+        void *const fnd = normalize_panvk_native_display(plat, nd);
+        if (fplat == EGL_PLATFORM_DEVICE_EXT && !fnd) {
+            return EGL_NO_DISPLAY;
+        }
+        if (g_d.GetPlatformDisplay) {
+            EGLDisplay d = g_d.GetPlatformDisplay(fplat, fnd, al);
+            if (d != EGL_NO_DISPLAY) return d;
+        }
+        if (is_default_plat && is_empty_egl_attrib_list(al) && g_d.GetDisplay) {
+            return g_d.GetDisplay(EGL_DEFAULT_DISPLAY);
+        }
+        return EGL_NO_DISPLAY;
     }
-    EGLenum mplat = (plat == EGL_PLATFORM_OHOS_KHR || plat == 0U) ? EGL_PLATFORM_ANDROID_KHR : plat;
+    EGLenum mplat = translate_mali_egl_platform(plat);
     if (g_d.GetPlatformDisplay) {
         EGLDisplay d = g_d.GetPlatformDisplay(mplat, EGL_DEFAULT_DISPLAY, al);
         if (d != EGL_NO_DISPLAY) return d;
@@ -568,36 +862,151 @@ EGLDisplay eglGetPlatformDisplay(EGLenum plat, void *nd, const EGLAttrib *al) {
     return g_d.GetDisplay ? g_d.GetDisplay(EGL_DEFAULT_DISPLAY) : EGL_NO_DISPLAY;
 }
 
+EGLDisplay eglGetPlatformDisplayEXT(EGLenum plat, void *nd, const EGLint *al) {
+    if (!g_egl_test_mock_mode) ensure_init();
+    if (g_use_mali) {
+        EGLenum mplat = translate_mali_egl_platform(plat);
+        pfn_egl_get_platform_display_ext_t mali_fn =
+            __atomic_load_n(&g_mali_egl_get_plat_dpy_ext, __ATOMIC_ACQUIRE);
+        if (!mali_fn && g_d.GetProcAddress) {
+            void *raw = (void *)g_d.GetProcAddress("eglGetPlatformDisplayEXT");
+            if (raw && raw != (void *)eglGetPlatformDisplayEXT) {
+                mali_fn = (pfn_egl_get_platform_display_ext_t)egl_wrap_bionic_fn(raw);
+                if (mali_fn) {
+                    __atomic_store_n(&g_mali_egl_get_plat_dpy_ext, mali_fn, __ATOMIC_RELEASE);
+                }
+            }
+        }
+        if (mali_fn) {
+            EGLDisplay d = mali_fn(mplat, EGL_DEFAULT_DISPLAY, al);
+            if (d != EGL_NO_DISPLAY) return d;
+        }
+        if (g_d.GetPlatformDisplay) {
+            EGLAttrib conv[64];
+            const EGLAttrib *alp = egl_convert_int_attribs_to_eglattrib(al, conv, 64U);
+            EGLDisplay d = g_d.GetPlatformDisplay(mplat, EGL_DEFAULT_DISPLAY, alp);
+            if (d != EGL_NO_DISPLAY) return d;
+        }
+        return g_d.GetDisplay ? g_d.GetDisplay(EGL_DEFAULT_DISPLAY) : EGL_NO_DISPLAY;
+    }
+    const int is_default_plat = is_panvk_default_display_platform(plat);
+    const EGLenum fplat = translate_panvk_egl_platform(plat);
+    void *const fnd = normalize_panvk_native_display(plat, nd);
+    if (fplat == EGL_PLATFORM_DEVICE_EXT && !fnd) {
+        return EGL_NO_DISPLAY;
+    }
+    pfn_egl_get_platform_display_ext_t fb_fn =
+        __atomic_load_n(&g_fb_egl_get_plat_dpy_ext, __ATOMIC_ACQUIRE);
+    if (!fb_fn && g_d.GetProcAddress) {
+        void *raw = (void *)g_d.GetProcAddress("eglGetPlatformDisplayEXT");
+        if (raw && raw != (void *)eglGetPlatformDisplayEXT) {
+            fb_fn = (pfn_egl_get_platform_display_ext_t)raw;
+            __atomic_store_n(&g_fb_egl_get_plat_dpy_ext, fb_fn, __ATOMIC_RELEASE);
+        }
+    }
+    if (fb_fn) {
+        EGLDisplay d = fb_fn(fplat, fnd, al);
+        if (d != EGL_NO_DISPLAY) return d;
+    }
+    if (g_d.GetPlatformDisplay) {
+        EGLAttrib conv[64];
+        const EGLAttrib *alp = egl_convert_int_attribs_to_eglattrib(al, conv, 64U);
+        EGLDisplay d = g_d.GetPlatformDisplay(fplat, fnd, alp);
+        if (d != EGL_NO_DISPLAY) return d;
+    }
+    if (is_default_plat && is_empty_egl_int_attrib_list(al) && g_d.GetDisplay) {
+        return g_d.GetDisplay(EGL_DEFAULT_DISPLAY);
+    }
+    return EGL_NO_DISPLAY;
+}
+
 __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *procname) {
     if (!g_egl_test_mock_mode) ensure_init();
-    if (!procname || !g_d.GetProcAddress) return NULL;
-    /* Intercept window surface entrypoints in BOTH Mali and PanVK modes so dynamic
-     * eglGetProcAddress callers (e.g. ArkWeb) never bypass W48-P1 LINEAR defense gate. */
-    if (strcmp(procname, "eglCreateWindowSurface") == 0) {
-        return (__eglMustCastToProperFunctionPointerType)eglCreateWindowSurface;
+    if (!procname) return NULL;
+    /* Intercept platform display, window surface, and query entrypoints in BOTH Mali and PanVK modes
+     * before g_d.GetProcAddress NULL check or g_use_mali branching. */
+    if (strcmp(procname, "eglGetPlatformDisplayEXT") == 0) {
+        return (__eglMustCastToProperFunctionPointerType)(void *)eglGetPlatformDisplayEXT;
     }
-    if (strcmp(procname, "eglCreatePlatformWindowSurfaceEXT") == 0 ||
-        strcmp(procname, "eglCreatePlatformWindowSurface") == 0) {
-        return (__eglMustCastToProperFunctionPointerType)eglCreatePlatformWindowSurface;
+    if (strcmp(procname, "eglGetPlatformDisplay") == 0) {
+        return (__eglMustCastToProperFunctionPointerType)(void *)eglGetPlatformDisplay;
+    }
+    if (strcmp(procname, "eglGetDisplay") == 0) {
+        return (__eglMustCastToProperFunctionPointerType)(void *)eglGetDisplay;
+    }
+    if (strcmp(procname, "eglCreateWindowSurface") == 0) {
+        return (__eglMustCastToProperFunctionPointerType)(void *)eglCreateWindowSurface;
+    }
+    if (strcmp(procname, "eglCreatePlatformWindowSurfaceEXT") == 0) {
+        return (__eglMustCastToProperFunctionPointerType)(void *)egl_create_platform_window_surface_ext_wrap;
+    }
+    if (strcmp(procname, "eglCreatePlatformWindowSurface") == 0) {
+        return (__eglMustCastToProperFunctionPointerType)(void *)eglCreatePlatformWindowSurface;
+    }
+    if (strcmp(procname, "eglQueryString") == 0) {
+        return (__eglMustCastToProperFunctionPointerType)(void *)eglQueryString;
+    }
+    if (strcmp(procname, "eglInitialize") == 0) {
+        return (__eglMustCastToProperFunctionPointerType)(void *)eglInitialize;
+    }
+    if (!g_d.GetProcAddress) return NULL;
+    if (strcmp(procname, "eglSetBlobCacheFuncsANDROID") == 0) {
+        void *raw = (void *)g_d.GetProcAddress(procname);
+        if (!raw) return NULL;
+        if (g_use_mali) {
+            pfn_egl_set_blob_cache_funcs_t w = (pfn_egl_set_blob_cache_funcs_t)egl_wrap_bionic_fn(raw);
+            if (!w) return NULL;
+            __atomic_store_n(&g_mali_egl_set_blob, w, __ATOMIC_RELEASE);
+        }
+        return (__eglMustCastToProperFunctionPointerType)(void *)eglSetBlobCacheFuncsANDROID;
+    }
+    /* Intercept image and surface lifecycle entrypoints in BOTH Mali and PanVK modes
+     * so 32-bit EGLint* eglCreateImageKHR and ANDROID<->OHOS buffer target translation
+     * work symmetrically under !g_use_mali. */
+    if (strcmp(procname, "eglCreateImageKHR") == 0) {
+        return (__eglMustCastToProperFunctionPointerType)egl_create_image_khr_wrap;
+    }
+    if (strcmp(procname, "eglCreateImage") == 0) {
+        return (__eglMustCastToProperFunctionPointerType)eglCreateImage;
+    }
+    if (strcmp(procname, "eglDestroyImageKHR") == 0 ||
+        strcmp(procname, "eglDestroyImage") == 0) {
+        return (__eglMustCastToProperFunctionPointerType)eglDestroyImage;
+    }
+    if (strcmp(procname, "eglDestroySurface") == 0) {
+        return (__eglMustCastToProperFunctionPointerType)eglDestroySurface;
     }
     if (g_use_mali) {
-        if (strcmp(procname, "eglCreateImageKHR") == 0) {
-            return (__eglMustCastToProperFunctionPointerType)egl_create_image_khr_wrap;
+        if (strcmp(procname, "eglDebugMessageControlKHR") == 0) {
+            void *raw = (void *)g_d.GetProcAddress(procname);
+            if (!raw) return NULL;
+            pfn_egl_debug_msg_ctrl_khr_t w = (pfn_egl_debug_msg_ctrl_khr_t)egl_wrap_bionic_fn(raw);
+            if (!w) return NULL;
+            __atomic_store_n(&g_mali_egl_debug_ctrl, w, __ATOMIC_RELEASE);
+            return (__eglMustCastToProperFunctionPointerType)(void *)egl_debug_message_control_khr_wrap;
         }
-        if (strcmp(procname, "eglCreateImage") == 0) {
-            return (__eglMustCastToProperFunctionPointerType)eglCreateImage;
-        }
-        if (strcmp(procname, "eglDestroyImageKHR") == 0 ||
-            strcmp(procname, "eglDestroyImage") == 0) {
-            return (__eglMustCastToProperFunctionPointerType)eglDestroyImage;
-        }
-        if (strcmp(procname, "eglDestroySurface") == 0) {
-            return (__eglMustCastToProperFunctionPointerType)eglDestroySurface;
+        if (strcmp(procname, "glDebugMessageCallback") == 0 ||
+            strcmp(procname, "glDebugMessageCallbackKHR") == 0 ||
+            strcmp(procname, "glDebugMessageCallbackARB") == 0) {
+            void *raw = (void *)g_d.GetProcAddress(procname);
+            if (!raw) return NULL;
+            pfn_egl_gl_debug_msg_cb_t w = (pfn_egl_gl_debug_msg_cb_t)egl_wrap_bionic_fn(raw);
+            if (!w) return NULL;
+            if (strcmp(procname, "glDebugMessageCallback") == 0) {
+                __atomic_store_n(&g_mali_gl_debug_cb[0], w, __ATOMIC_RELEASE);
+                return (__eglMustCastToProperFunctionPointerType)(void *)egl_gl_debug_cb_core_wrap;
+            }
+            if (strcmp(procname, "glDebugMessageCallbackKHR") == 0) {
+                __atomic_store_n(&g_mali_gl_debug_cb[1], w, __ATOMIC_RELEASE);
+                return (__eglMustCastToProperFunctionPointerType)(void *)egl_gl_debug_cb_khr_wrap;
+            }
+            __atomic_store_n(&g_mali_gl_debug_cb[2], w, __ATOMIC_RELEASE);
+            return (__eglMustCastToProperFunctionPointerType)(void *)egl_gl_debug_cb_arb_wrap;
         }
         /* eglGetProcAddress returns a raw Bionic function pointer that MUST go through
          * the Host->Bionic TPIDR_EL0 trampoline pool! */
         void *raw = (void *)g_d.GetProcAddress(procname);
-        return (__eglMustCastToProperFunctionPointerType)EGL_HYB_TRAMP_WRAP(raw);
+        return (__eglMustCastToProperFunctionPointerType)egl_wrap_bionic_fn(raw);
     }
     return g_d.GetProcAddress(procname);
 }
@@ -606,7 +1015,7 @@ EGLBoolean eglGetSyncAttrib(EGLDisplay dpy, EGLSync sync, EGLint attr, EGLAttrib
     return CALL_D(GetSyncAttrib, EGL_FALSE, dpy, sync, attr, val);
 }
 EGLBoolean eglInitialize(EGLDisplay dpy, EGLint *maj, EGLint *min) {
-    ensure_init();
+    if (!g_egl_test_mock_mode) ensure_init();
     if (!g_d.Initialize) return EGL_FALSE;
     EGLBoolean ok = g_d.Initialize(dpy, maj, min);
     if (g_use_mali) {
@@ -626,25 +1035,42 @@ EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint a, EGLint *v) 
     return CALL_D(QueryContext, EGL_FALSE, dpy, ctx, a, v);
 }
 const char *eglQueryString(EGLDisplay dpy, EGLint name) {
-    ensure_init();
+    if (!g_egl_test_mock_mode) ensure_init();
     if (!g_d.QueryString) return "";
     const char *raw = g_d.QueryString(dpy, name);
     if (!raw) return "";
     if (g_use_mali && name == 0x3055 && dpy != EGL_NO_DISPLAY) {
         static pthread_mutex_t s_ext_lock = PTHREAD_MUTEX_INITIALIZER;
-        static char s_ext_buf[4096];
+        static char s_ext_slots[4][4096];
+        static size_t s_ext_raw_lens[4];
+        static uint32_t s_ext_count = 0U;
         if (strstr(raw, "EGL_OHOS_image_native_buffer") != NULL) {
             return raw;
         }
-        pthread_mutex_lock(&s_ext_lock);
         size_t len = strlen(raw);
+        uint32_t cnt = __atomic_load_n(&s_ext_count, __ATOMIC_ACQUIRE);
+        for (uint32_t i = 0; i < cnt && i < 4U; ++i) {
+            if (s_ext_raw_lens[i] == len && memcmp(s_ext_slots[i], raw, len) == 0) {
+                return s_ext_slots[i];
+            }
+        }
+        pthread_mutex_lock(&s_ext_lock);
+        cnt = __atomic_load_n(&s_ext_count, __ATOMIC_RELAXED);
+        for (uint32_t i = 0; i < cnt && i < 4U; ++i) {
+            if (s_ext_raw_lens[i] == len && memcmp(s_ext_slots[i], raw, len) == 0) {
+                pthread_mutex_unlock(&s_ext_lock);
+                return s_ext_slots[i];
+            }
+        }
         const char *extra = " EGL_OHOS_image_native_buffer";
         size_t elen = strlen(extra);
-        if (len + elen + 1U <= sizeof(s_ext_buf)) {
-            memcpy(s_ext_buf, raw, len);
-            memcpy(s_ext_buf + len, extra, elen + 1U);
+        if (cnt < 4U && len + elen + 1U <= sizeof(s_ext_slots[0])) {
+            memcpy(s_ext_slots[cnt], raw, len);
+            memcpy(s_ext_slots[cnt] + len, extra, elen + 1U);
+            s_ext_raw_lens[cnt] = len;
+            __atomic_store_n(&s_ext_count, cnt + 1U, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&s_ext_lock);
-            return s_ext_buf;
+            return s_ext_slots[cnt];
         }
         pthread_mutex_unlock(&s_ext_lock);
     }
@@ -698,6 +1124,15 @@ void dijun_egl_test_bind_panvk_mock(
     __eglMustCastToProperFunctionPointerType (*gpa_fn)(const char *)) {
     g_egl_test_mock_mode = enable_mock_panvk ? 1 : 0;
     __atomic_store_n(&g_egl_test_nw_opt_hook, nw_opt_hook, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_egl_test_wrap_host_override, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_egl_test_wrap_host_hook, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_egl_set_blob, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_egl_debug_ctrl, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fb_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    for (int i = 0; i < 3; ++i) {
+        __atomic_store_n(&g_mali_gl_debug_cb[i], NULL, __ATOMIC_RELEASE);
+    }
     if (enable_mock_panvk) {
         g_use_mali = 0;
         memset(&g_d, 0, sizeof(g_d));
@@ -708,3 +1143,105 @@ void dijun_egl_test_bind_panvk_mock(
         memset(&g_d, 0, sizeof(g_d));
     }
 }
+
+void dijun_egl_test_bind_mali_mock(
+    int enable_mock_mali,
+    __eglMustCastToProperFunctionPointerType (*gpa_fn)(const char *),
+    int override_wrap_host,
+    void *(*wrap_host_hook)(void *)) {
+    g_egl_test_mock_mode = enable_mock_mali ? 1 : 0;
+    __atomic_store_n(&g_egl_test_nw_opt_hook, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_egl_test_wrap_host_hook, wrap_host_hook, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_egl_test_wrap_host_override, override_wrap_host ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_egl_set_blob, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_egl_debug_ctrl, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fb_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    for (int i = 0; i < 3; ++i) {
+        __atomic_store_n(&g_mali_gl_debug_cb[i], NULL, __ATOMIC_RELEASE);
+    }
+    memset(&g_d, 0, sizeof(g_d));
+    if (enable_mock_mali) {
+        g_use_mali = 1;
+        g_d.GetProcAddress = gpa_fn;
+    } else {
+        g_use_mali = 0;
+    }
+}
+
+#if !defined(__aarch64__)
+void dijun_egl_test_bind_platform_mock(
+    int enable_mock,
+    int use_mali,
+    EGLDisplay (*get_display_fn)(EGLNativeDisplayType),
+    EGLDisplay (*get_plat_display_fn)(EGLenum, void *, const EGLAttrib *),
+    EGLSurface (*create_plat_win_fn)(EGLDisplay, EGLConfig, void *, const EGLAttrib *),
+    EGLBoolean (*destroy_surf_fn)(EGLDisplay, EGLSurface),
+    const char *(*query_str_fn)(EGLDisplay, EGLint),
+    __eglMustCastToProperFunctionPointerType (*gpa_fn)(const char *),
+    int32_t (*nw_opt_hook)(void *window, int code, ...)) {
+    g_egl_test_mock_mode = enable_mock ? 1 : 0;
+    __atomic_store_n(&g_egl_test_nw_opt_hook, nw_opt_hook, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_egl_test_wrap_host_override, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_egl_test_wrap_host_hook, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_egl_set_blob, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_egl_debug_ctrl, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fb_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    for (int i = 0; i < 3; ++i) {
+        __atomic_store_n(&g_mali_gl_debug_cb[i], NULL, __ATOMIC_RELEASE);
+    }
+    memset(&g_d, 0, sizeof(g_d));
+    if (enable_mock) {
+        g_use_mali = use_mali ? 1 : 0;
+        g_d.GetDisplay = get_display_fn;
+        g_d.GetPlatformDisplay = get_plat_display_fn;
+        g_d.CreatePlatformWindowSurface = create_plat_win_fn;
+        g_d.DestroySurface = destroy_surf_fn;
+        g_d.QueryString = query_str_fn;
+        g_d.GetProcAddress = gpa_fn;
+    } else {
+        g_use_mali = 0;
+    }
+}
+
+void dijun_egl_test_bind_panvk_full_mock(
+    int enable_mock,
+    EGLDisplay (*get_display_fn)(EGLNativeDisplayType),
+    EGLDisplay (*get_plat_display_fn)(EGLenum, void *, const EGLAttrib *),
+    EGLBoolean (*init_fn)(EGLDisplay, EGLint *, EGLint *),
+    EGLSurface (*create_win_fn)(EGLDisplay, EGLConfig, EGLNativeWindowType, const EGLint *),
+    EGLSurface (*create_plat_win_fn)(EGLDisplay, EGLConfig, void *, const EGLAttrib *),
+    EGLBoolean (*destroy_surf_fn)(EGLDisplay, EGLSurface),
+    EGLImage (*create_img_fn)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLAttrib *),
+    EGLBoolean (*destroy_img_fn)(EGLDisplay, EGLImage),
+    const char *(*query_str_fn)(EGLDisplay, EGLint),
+    __eglMustCastToProperFunctionPointerType (*gpa_fn)(const char *),
+    int32_t (*nw_opt_hook)(void *window, int code, ...)) {
+    g_egl_test_mock_mode = enable_mock ? 1 : 0;
+    __atomic_store_n(&g_egl_test_nw_opt_hook, nw_opt_hook, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_egl_test_wrap_host_override, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_egl_test_wrap_host_hook, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_egl_set_blob, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_egl_debug_ctrl, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mali_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fb_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    for (int i = 0; i < 3; ++i) {
+        __atomic_store_n(&g_mali_gl_debug_cb[i], NULL, __ATOMIC_RELEASE);
+    }
+    memset(&g_d, 0, sizeof(g_d));
+    g_use_mali = 0;
+    if (enable_mock) {
+        g_d.GetDisplay = get_display_fn;
+        g_d.GetPlatformDisplay = get_plat_display_fn;
+        g_d.Initialize = init_fn;
+        g_d.CreateWindowSurface = create_win_fn;
+        g_d.CreatePlatformWindowSurface = create_plat_win_fn;
+        g_d.DestroySurface = destroy_surf_fn;
+        g_d.CreateImage = create_img_fn;
+        g_d.DestroyImage = destroy_img_fn;
+        g_d.QueryString = query_str_fn;
+        g_d.GetProcAddress = gpa_fn;
+    }
+}
+#endif

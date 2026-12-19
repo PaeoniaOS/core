@@ -12,6 +12,8 @@ static const uint8_t OID_ECDSA_SHA256[]     = { 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x
 static const uint8_t OID_CONTENT_TYPE[]     = { 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x03 };
 static const uint8_t OID_MESSAGE_DIGEST[]   = { 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04 };
 static const uint8_t OID_SIGNING_TIME[]     = { 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05 };
+static const uint8_t OID_EC_PUBLIC_KEY[]    = { 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 };
+static const uint8_t OID_SECP384R1[]        = { 0x2b, 0x81, 0x04, 0x00, 0x22 };
 
 void der_buf_free(der_buf_t *b) {
     if (!b) return;
@@ -284,11 +286,13 @@ typedef struct {
     const uint8_t *serial_raw;
     size_t serial_raw_len;
     uint8_t pub_xy[64];
+    int is_p384;
     const uint8_t *sig_der;
     size_t sig_der_len;
 } parsed_cert_slice_t;
 
-static int parse_x509_der_slice(const uint8_t *der, size_t len, parsed_cert_slice_t *out) {
+static int parse_x509_der_slice_ex(const uint8_t *der, size_t len, int allow_p384,
+                                   parsed_cert_slice_t *out) {
     memset(out, 0, sizeof(*out));
     out->der = der;
     out->der_len = len;
@@ -337,9 +341,50 @@ static int parse_x509_der_slice(const uint8_t *der, size_t len, parsed_cert_slic
     size_t sal = 0, sbl = 0;
     if (der_read_tlv(val, vlen, &sp, &tag, NULL, &sa, &sal) != 0 || tag != 0x30U ||
         der_read_tlv(val, vlen, &sp, &tag, NULL, &sb, &sbl) != 0 || tag != 0x03U) return -1;
-    (void)sa; (void)sal;
-    if (sbl != 66 || sb[0] != 0x00U || sb[1] != 0x04U) return -1;
-    memcpy(out->pub_xy, sb + 2, 64);
+    if (sbl == 66 && sb[0] == 0x00U && sb[1] == 0x04U) {
+        memcpy(out->pub_xy, sb + 2, 64);
+        out->is_p384 = 0;
+        return 0;
+    }
+    if (allow_p384 && sbl == 98 && sb[0] == 0x00U && sb[1] == 0x04U) {
+        /* Strictly require id-ecPublicKey + secp384r1 OIDs in SPKI algorithm identifier */
+        size_t ap = 0;
+        const uint8_t *o1 = NULL, *o2 = NULL;
+        size_t o1l = 0, o2l = 0;
+        uint8_t ot = 0;
+        if (der_read_tlv(sa, sal, &ap, &ot, NULL, &o1, &o1l) != 0 || ot != 0x06U ||
+            o1l != sizeof(OID_EC_PUBLIC_KEY) || memcmp(o1, OID_EC_PUBLIC_KEY, o1l) != 0 ||
+            der_read_tlv(sa, sal, &ap, &ot, NULL, &o2, &o2l) != 0 || ot != 0x06U ||
+            o2l != sizeof(OID_SECP384R1) || memcmp(o2, OID_SECP384R1, o2l) != 0) {
+            return -1;
+        }
+        out->is_p384 = 1;
+        return 0;
+    }
+    return -1;
+}
+
+static int parse_x509_der_slice(const uint8_t *der, size_t len, parsed_cert_slice_t *out) {
+    return parse_x509_der_slice_ex(der, len, 0, out);
+}
+
+static int verify_der_ecdsa_sig_syntax(const uint8_t *sig, size_t sig_len, size_t max_int_len) {
+    size_t pos = 0;
+    uint8_t tag = 0;
+    const uint8_t *seq = NULL, *rv = NULL, *sv = NULL;
+    size_t seq_len = 0, rlen = 0, slen = 0;
+    if (der_read_tlv(sig, sig_len, &pos, &tag, NULL, &seq, &seq_len) != 0 ||
+        tag != 0x30U || pos != sig_len) {
+        return -1;
+    }
+    size_t sp = 0;
+    if (der_read_tlv(seq, seq_len, &sp, &tag, NULL, &rv, &rlen) != 0 || tag != 0x02U ||
+        der_read_tlv(seq, seq_len, &sp, &tag, NULL, &sv, &slen) != 0 || tag != 0x02U ||
+        sp != seq_len) {
+        return -1;
+    }
+    if (rlen == 0 || slen == 0 || rlen > max_int_len + 1U || slen > max_int_len + 1U) return -1;
+    if ((rv[0] & 0x80U) != 0 || (sv[0] & 0x80U) != 0) return -1;
     return 0;
 }
 
@@ -378,9 +423,13 @@ static int cms_verify_signed_data_internal(const uint8_t *cms_der, size_t cms_le
                                            int detached,
                                            const uint8_t *detached_content, size_t detached_len,
                                            const x509_cert_info_t *trusted_root,
+                                           int allow_p384_struct,
+                                           int *out_crypto_verified,
                                            uint8_t **content_out, size_t *content_len_out) {
+    if (out_crypto_verified) *out_crypto_verified = 0;
     if (!cms_der || cms_len == 0) return -1;
     if (detached && !detached_content && detached_len > 0) return -1;
+    if (allow_p384_struct && trusted_root != NULL) return -1;
     size_t pos = 0;
     uint8_t tag = 0;
     const uint8_t *ci = NULL, *oid = NULL, *ctx0 = NULL, *sd = NULL;
@@ -445,7 +494,8 @@ static int cms_verify_signed_data_internal(const uint8_t *cms_der, size_t cms_le
                 uint8_t ctag = 0;
                 if (der_read_tlv(fld, flen, &cp, &ctag, &cstart, &cv, &cvl) != 0) return -1;
                 if (ctag == 0x30U) {
-                    if (parse_x509_der_slice(fld + cstart, (size_t)((cv + cvl) - (fld + cstart)), &certs[ncerts]) == 0) {
+                    if (parse_x509_der_slice_ex(fld + cstart, (size_t)((cv + cvl) - (fld + cstart)),
+                                                allow_p384_struct, &certs[ncerts]) == 0) {
                         ncerts++;
                     }
                 }
@@ -548,8 +598,15 @@ static int cms_verify_signed_data_internal(const uint8_t *cms_der, size_t cms_le
         sha256_oneshot(eoct, eoct_len, verify_digest);
     }
 
-    if (p256_ecdsa_verify(signer_cert->pub_xy, verify_digest, sigoct, sigoct_len) != 0) return -1;
-    if (trusted_root && verify_chain_to_root(signer_cert, certs, ncerts, trusted_root) != 0) return -1;
+    if (signer_cert->is_p384) {
+        if (!allow_p384_struct || !sattrs) return -1;
+        if (verify_der_ecdsa_sig_syntax(sigoct, sigoct_len, 48U) != 0) return -1;
+        if (out_crypto_verified) *out_crypto_verified = 0;
+    } else {
+        if (p256_ecdsa_verify(signer_cert->pub_xy, verify_digest, sigoct, sigoct_len) != 0) return -1;
+        if (trusted_root && verify_chain_to_root(signer_cert, certs, ncerts, trusted_root) != 0) return -1;
+        if (out_crypto_verified) *out_crypto_verified = 1;
+    }
 
     if (!detached && content_out && content_len_out) {
         uint8_t *copy = (uint8_t *)malloc(eoct_len ? eoct_len : 1U);
@@ -565,7 +622,7 @@ int cms_verify_signed_data(const uint8_t *cms_der, size_t cms_len,
                            const x509_cert_info_t *trusted_root,
                            uint8_t **content_out, size_t *content_len_out) {
     return cms_verify_signed_data_internal(cms_der, cms_len, 0, NULL, 0,
-                                           trusted_root, content_out, content_len_out);
+                                           trusted_root, 0, NULL, content_out, content_len_out);
 }
 
 int cms_verify_detached_signed_data(const uint8_t *cms_der, size_t cms_len,
@@ -573,5 +630,13 @@ int cms_verify_detached_signed_data(const uint8_t *cms_der, size_t cms_len,
                                     const x509_cert_info_t *trusted_root) {
     return cms_verify_signed_data_internal(cms_der, cms_len, 1,
                                            detached_content, detached_len,
-                                           trusted_root, NULL, NULL);
+                                           trusted_root, 0, NULL, NULL, NULL);
+}
+
+int cms_verify_commercial_signed_data(const uint8_t *cms_der, size_t cms_len,
+                                      int *out_crypto_verified,
+                                      uint8_t **content_out, size_t *content_len_out) {
+    return cms_verify_signed_data_internal(cms_der, cms_len, 0, NULL, 0,
+                                           NULL, 1, out_crypto_verified,
+                                           content_out, content_len_out);
 }

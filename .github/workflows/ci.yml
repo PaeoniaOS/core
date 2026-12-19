@@ -1,4 +1,4 @@
-name: UniOHOS/core Hygiene, Syntax & Native Bootanim Self-Test
+name: PaeoniaOS/core Hygiene, Syntax & Native Bootanim Self-Test
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   hygiene:
-    uses: UniOHOS/.github/.github/workflows/reusable-hygiene-gate.yml@main
+    uses: PaeoniaOS/.github/.github/workflows/reusable-hygiene-gate.yml@main
 
   verify:
     runs-on: ubuntu-latest
@@ -38,7 +38,8 @@ jobs:
       - name: Build & Self-Test Native 120Hz Bootanimation & Early-Bringup USB Guard (Host CPU)
         run: |
           make -C device-parts/bootanimation/native-player CC=gcc test-cpu
-          mkdir -p build
+          mkdir -p build .build_tmp
+          export DIJUN_TEST_TMPDIR="$PWD/build"
           gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -Wno-unused-result early-bringup/usb-udc-guard/tests/test_usb_udc_guard_v2.c -pthread -o build/test_usb_udc_guard_v2
           ./build/test_usb_udc_guard_v2
           rm -f build/test_usb_udc_guard_v2

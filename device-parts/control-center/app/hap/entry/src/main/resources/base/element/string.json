@@ -2,31 +2,99 @@
   "string": [
     {
       "name": "app_name",
-      "value": "玄戒高级设置"
+      "value": "设备增强服务"
     },
     {
       "name": "module_desc",
-      "value": "系统设置内嵌玄戒高级设置、问题反馈与日志脱敏导出器"
+      "value": "系统设置分类嵌入的设备增强服务、高级重启代理、256 级手电筒调光、游戏事件桥接与双栈隐私净化"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "玄戒高级设置主页面"
+      "value": "设备增强服务分类子页"
     },
     {
       "name": "EntryAbility_label",
-      "value": "玄戒高级设置"
+      "value": "设备增强服务"
     },
     {
-      "name": "EntryAbility_summary",
-      "value": "问题反馈与日志、性能温控、满血快充、触感工坊与系统恢复"
+      "name": "SearchPathSystem_label",
+      "value": "系统"
+    },
+    {
+      "name": "SearchPathAccessibility_label",
+      "value": "关怀和无障碍"
+    },
+    {
+      "name": "SectionTouchAssist_short",
+      "value": "触控辅助"
+    },
+    {
+      "name": "SettingsTouchExt_desc",
+      "value": "系统设置关怀和无障碍触控辅助嵌入式入口"
+    },
+    {
+      "name": "SectionSystemTools_label",
+      "value": "系统工具与高级重启"
+    },
+    {
+      "name": "SectionSystemTools_summary",
+      "value": "高级重启电源菜单开关、一键脱敏诊断日志与游戏硬件桥接状态"
+    },
+    {
+      "name": "SectionBattery_label",
+      "value": "快充与旁路供电"
+    },
+    {
+      "name": "SectionBattery_summary",
+      "value": "充电上限、旁路供电、功率限制与 10W 无线反充"
+    },
+    {
+      "name": "SectionAudioHaptics_label",
+      "value": "音频与触感增强"
+    },
+    {
+      "name": "SectionAudioHaptics_summary",
+      "value": "USB 音频无损直通、空间音效全景声、空间音频与马达进阶调节"
+    },
+    {
+      "name": "SectionTouchAssist_label",
+      "value": "边缘防误触与触控"
+    },
+    {
+      "name": "SectionTouchAssist_summary",
+      "value": "4 档边缘防误触、湿手触控与手套厚膜高灵敏模式"
+    },
+    {
+      "name": "SectionPrivacyPurify_label",
+      "value": "隐私净化"
+    },
+    {
+      "name": "SectionPrivacyPurify_summary",
+      "value": "6 项隐私与广告拦截及纯离线定位模式"
+    },
+    {
+      "name": "SectionAndroidCompat_label",
+      "value": "安卓兼容环境"
+    },
+    {
+      "name": "SectionAndroidCompat_summary",
+      "value": "安卓容器方案运行状态、按需只读服务覆层与硬件加速"
     },
     {
       "name": "FeedbackLog_label",
-      "value": "问题反馈与日志"
+      "value": "问题反馈与诊断日志"
     },
     {
       "name": "FeedbackLog_summary",
-      "value": "精简/复现录制/全量日志本地强制脱敏导出与极简群反馈模板"
+      "value": "精简/复现录制/全量日志本地强制脱敏导出与极简反馈模板"
+    },
+    {
+      "name": "AnCoPlanB_label",
+      "value": "安卓方案"
+    },
+    {
+      "name": "AnCoPlanB_summary",
+      "value": "免命令行开关安卓容器方案、GMS / microG 按需只读覆层、冻结解冻、APK 侧载卸载与互通目录"
     },
     {
       "name": "PkgInstall_desc",
@@ -38,19 +106,39 @@
     },
     {
       "name": "SettingsExt_desc",
-      "value": "系统设置菜单嵌入式扩展入口"
+      "value": "系统设置分类嵌入式扩展入口"
+    },
+    {
+      "name": "PowerDialog_desc",
+      "value": "关机、重启及 Recovery / Fastbootd / Bootloader 高级重启"
+    },
+    {
+      "name": "PowerDialog_label",
+      "value": "高级重启电源菜单"
     },
     {
       "name": "QuickTile_desc",
-      "value": "控制中心快捷开关面板"
+      "value": "手电筒 256 级无级调光与高级重启快捷面板"
     },
     {
       "name": "QuickTile_label",
-      "value": "玄戒快控"
+      "value": "手电筒调光"
+    },
+    {
+      "name": "GameBridge_desc",
+      "value": "供体游戏助手零侵入硬件状态事件桥接服务"
+    },
+    {
+      "name": "GameBridge_label",
+      "value": "游戏硬件事件桥接"
     },
     {
       "name": "perm_settings_reason",
-      "value": "用于在系统设置列表中挂载玄戒高级设置与问题反馈菜单项"
+      "value": "用于在系统设置分类中嵌入设备增强服务子页与问题反馈入口"
+    },
+    {
+      "name": "perm_vibrate_reason",
+      "value": "用于在调节手电筒亮度档位时提供线性马达触感反馈"
     }
   ]
 }

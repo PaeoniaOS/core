@@ -14,14 +14,14 @@
 
 /* Host pure-C callbacks registered by loader right after loading this DSO */
 static dijun_host_shim_callbacks_t g_host_cbs = {};
-static int g_cbs_bound = 0;
+static std::atomic<int> g_cbs_bound{0};
 
 extern "C" int dijun_bionic_shim_bind_callbacks(const dijun_host_shim_callbacks_t *cbs) {
     if (!cbs || cbs->struct_size < sizeof(dijun_host_shim_callbacks_t)) {
         return -1;
     }
     g_host_cbs = *cbs;
-    g_cbs_bound = 1;
+    g_cbs_bound.store(1, std::memory_order_release);
     return 0;
 }
 
@@ -217,7 +217,7 @@ static_assert(sizeof(CachedProperty) <= 0x98, "CachedProperty fits inside Mali 0
 
 CachedProperty::CachedProperty(const char *property_name)
     : prop_name_(property_name ? property_name : "") {
-    if (g_cbs_bound && g_host_cbs.get_system_prop && !prop_name_.empty()) {
+    if (g_cbs_bound.load(std::memory_order_acquire) && g_host_cbs.get_system_prop && !prop_name_.empty()) {
         char buf[128] = {};
         if (g_host_cbs.get_system_prop(prop_name_.c_str(), buf, sizeof(buf)) >= 0) {
             cached_value_ = buf;
@@ -229,7 +229,7 @@ CachedProperty::CachedProperty(const char *property_name)
 const char *CachedProperty::Get(bool *changed) {
     char buf[128] = {};
     int rc = -1;
-    if (g_cbs_bound && g_host_cbs.get_system_prop && !prop_name_.empty()) {
+    if (g_cbs_bound.load(std::memory_order_acquire) && g_host_cbs.get_system_prop && !prop_name_.empty()) {
         rc = g_host_cbs.get_system_prop(prop_name_.c_str(), buf, sizeof(buf));
     }
     std::string next = (rc >= 0) ? buf : "";
@@ -740,7 +740,7 @@ public:
     Return<void> importBuffer(const hidl_handle &rawHandle, importBuffer_cb _hidl_cb) override {
         void *imp = nullptr;
         Error err = Error::NO_RESOURCES;
-        if (g_cbs_bound && g_host_cbs.import_native_handle && rawHandle.mHandle) {
+        if (g_cbs_bound.load(std::memory_order_acquire) && g_host_cbs.import_native_handle && rawHandle.mHandle) {
             if (g_host_cbs.import_native_handle(rawHandle.mHandle, &imp) == 0 && imp) {
                 err = Error::NONE;
             }
@@ -751,7 +751,7 @@ public:
 
     Return<Error> freeBuffer(void *buffer) override {
         if (!buffer) return Return<Error>(Error::BAD_BUFFER);
-        if (g_cbs_bound && g_host_cbs.free_native_handle) {
+        if (g_cbs_bound.load(std::memory_order_acquire) && g_host_cbs.free_native_handle) {
             if (g_host_cbs.free_native_handle(buffer) == 0) {
                 return Return<Error>(Error::NONE);
             }
@@ -780,7 +780,7 @@ public:
         if (acquireFence.mHandle && acquireFence.mHandle->numFds > 0) {
             afd = acquireFence.mHandle->data[0];
         }
-        if (g_cbs_bound && g_host_cbs.lock_native_handle && buffer) {
+        if (g_cbs_bound.load(std::memory_order_acquire) && g_host_cbs.lock_native_handle && buffer) {
             if (g_host_cbs.lock_native_handle(buffer, cpuUsage, region.left, region.top,
                                               region.left + region.width,
                                               region.top + region.height, afd, &vaddr) == 0) {
@@ -794,7 +794,7 @@ public:
     Return<void> unlock(void *buffer, unlock_cb _hidl_cb) override {
         int32_t rfd = -1;
         Error err = Error::BAD_BUFFER;
-        if (g_cbs_bound && g_host_cbs.unlock_native_handle && buffer) {
+        if (g_cbs_bound.load(std::memory_order_acquire) && g_host_cbs.unlock_native_handle && buffer) {
             if (g_host_cbs.unlock_native_handle(buffer, &rfd) == 0) {
                 err = Error::NONE;
             }
@@ -843,7 +843,7 @@ public:
             return Return<void>();
         }
         dijun_shim_buffer_meta_t m = {};
-        if (!buffer || !g_cbs_bound || !g_host_cbs.query_buffer_meta ||
+        if (!buffer || !g_cbs_bound.load(std::memory_order_acquire) || !g_host_cbs.query_buffer_meta ||
             g_host_cbs.query_buffer_meta(buffer, &m) != 0) {
             if (_hidl_cb) _hidl_cb(Error::BAD_BUFFER, vec);
             return Return<void>();

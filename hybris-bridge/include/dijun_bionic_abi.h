@@ -75,6 +75,36 @@ typedef struct bionic_pthread_attr {
 } bionic_pthread_attr_t;
 _Static_assert(sizeof(bionic_pthread_attr_t) == 56, "Bionic pthread_attr_t 56B");
 
+/* Compiler-verified NDK API 35 (AArch64 Bionic) vs OHOS musl divergent structs:
+ *   struct rusage:      Bionic=144B vs OHOS musl=272B (+128B __reserved[16] -> stack smash!)
+ *   struct sched_param: Bionic=4B   vs OHOS musl=48B
+ *   struct addrinfo:    Bionic ai_canonname@24, ai_addr@32 vs OHOS musl ai_addr@24, ai_canonname@32 */
+typedef struct bionic_rusage {
+    uint8_t opaque[144];
+} bionic_rusage_t;
+_Static_assert(sizeof(bionic_rusage_t) == 144, "Bionic AArch64 struct rusage must be 144B");
+
+typedef struct bionic_sched_param {
+    int32_t sched_priority;
+} bionic_sched_param_t;
+_Static_assert(sizeof(bionic_sched_param_t) == 4, "Bionic AArch64 struct sched_param must be 4B");
+
+typedef struct bionic_addrinfo {
+    int                     ai_flags;
+    int                     ai_family;
+    int                     ai_socktype;
+    int                     ai_protocol;
+    uint32_t                ai_addrlen;
+    uint32_t                _pad0;
+    char                   *ai_canonname;
+    void                   *ai_addr;
+    struct bionic_addrinfo *ai_next;
+} bionic_addrinfo_t;
+_Static_assert(sizeof(bionic_addrinfo_t) == 48, "Bionic AArch64 struct addrinfo must be 48B");
+_Static_assert(offsetof(bionic_addrinfo_t, ai_canonname) == 24, "Bionic ai_canonname @ 24");
+_Static_assert(offsetof(bionic_addrinfo_t, ai_addr) == 32, "Bionic ai_addr @ 32");
+_Static_assert(offsetof(bionic_addrinfo_t, ai_next) == 40, "Bionic ai_next @ 40");
+
 typedef struct bionic_native_handle {
     int version; /* sizeof(bionic_native_handle_t) == 12 */
     int numFds;
