@@ -1,0 +1,6 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; PlanC-7B (R8-r10 b000021) minimal composable SELinux CIL delta:
+;;   /data/vendor is bind-mounted from /data/dijun-sidecar/data_vendor, so
+;;   /data/vendor/dijun_torch.lock inherits u:object_r:dijun_sidecar_data_file:s0.
+;;   Zero new types, zero new domains, zero neverallow delta, zero duplicate rules.
+(allow dijun_ctrl_agent dijun_sidecar_data_file (file (lock)))

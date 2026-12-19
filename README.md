@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/PaeoniaOS/core/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS/core/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/PaeoniaOS/core?include_prereleases&label=Release)](https://github.com/PaeoniaOS/core/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/tools/core)
 
-**Core OpenHarmony Runtime Framework, `TPIDR_EL0` Hybris GPU Bridge, Bionic Sidecar, Android Container Engine & System Components**
+**Core HarmonyOS & OpenHarmony Runtime Framework, `TPIDR_EL0` Hybris GPU Bridge, Bionic Sidecar, Android Container Engine & System Components**
 
 > **Official Documentation**: [Core Runtime Guide — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/tools/core)  
 > **Early Development & Compliance**: PaeoniaOS is under active development and interfaces may change. Public repositories contain source code, recipes, and documentation only (no proprietary firmware or prebuilt commercial images); see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) for full compliance and non-affiliation terms.
@@ -34,7 +34,7 @@ Maintaining these five runtime subsystems in one `Apache-2.0` repository keeps s
 
 ---
 
-## 3. Quick Start (30-Second Host Verification)
+## 3. Quick Start (Host Verification)
 
 ```bash
 python3 scripts/check_hygiene.py
@@ -43,7 +43,7 @@ make -C device-parts/bootanimation/native-player test-cpu
 
 ---
 
-## 4. Upstream & Downstream Ecosystem
+## 4. Related Repositories
 
 - **Official Documentation Portal**: [Core Runtime Reference](https://paeoniaos.github.io/docs/tools/core) ([`PaeoniaOS/docs`](https://github.com/PaeoniaOS/docs))
 - **Graphical Recovery & Build Tooling**: [`PaeoniaOS/recovery`](https://github.com/PaeoniaOS/recovery) and [`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder)

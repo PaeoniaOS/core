@@ -2,11 +2,11 @@
 
 # PaeoniaOS/core
 
-[![CI 状态](https://github.com/PaeoniaOS/core/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS/core/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS/core?include_prereleases&label=Release)](https://github.com/PaeoniaOS/core/releases) [![开源许可证: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/zh/tools/core)
+[![CI 状态](https://github.com/PaeoniaOS/core/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS/core/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS/core?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/PaeoniaOS/core/releases) [![开源许可证：Apache-2.0](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-Apache--2.0-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.github.io/docs/zh/tools/core)
 
-**PaeoniaOS 核心运行态框架、`TPIDR_EL0` 双 TLS GPU 跳板、Sidecar 隔离加载器、安卓方案（安卓容器方案）引擎与系统配套组件**
+**PaeoniaOS 面向 HarmonyOS 与 OpenHarmony 的核心运行态框架、`TPIDR_EL0` 双 TLS GPU 跳板、Sidecar 隔离加载器、安卓方案（安卓容器方案）引擎与系统配套组件**
 
-> **官方文档专题**：[Core 核心运行态文档 — PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/tools/core)  
+> **官方文档专题**：[Core 核心运行态文档：PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/tools/core)  
 > **开发阶段与合规说明**：PaeoniaOS 处于早期迭代阶段，接口与目录结构仍可能调整。公开仓库仅存放开源代码、构建配方与文档，不托管任何闭源固件或商业预编译镜像；完整合规与非官方关联说明见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)。
 
 ---
@@ -34,7 +34,7 @@
 
 ---
 
-## 3. 快速上手（30 秒本地自检）
+## 3. 快速上手（本地自检）
 
 ```bash
 python3 scripts/check_hygiene.py
@@ -43,7 +43,7 @@ make -C device-parts/bootanimation/native-player test-cpu
 
 ---
 
-## 4. 上下游协同与关联仓库
+## 4. 相关仓库
 
 - **官方文档站点**：[Core 核心运行态专题](https://paeoniaos.github.io/docs/zh/tools/core)（[`PaeoniaOS/docs`](https://github.com/PaeoniaOS/docs)）
 - **恢复核心与构建工具**：[`PaeoniaOS/recovery`](https://github.com/PaeoniaOS/recovery) 与 [`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder)
