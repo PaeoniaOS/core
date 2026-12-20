@@ -209,7 +209,7 @@ PAEONIA_GLSL_COLOR_HELPERS
 "  fragColor = vec4(outC * outA, outA);\n"
 "}\n";
 
-/* ---------- 5. Unified Wordmark Glyph SDF FS (PaeoniaOS / HarmonyOS) ---------- */
+/* ---------- 5. Unified Wordmark Glyph SDF FS (HarmonyOS Porting, PaeoniaOS) ---------- */
 static const char PAEONIA_GLYPH_VS[] =
 "#version 300 es\n"
 "precision highp float;\n"
