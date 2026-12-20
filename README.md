@@ -37,7 +37,6 @@ Maintaining these five runtime subsystems in one `Apache-2.0` repository keeps s
 ## 3. Quick Start (Host Verification)
 
 ```bash
-python3 scripts/check_hygiene.py
 make -C device-parts/bootanimation/native-player test-cpu
 ```
 
@@ -54,5 +53,5 @@ make -C device-parts/bootanimation/native-player test-cpu
 ## 5. License & Compliance
 
 - Licensed under the [Apache License, Version 2.0](LICENSE); see [`CREDITS.md`](CREDITS.md) for upstream attributions.
-- **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`). See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
+- **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`); run `python3 scripts/check_hygiene.py` before opening a PR. See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
 - **Non-Affiliation**: PaeoniaOS is not a standalone operating system; it is an independent open-source project porting HarmonyOS & OpenHarmony to non-native hardware, not affiliated with any silicon or device vendor; brand names are used solely for hardware compatibility identification.
