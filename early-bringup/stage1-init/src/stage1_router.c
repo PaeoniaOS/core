@@ -436,7 +436,7 @@ int stage1_decide_route(const char *misc_path, int volup_pressed,
         return 0;
     }
 
-    /* Priority 4 (10B.6): Bootloader offline charger mode -> UniOHOS Recovery --mode=charger.
+    /* Priority 4 (10B.6): Bootloader offline charger mode -> PaeoniaOS Recovery --mode=charger.
      * MUST evaluate BEFORE implicit androidboot.force_normal_boot=0 because Android GKI VAB v4
      * bootloaders emit BOTH force_normal_boot="0" AND androidboot.mode="charger" during off-mode charging. */
     if (stage1_boot_text_requests_charger(cmdline) || stage1_boot_text_requests_charger(bootconfig)) {
