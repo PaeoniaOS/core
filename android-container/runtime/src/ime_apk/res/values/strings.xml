@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 <resources>
     <string name="ime_name">Dijun AnCo Bridge IME</string>
     <string name="subtype_zh_cn">Chinese (HarmonyOS Bridge)</string>

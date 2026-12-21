@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 package com.dijun.anco.ime;
 
 import android.app.Activity;

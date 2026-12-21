@@ -76,6 +76,10 @@ def scan_repo(root: str, check_dco: bool = True, all_commits: bool = False) -> i
     real_root = os.path.realpath(root)
     smap: dict[str, str] = {}
 
+    notice_path = os.path.join(root, "NOTICE")
+    if not os.path.isfile(notice_path) or os.path.getsize(notice_path) == 0:
+        failures.append("missing_root_notice:NOTICE")
+
     for dp, dn, fn in os.walk(root):
         dn[:] = [d for d in dn if d not in (".git", "node_modules", "dist", "build", "__pycache__")]
         for dname in list(dn):
@@ -159,6 +163,10 @@ def scan_repo(root: str, check_dco: bool = True, all_commits: bool = False) -> i
                 failures.append(f"non_utf8_file:{rel}")
                 continue
             checked_files += 1
+            if low.endswith(".java"):
+                head_lines = "\n".join(txt.splitlines()[:10])
+                if not re.search(r"SPDX-License-Identifier:\s*\S+", head_lines):
+                    failures.append(f"missing_java_spdx:{rel}")
             for label, rx in FORBIDDEN_PATTERNS:
                 if rx.search(txt):
                     failures.append(f"{label}:{rel}")
