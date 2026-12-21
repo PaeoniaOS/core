@@ -1,0 +1,36 @@
+PaeoniaOS/core
+Copyright 2026 PaeoniaOS Contributors
+
+This product includes software developed by PaeoniaOS Contributors.
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-Party Components, Notices, and Attributions:
+
+1. OpenHarmony Project
+   License: Apache License 2.0
+   Scope: HDI/VDI interface contracts, init, samgr, and ArkTS system extension APIs.
+
+2. LLVM Project (libc++)
+   License: Apache License 2.0 with LLVM Exceptions (Apache-2.0 WITH LLVM-exception)
+   File: hybris-bridge/include/ndk_std1/__config_site
+   Note: Upstream LLVM license header and SPDX identifier are preserved verbatim.
+
+3. LZ4 Format Specification
+   License: BSD-2-Clause (specification reference)
+   Scope: Lightweight block compression format reference used by clean-room LZ4 implementations
+   (early-bringup/stage1-init/common/lz4_tiny.{c,h}, device-parts/bootanimation/native-player/src/paeonia_lz4.{c,h}).
+
+4. Mesa 3D (PanVK / Turnip / Zink / Gallium)
+   License: MIT License
+   Scope: Open-source Vulkan and OpenGL driver stacks referenced for Stage 2 bring-up and fallback rendering.
+
+5. libhybris
+   License: Apache License 2.0
+   Scope: Foundational architectural reference for bridging Bionic-linked hardware libraries across C library boundaries.
+
+6. Linux Kernel and AOSP
+   License: GPL-2.0-only WITH Linux-syscall-note / Apache License 2.0
+   Scope: Standard DRM/KMS, DMA-BUF, sync_file, ConfigFS, and FUSE_PASSTHROUGH UAPI contracts.
+
+All third-party product names and trademarks belong to their respective owners.
+Zero proprietary binaries are included in this repository.
