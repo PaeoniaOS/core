@@ -2,11 +2,11 @@
 
 # PaeoniaOS/core
 
-[![CI](https://github.com/PaeoniaOS/core/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS/core/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/PaeoniaOS/core?include_prereleases&label=Release)](https://github.com/PaeoniaOS/core/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/tools/core)
+[![CI](https://github.com/PaeoniaOS/core/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS/core/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/PaeoniaOS/core?include_prereleases&label=Release)](https://github.com/PaeoniaOS/core/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.com/tools/core)
 
 **Core HarmonyOS & OpenHarmony Runtime Framework, `TPIDR_EL0` Hybris GPU Bridge, Bionic Sidecar, Android Container Engine & System Components**
 
-> **Official Documentation**: [Core Runtime Guide — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/tools/core)  
+> **Official Documentation**: [Core Runtime Guide — PaeoniaOS Docs Portal](https://paeoniaos.com/tools/core)  
 > **Project Scope & Compliance**: **Bringing HarmonyOS to more devices.** PaeoniaOS is **not a standalone operating system**; it is an open-source project porting HarmonyOS & OpenHarmony to non-native hardware (BSP, verification, recovery, and tooling). Currently under active development with zero proprietary firmware or prebuilt commercial images hosted; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
 
 ---
@@ -44,7 +44,7 @@ make -C device-parts/bootanimation/native-player test-cpu
 
 ## 4. Related Repositories
 
-- **Official Documentation Portal**: [Core Runtime Reference](https://paeoniaos.github.io/docs/tools/core) ([`PaeoniaOS/docs`](https://github.com/PaeoniaOS/docs))
+- **Official Documentation Portal**: [Core Runtime Reference](https://paeoniaos.com/tools/core) ([`PaeoniaOS/docs`](https://github.com/PaeoniaOS/docs))
 - **Graphical Recovery & Build Tooling**: [`PaeoniaOS/recovery`](https://github.com/PaeoniaOS/recovery) and [`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder)
 - **Reference Silicon Integration**: [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) and [`PaeoniaOS/devices`](https://github.com/PaeoniaOS/devices)
 
