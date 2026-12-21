@@ -7,7 +7,7 @@
 **Core HarmonyOS & OpenHarmony Runtime Framework, `TPIDR_EL0` Hybris GPU Bridge, Bionic Sidecar, Android Container Engine & System Components**
 
 > **Official Documentation**: [Core Runtime Guide — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/tools/core)  
-> **Project Scope & Compliance**: PaeoniaOS is **not a standalone operating system**; it is an open-source project porting HarmonyOS & OpenHarmony to non-native hardware (BSP, verification, recovery, and tooling). Currently under active development with zero proprietary firmware or prebuilt commercial images hosted; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
+> **Project Scope & Compliance**: **Bringing HarmonyOS to more devices.** PaeoniaOS is **not a standalone operating system**; it is an open-source project porting HarmonyOS & OpenHarmony to non-native hardware (BSP, verification, recovery, and tooling). Currently under active development with zero proprietary firmware or prebuilt commercial images hosted; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
 
 ---
 
