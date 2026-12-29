@@ -46,10 +46,19 @@
 
 ## 快速验证
 
+前置依赖：`native-player/Makefile` 默认优先使用 `clang`（也可显式传 `CC=gcc` 使用 GCC 编译）。
+
 ```bash
 python3 scripts/check_hygiene.py
 make -C device-parts/bootanimation/native-player test-cpu
 ```
+
+## 参考资料与致谢
+
+- [OpenHarmony](https://www.openharmony.cn/)（`Apache-2.0`）与 [Linux Kernel](https://www.kernel.org/)（`GPL-2.0-only`）。
+- [`libhybris`](https://github.com/libhybris/libhybris)（`Apache-2.0`）、[Mesa 3D](https://www.mesa3d.org/)（`MIT`）、[`musl libc`](https://musl.libc.org/)（`MIT`）与 [Android Bionic](https://android.googlesource.com/platform/bionic/)（`BSD-3-Clause` / `Apache-2.0`）。
+- [Waydroid](https://github.com/waydroid/waydroid)（`GPL-3.0-only`）与 [Redroid](https://github.com/remote-android/redroid-doc)（`Apache-2.0`）。
+- [Google Noto Sans](https://github.com/notofonts/latin-greek-cyrillic)（`SIL OFL 1.1`）、[LLVM / Clang](https://llvm.org/)（`Apache-2.0 WITH LLVM-exception`）与 [SPDX License List](https://spdx.org/licenses/)。
 
 ## 相关仓库
 

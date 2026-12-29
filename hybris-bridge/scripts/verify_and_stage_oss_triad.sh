@@ -6,6 +6,10 @@
 set -eu
 
 CMD="${1:-ab-help}"
+if [ "$CMD" = "-h" ] || [ "$CMD" = "--help" ]; then
+    printf "Usage: %s [ab-help|verify <panvk_dir> [angle_dir]]\n" "$0"
+    exit 0
+fi
 
 PANVK_NAME="libvulkan_panfrost.so"
 PANVK_SIZE="14563264"

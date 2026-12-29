@@ -18,13 +18,14 @@
 - 开发者可使用本机任意开源字体通过如下命令重新生成：
 
 ```bash
-python3 -B native-player/tools/gen_wordmark_sdf.py --font /path/to/NotoSans-Medium.ttf --out native-player/src/paeonia_assets_data.h
+# 请将 FONT_PATH 指向本机 NotoSans-Medium.ttf
+python3 -B native-player/tools/gen_wordmark_sdf.py --font "$FONT_PATH" --out native-player/src/paeonia_assets_data.h
 ```
 
 ## 宿主机快速编译自测
 
 ```bash
 make -C native-player test-cpu
-# 若宿主机具备 EGL + GLES3 驱动环境：
+# 可选：需同时具备宿主机 EGL + GLES3 环境以及外部 UOB1 资产包（ring 与 star，公开仓未随仓分发，缺包将报错 ring=0 star=0）：
 make -C native-player test-gpu
 ```

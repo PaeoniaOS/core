@@ -6,6 +6,10 @@
 set -eu
 
 CMD="${1:-status}"
+if [ "$CMD" = "-h" ] || [ "$CMD" = "--help" ]; then
+    printf "Usage: %s [status|apply|rollback|p3-apply|p3-rollback] [--dry-run]\n" "$0"
+    exit 0
+fi
 DRY_RUN=0
 for arg in "$@"; do
     if [ "$arg" = "--dry-run" ]; then

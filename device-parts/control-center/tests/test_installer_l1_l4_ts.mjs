@@ -546,7 +546,7 @@ await test("L4_module_json5_skill_and_multi_module_want_parity", () => {
   assert.equal(abProbe.getBoundRequestId(), "");
   abProbe.onDestroy();
 
-  /* Exact multi-module inDir Want emitted by paeonia-store DeviceInstallAdapter.ts */
+  /* Exact multi-module inDir Want emitted by the client app DeviceInstallAdapter.ts */
   const inDirUri = "file://org.paeoniaos.store/data/storage/el2/base/haps/entry/files/paeonia_downloads/com.demo.multi/10";
   const abMulti = new abMod.default();
   abMulti.onCreate({
