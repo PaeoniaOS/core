@@ -46,10 +46,19 @@ A few source files still keep `dijun_*` prefixes or reference paths, such as the
 
 ## Quick Start
 
+Requires `clang` (preferred default in `native-player/Makefile`; pass `CC=gcc` to build with GCC).
+
 ```bash
 python3 scripts/check_hygiene.py
 make -C device-parts/bootanimation/native-player test-cpu
 ```
+
+## References & Credits
+
+- [OpenHarmony](https://www.openharmony.cn/) (`Apache-2.0`) and [Linux Kernel](https://www.kernel.org/) (`GPL-2.0-only`).
+- [`libhybris`](https://github.com/libhybris/libhybris) (`Apache-2.0`), [Mesa 3D](https://www.mesa3d.org/) (`MIT`), [`musl libc`](https://musl.libc.org/) (`MIT`), and [Android Bionic](https://android.googlesource.com/platform/bionic/) (`BSD-3-Clause` / `Apache-2.0`).
+- [Waydroid](https://github.com/waydroid/waydroid) (`GPL-3.0-only`) and [Redroid](https://github.com/remote-android/redroid-doc) (`Apache-2.0`).
+- [Google Noto Sans](https://github.com/notofonts/latin-greek-cyrillic) (`SIL OFL 1.1`), [LLVM / Clang](https://llvm.org/) (`Apache-2.0 WITH LLVM-exception`), and [SPDX License List](https://spdx.org/licenses/).
 
 ## Related
 

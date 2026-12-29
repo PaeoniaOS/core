@@ -18,13 +18,14 @@ Zero font binaries (`.ttf`/`.otf`) or non-OFL precomputed glyph SDF headers are 
 - To regenerate from any locally installed open-source font:
 
 ```bash
-python3 -B native-player/tools/gen_wordmark_sdf.py --font /path/to/NotoSans-Medium.ttf --out native-player/src/paeonia_assets_data.h
+# Set FONT_PATH to your local NotoSans-Medium.ttf
+python3 -B native-player/tools/gen_wordmark_sdf.py --font "$FONT_PATH" --out native-player/src/paeonia_assets_data.h
 ```
 
 ## Quick Host Build & Self-Test
 
 ```bash
 make -C native-player test-cpu
-# With host EGL + GLES3 libraries installed:
+# Optional: requires host EGL + GLES3 libraries AND external UOB1 packs (ring + star, not bundled in this public repo):
 make -C native-player test-gpu
 ```
