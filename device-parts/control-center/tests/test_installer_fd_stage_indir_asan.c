@@ -28,6 +28,11 @@
 #include "dijun_log_ipc.h"
 #include "pkg_direct_core.h"
 
+#ifdef DIJUN_PKG_DIRECT_UNIT_TEST
+extern void pkg_direct_test_set_root_open_errno(int err_no);
+extern void pkg_direct_test_set_stage_anchor_root(const char *stage_root);
+#endif
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -899,6 +904,190 @@ int main(void) {
         CHECK(pkg_direct_install_dir(&pcfg, d_badzip, &res, err, sizeof(err)) != 0 &&
               bm_ctx.cmd_count == 0 && count_entries_in_dir(work_root) == 0,
               "C7 corrupt ZIP rejected Fail-Closed with 0 bm calls & 0 work residue");
+
+#ifdef DIJUN_PKG_DIRECT_UNIT_TEST
+        /* C8: P0-D1 open("/") EACCES/EPERM anchor fallback matrix under ASan/UBSan */
+        char anc_sub[640], anc_hap[700], anc_dbl[700], anc_work_slash[660];
+        char anc_evil[640], anc_evil_sub[700], anc_work_lnk[640], anc_via_lnk[700];
+        char anc_parent_lnk[640], anc_via_parent_lnk[700], anc_exact[640], anc_exact_hap[700];
+        char anc_dot[700], anc_dotdot[700];
+        snprintf(anc_sub, sizeof(anc_sub), "%s/anc_c8", work_root);
+        snprintf(anc_hap, sizeof(anc_hap), "%s/entry.hap", anc_sub);
+        snprintf(anc_dbl, sizeof(anc_dbl), "%s//anc_c8", work_root);
+        snprintf(anc_work_slash, sizeof(anc_work_slash), "%s/", work_root);
+        snprintf(anc_evil, sizeof(anc_evil), "%s_evil", work_root);
+        snprintf(anc_evil_sub, sizeof(anc_evil_sub), "%s/sub", anc_evil);
+        snprintf(anc_work_lnk, sizeof(anc_work_lnk), "%s/work_lnk_c8", root);
+        snprintf(anc_via_lnk, sizeof(anc_via_lnk), "%s/anc_c8", anc_work_lnk);
+        snprintf(anc_parent_lnk, sizeof(anc_parent_lnk), "%s/parent_lnk_c8", root);
+        snprintf(anc_via_parent_lnk, sizeof(anc_via_parent_lnk), "%s/work/anc_c8", anc_parent_lnk);
+        snprintf(anc_exact, sizeof(anc_exact), "%s/exact_c8", root);
+        snprintf(anc_exact_hap, sizeof(anc_exact_hap), "%s/entry.hap", anc_exact);
+        snprintf(anc_dot, sizeof(anc_dot), "%s/./anc_c8", work_root);
+        snprintf(anc_dotdot, sizeof(anc_dotdot), "%s/../work/anc_c8", work_root);
+        CHECK(mkdir(anc_sub, 0755) == 0 &&
+              build_synthetic_hmos_module(anc_hap, "com.paeonia.c8", "app", "entry", "entry", 0, 0U) == 0 &&
+              mkdir(anc_evil, 0755) == 0 && mkdir(anc_evil_sub, 0755) == 0 &&
+              symlink(work_root, anc_work_lnk) == 0 &&
+              symlink(root, anc_parent_lnk) == 0 &&
+              mkdir(anc_exact, 0755) == 0 &&
+              build_synthetic_hmos_module(anc_exact_hap, "com.paeonia.c8e", "app", "entry", "entry", 0, 0U) == 0,
+              "C8 setup anchor fallback fixtures");
+        pkg_direct_test_set_root_open_errno(EACCES);
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        CHECK(pkg_direct_install_dir(&pcfg, anc_sub, &res, err, sizeof(err)) == 0 && bm_ctx.cmd_count == 1,
+              "C8 anchor fallback installs strict child when open('/') returns EACCES");
+        pkg_direct_test_set_root_open_errno(EPERM);
+        pkg_direct_cfg_t slash_cfg = pcfg;
+        slash_cfg.work_root = anc_work_slash;
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        CHECK(pkg_direct_install_dir(&slash_cfg, anc_dbl, &res, err, sizeof(err)) == 0 && bm_ctx.cmd_count == 1,
+              "C8 anchor fallback handles EPERM, trailing slash anchor, and double slash child");
+        pkg_direct_cfg_t exact_cfg = pcfg;
+        exact_cfg.work_root = anc_exact;
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        CHECK(pkg_direct_install_dir(&exact_cfg, anc_exact, &res, err, sizeof(err)) == 0 && bm_ctx.cmd_count == 1,
+              "C8 anchor fallback installs exact match clean_dir == anchor_root");
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        CHECK(pkg_direct_install_dir(&pcfg, anc_evil_sub, &res, err, sizeof(err)) != 0 && bm_ctx.cmd_count == 0,
+              "C8 anchor fallback rejects prefix-collision sibling <work_root>_evil");
+        pkg_direct_cfg_t sym_cfg = pcfg;
+        sym_cfg.work_root = anc_work_lnk;
+        CHECK(pkg_direct_install_dir(&sym_cfg, anc_via_lnk, &res, err, sizeof(err)) != 0 &&
+              bm_ctx.cmd_count == 0 && strstr(err, "symlink") != NULL,
+              "C8 anchor fallback rejects symlinked anchor_root");
+        pkg_direct_cfg_t psym_cfg = pcfg;
+        char psym_work[700];
+        snprintf(psym_work, sizeof(psym_work), "%s/work", anc_parent_lnk);
+        psym_cfg.work_root = psym_work;
+        CHECK(pkg_direct_install_dir(&psym_cfg, anc_via_parent_lnk, &res, err, sizeof(err)) != 0 &&
+              bm_ctx.cmd_count == 0 && strstr(err, "symlink") != NULL,
+              "C8 anchor fallback rejects accessible symlink parent above anchor_root");
+        CHECK(pkg_direct_install_dir(&pcfg, anc_dot, &res, err, sizeof(err)) != 0 && bm_ctx.cmd_count == 0,
+              "C8 anchor fallback rejects dot segment");
+        CHECK(pkg_direct_install_dir(&pcfg, anc_dotdot, &res, err, sizeof(err)) != 0 && bm_ctx.cmd_count == 0,
+              "C8 anchor fallback rejects dotdot segment");
+        pkg_direct_cfg_t bad_anc = pcfg;
+        bad_anc.work_root = "/";
+        CHECK(pkg_direct_install_dir(&bad_anc, anc_sub, &res, err, sizeof(err)) != 0 && bm_ctx.cmd_count == 0,
+              "C8 anchor fallback rejects root '/' anchor");
+        bad_anc.work_root = "relative/work";
+        CHECK(pkg_direct_install_dir(&bad_anc, anc_sub, &res, err, sizeof(err)) != 0 && bm_ctx.cmd_count == 0,
+              "C8 anchor fallback rejects relative anchor");
+        pkg_direct_test_set_root_open_errno(0);
+        (void)unlink(anc_parent_lnk);
+        (void)unlink(anc_work_lnk);
+        rm_tree_safe(anc_exact);
+        rm_tree_safe(anc_sub);
+        rm_tree_safe(anc_evil);
+
+        /* C9: P1 cross-directory multi-anchor fallback (cfg->work_root != stage_root) */
+        char c9_stage[640], c9_batch[700], c9_hap[760], c9_hsp[760];
+        char c9_stage_mid_lnk[700], c9_stage_via_mid[760], c9_stage_leaf_lnk[700];
+        char c9_pfx[640], c9_pfx2[640], c9_pfx2_sub[700];
+        char c9_stg2[640], c9_stg2_sub[700];
+        char c9_nested_work_lnk[700];
+        snprintf(c9_stage, sizeof(c9_stage), "%s/c9_stage_root", root);
+        snprintf(c9_batch, sizeof(c9_batch), "%s/active_batch", c9_stage);
+        snprintf(c9_hap, sizeof(c9_hap), "%s/entry.hap", c9_batch);
+        snprintf(c9_hsp, sizeof(c9_hsp), "%s/feat.hsp", c9_batch);
+        snprintf(c9_stage_mid_lnk, sizeof(c9_stage_mid_lnk), "%s/mid_lnk", c9_stage);
+        snprintf(c9_stage_via_mid, sizeof(c9_stage_via_mid), "%s/active_batch", c9_stage_mid_lnk);
+        snprintf(c9_stage_leaf_lnk, sizeof(c9_stage_leaf_lnk), "%s/leaf_lnk", c9_stage);
+        snprintf(c9_pfx, sizeof(c9_pfx), "%s/c9_work", root);
+        snprintf(c9_pfx2, sizeof(c9_pfx2), "%s/c9_work2", root);
+        snprintf(c9_pfx2_sub, sizeof(c9_pfx2_sub), "%s/sub", c9_pfx2);
+        snprintf(c9_stg2, sizeof(c9_stg2), "%s/c9_stage_root2", root);
+        snprintf(c9_stg2_sub, sizeof(c9_stg2_sub), "%s/sub", c9_stg2);
+        snprintf(c9_nested_work_lnk, sizeof(c9_nested_work_lnk), "%s/work_lnk_in_stage", c9_stage);
+        CHECK(mkdir(c9_stage, 0755) == 0 && mkdir(c9_batch, 0755) == 0 &&
+              build_synthetic_hmos_module(c9_hap, "com.paeonia.c9", "app", "entry", "entry", 0, 0U) == 0 &&
+              build_synthetic_hmos_module(c9_hsp, "com.paeonia.c9", "app", "feat", "shared", 0, 0U) == 0 &&
+              symlink(c9_stage, c9_stage_mid_lnk) == 0 &&
+              symlink(c9_batch, c9_stage_leaf_lnk) == 0 &&
+              mkdir(c9_pfx, 0755) == 0 && mkdir(c9_pfx2, 0755) == 0 && mkdir(c9_pfx2_sub, 0755) == 0 &&
+              mkdir(c9_stg2, 0755) == 0 && mkdir(c9_stg2_sub, 0755) == 0 &&
+              symlink(c9_batch, c9_nested_work_lnk) == 0,
+              "C9 setup cross-dir multi-anchor fixtures");
+
+        pkg_direct_test_set_root_open_errno(EACCES);
+        pkg_direct_test_set_stage_anchor_root(c9_stage);
+
+        /* Positive: distinct work_root + target under stage_root succeeds with 0 work residue */
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        err[0] = '\0';
+        CHECK(pkg_direct_install_dir(&pcfg, c9_batch, &res, err, sizeof(err)) == 0 &&
+              bm_ctx.cmd_count == 1 && count_entries_in_dir(work_root) == 0,
+              "C9 cross-dir anchor fallback installs stage_root batch with 0 work residue when open('/') returns EACCES");
+
+        /* Negative 1: invalid cfg->work_root syntax fails closed immediately (no fallthrough to stage_root) */
+        pkg_direct_cfg_t c9_bad = pcfg;
+        c9_bad.work_root = "/";
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        err[0] = '\0';
+        CHECK(pkg_direct_install_dir(&c9_bad, c9_batch, &res, err, sizeof(err)) != 0 &&
+              bm_ctx.cmd_count == 0 && strstr(err, "cannot anchor") != NULL,
+              "C9 invalid work_root='/' fails closed without falling through to stage_root");
+        c9_bad.work_root = "relative/work";
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        err[0] = '\0';
+        CHECK(pkg_direct_install_dir(&c9_bad, c9_batch, &res, err, sizeof(err)) != 0 &&
+              bm_ctx.cmd_count == 0 && strstr(err, "cannot anchor") != NULL,
+              "C9 invalid relative work_root fails closed without falling through to stage_root");
+        char c9_dotdot_work[700];
+        snprintf(c9_dotdot_work, sizeof(c9_dotdot_work), "%s/../work", work_root);
+        c9_bad.work_root = c9_dotdot_work;
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        err[0] = '\0';
+        CHECK(pkg_direct_install_dir(&c9_bad, c9_batch, &res, err, sizeof(err)) != 0 &&
+              bm_ctx.cmd_count == 0 && strstr(err, "cannot anchor") != NULL,
+              "C9 invalid dotdot work_root fails closed without falling through to stage_root");
+
+        /* Negative 2: hit stage_root with intermediate/leaf symlink fails closed immediately */
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        err[0] = '\0';
+        CHECK(pkg_direct_install_dir(&pcfg, c9_stage_via_mid, &res, err, sizeof(err)) != 0 &&
+              bm_ctx.cmd_count == 0 && strstr(err, "symlink") != NULL,
+              "C9 intermediate symlink inside stage_root rejected Fail-Closed");
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        err[0] = '\0';
+        CHECK(pkg_direct_install_dir(&pcfg, c9_stage_leaf_lnk, &res, err, sizeof(err)) != 0 &&
+              bm_ctx.cmd_count == 0 && strstr(err, "symlink") != NULL,
+              "C9 leaf symlink inside stage_root rejected Fail-Closed");
+
+        /* Negative 3: segment boundary prefix checks (/work never matches /work2/sub, /stage never matches /stage2/sub) */
+        pkg_direct_cfg_t c9_pfx_cfg = pcfg;
+        c9_pfx_cfg.work_root = c9_pfx;
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        err[0] = '\0';
+        CHECK(pkg_direct_install_dir(&c9_pfx_cfg, c9_pfx2_sub, &res, err, sizeof(err)) != 0 &&
+              bm_ctx.cmd_count == 0 && strstr(err, "cannot anchor") != NULL,
+              "C9 prefix boundary rejects /c9_work2/sub against work_root /c9_work");
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        err[0] = '\0';
+        CHECK(pkg_direct_install_dir(&c9_pfx_cfg, c9_stg2_sub, &res, err, sizeof(err)) != 0 &&
+              bm_ctx.cmd_count == 0 && strstr(err, "cannot anchor") != NULL,
+              "C9 prefix boundary rejects /c9_stage_root2/sub against stage_root /c9_stage_root");
+
+        /* Negative 4: matching first anchor (symlink work_root nested under stage_root) never falls through to stage_root */
+        pkg_direct_cfg_t c9_nested = pcfg;
+        c9_nested.work_root = c9_nested_work_lnk;
+        memset(&bm_ctx, 0, sizeof(bm_ctx));
+        err[0] = '\0';
+        CHECK(pkg_direct_install_dir(&c9_nested, c9_nested_work_lnk, &res, err, sizeof(err)) != 0 &&
+              bm_ctx.cmd_count == 0 && strstr(err, "symlink") != NULL,
+              "C9 matched symlink work_root under stage_root fails closed without fallthrough");
+
+        pkg_direct_test_set_stage_anchor_root(NULL);
+        pkg_direct_test_set_root_open_errno(0);
+        (void)unlink(c9_nested_work_lnk);
+        (void)unlink(c9_stage_leaf_lnk);
+        (void)unlink(c9_stage_mid_lnk);
+        rm_tree_safe(c9_stage);
+        rm_tree_safe(c9_pfx);
+        rm_tree_safe(c9_pfx2);
+        rm_tree_safe(c9_stg2);
+#endif
     }
 
     rm_tree_safe(root);

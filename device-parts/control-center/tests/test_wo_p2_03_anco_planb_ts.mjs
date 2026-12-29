@@ -2257,16 +2257,16 @@ async function main() {
     const sheetC = sheetFactory();
     renderInitial(sheetC);
     assert.equal(sheetC.getBoundRequestId(), "", "Unclaimed queue empty -> Sheet C binds nothing");
-    findBtns(sheetC._root, "确认执行校验与安装")[0].props.onClick();
+    findBtns(sheetC._root, "安装")[0].props.onClick();
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(mockEnv.nativeCalls.filter((c) => c.fn === "ancoInstallApkAsync").length, 0,
       "Unbound Sheet C confirm MUST be rejected Fail-Closed");
 
     /* Confirm Sheet A then Sheet B -> installs a.apk and b.apk strictly once each */
-    findBtns(sheetA._root, "确认执行校验与安装")[0].props.onClick();
+    findBtns(sheetA._root, "安装")[0].props.onClick();
     await new Promise((r) => setTimeout(r, 20));
     sheetA.updateDirtyElements();
-    findBtns(sheetB._root, "确认执行校验与安装")[0].props.onClick();
+    findBtns(sheetB._root, "安装")[0].props.onClick();
     await new Promise((r) => setTimeout(r, 20));
     sheetB.updateDirtyElements();
     const instCalls1 = mockEnv.nativeCalls.filter((c) => c.fn === "ancoInstallApkAsync");
@@ -2276,8 +2276,9 @@ async function main() {
       "Codex P1-19: Sheet A & Sheet B MUST install a.apk and b.apk with 0 cross-binding!"
     );
 
-    /* Duplicate submission on already-completed Sheet A MUST be rejected! */
-    findBtns(sheetA._root, "确认执行校验与安装")[0].props.onClick();
+    /* Duplicate submission on already-completed Sheet A MUST be rejected! (Primary button now shows 完成) */
+    findBtns(sheetA._root, "完成")[0].props.onClick();
+    sheetA.confirmInstallAsync();
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(mockEnv.nativeCalls.filter((c) => c.fn === "ancoInstallApkAsync").length, 2,
       "P1-19 duplicate submit on completed request MUST be rejected");
@@ -2315,7 +2316,7 @@ async function main() {
 
     /* Rapid onNewWant on abC before Sheet C confirms MUST NOT hijack Sheet C */
     abC.onNewWant({ uri: "/storage/Users/currentUser/Download/evil_overwrite.apk", parameters: { displayName: "evil_overwrite.apk" } }, {});
-    findBtns(sheetC2._root, "确认执行校验与安装")[0].props.onClick();
+    findBtns(sheetC2._root, "安装")[0].props.onClick();
     await new Promise((r) => setTimeout(r, 20));
     const instCalls2 = mockEnv.nativeCalls.filter((c) => c.fn === "ancoInstallApkAsync");
     assert.equal(instCalls2.length, 1);

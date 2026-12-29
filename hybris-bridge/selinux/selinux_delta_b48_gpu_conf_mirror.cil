@@ -1,0 +1,10 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; b48-gpu-track2: Allow dijun_gpu_state_file on /dev tmpfs so init/chipset_init
+;; can atomically create and restorecon /dev/dijun_gpu_conf for the read-only
+;; isolated_gpu gpu_engine.conf mirror.
+;; Zero rules added to isolated_gpu_40, dijun_ctrl_agent, data_file_40, or data_vendor_40.
+(allow dijun_gpu_state_file tmpfs_40 (filesystem (associate)))
+(typetransition init_40 dev_file_40 dir "dijun_gpu_conf" dijun_gpu_state_file)
+(typetransition chipset_init_40 dev_file_40 dir "dijun_gpu_conf" dijun_gpu_state_file)
+(allow init_40 dijun_gpu_state_file (dir (create getattr relabelfrom relabelto search setattr)))
+(allow chipset_init_40 dijun_gpu_state_file (dir (create getattr relabelfrom relabelto search setattr)))

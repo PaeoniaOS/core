@@ -3181,6 +3181,162 @@ static VkResult fb_wrapped_EnumerateDeviceExtensionProperties(VkPhysicalDevice p
     return (written < filtered_total) ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
+typedef int (*dijun_vk_hilog_print_fn)(int type, int level, unsigned int domain,
+                                       const char *tag, const char *fmt, ...);
+static pthread_mutex_t g_fb_hilog_mu = PTHREAD_MUTEX_INITIALIZER;
+static dijun_vk_hilog_print_fn g_fb_hilog_fn = NULL;
+__attribute__((unused)) static void *g_fb_hilog_hdl = NULL;
+
+static dijun_vk_hilog_print_fn fb_resolve_hilog_locked(void) {
+    void *sym = dlsym(RTLD_DEFAULT, "HiLogPrint");
+    if (!sym) sym = dlsym(RTLD_DEFAULT, "OH_LOG_Print");
+    if (!sym) {
+        static const char *const kLibs[2][2] = {
+            { "libhilog.so", "HiLogPrint" },
+            { "libhilog_ndk.z.so", "OH_LOG_Print" },
+        };
+        for (size_t i = 0U; i < 2U && !sym; ++i) {
+            void *h = dlopen(kLibs[i][0], RTLD_LAZY | RTLD_NOLOAD);
+            if (!h) continue;
+            sym = dlsym(h, kLibs[i][1]);
+            if (sym) {
+                /* Keep handle resident while resolved fn pointer stays cached */
+                g_fb_hilog_hdl = h;
+            } else {
+                dlclose(h);
+            }
+        }
+    }
+    dijun_vk_hilog_print_fn resolved = NULL;
+    if (sym) {
+        memcpy(&resolved, &sym, sizeof(sym));
+        __atomic_store_n(&g_fb_hilog_fn, resolved, __ATOMIC_RELEASE);
+    }
+    return resolved;
+}
+
+static void fb_hilog_emit_error(const char *msg) {
+    if (!msg || !msg[0]) return;
+    int saved_errno = errno;
+    dijun_vk_hilog_print_fn fn = __atomic_load_n(&g_fb_hilog_fn, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        pthread_mutex_lock(&g_fb_hilog_mu);
+        fn = __atomic_load_n(&g_fb_hilog_fn, __ATOMIC_RELAXED);
+        if (!fn) fn = fb_resolve_hilog_locked();
+        pthread_mutex_unlock(&g_fb_hilog_mu);
+    }
+    if (fn) {
+        /* LOG_CORE = 3, LOG_ERROR = 6 (OHOS hilog/log.h); HiLogPrint/OH_LOG_Print share C ABI */
+        (void)fn(3, 6, 0xD002516u, "DIJUN_GPU_VK", "%{public}s", msg);
+    }
+    errno = saved_errno;
+}
+
+static void fb_read_proc_name_safe(char *out, size_t cap) {
+    if (!out || cap == 0U) return;
+    int saved_errno = errno;
+    snprintf(out, cap, "unknown");
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        char buf[192];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1U);
+        close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            if (buf[0] != '\0') {
+                const char *base = strrchr(buf, '/');
+                if (base && base[1] != '\0') {
+                    snprintf(out, cap, "%s", base + 1);
+                    errno = saved_errno;
+                    return;
+                }
+                if (!base) {
+                    snprintf(out, cap, "%s", buf);
+                    errno = saved_errno;
+                    return;
+                }
+            }
+        }
+    }
+    fd = open("/proc/self/comm", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        char buf[96];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1U);
+        close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
+                             buf[n - 1] == ' ' || buf[n - 1] == '\t')) {
+                buf[--n] = '\0';
+            }
+            if (buf[0] != '\0') {
+                snprintf(out, cap, "%s", buf);
+            }
+        }
+    }
+    errno = saved_errno;
+}
+
+static const char *fb_engine_mode_name(void) {
+    if (g_vk_dec.proc_name[0] != '\0') {
+        switch (g_vk_dec.selected_engine) {
+        case DIJUN_ENGINE_MALI_HYBRIS:    return "mali_hybris";
+        case DIJUN_ENGINE_PANVK_FALLBACK: return "panvk_kbase";
+        case DIJUN_ENGINE_ANGLE_PANVK:    return "angle_panvk";
+        default:                          return "auto";
+        }
+    }
+    return "panvk_fallback";
+}
+
+static void fb_log_create_device_failure(VkResult rc, const vk_device_create_info_t *ci) {
+    int saved_errno = errno;
+    char proc[96];
+    if (g_vk_dec.proc_name[0] != '\0') {
+        snprintf(proc, sizeof(proc), "%s", g_vk_dec.proc_name);
+    } else {
+        fb_read_proc_name_safe(proc, sizeof(proc));
+    }
+
+    uint32_t ext_cnt = ci ? ci->enabledExtensionCount : 0U;
+    char exts[320];
+    size_t pos = 0U;
+    exts[0] = '\0';
+    if (!ci) {
+        snprintf(exts, sizeof(exts), "(ci=null)");
+    } else if (ext_cnt == 0U) {
+        snprintf(exts, sizeof(exts), "(none)");
+    } else if (!ci->ppEnabledExtensionNames) {
+        snprintf(exts, sizeof(exts), "(null_ptrs)");
+    } else {
+        const uint32_t max_show = 8U;
+        uint32_t shown = (ext_cnt < max_show) ? ext_cnt : max_show;
+        for (uint32_t i = 0U; i < shown && pos + 2U < sizeof(exts); ++i) {
+            const char *en = ci->ppEnabledExtensionNames[i];
+            int w = snprintf(exts + pos, sizeof(exts) - pos, "%s%.64s",
+                             (i > 0U) ? "," : "", en ? en : "<null>");
+            if (w <= 0) break;
+            if ((size_t)w >= sizeof(exts) - pos) {
+                pos = sizeof(exts) - 1U;
+                break;
+            }
+            pos += (size_t)w;
+        }
+        if (ext_cnt > shown && pos + 2U < sizeof(exts)) {
+            (void)snprintf(exts + pos, sizeof(exts) - pos, ",+(%u)",
+                           (unsigned)(ext_cnt - shown));
+        }
+    }
+
+    char msg[512];
+    (void)snprintf(msg, sizeof(msg),
+                   "fb_wrapped_CreateDevice failed rc=%d proc=%s engine=%s ext_cnt=%u exts=[%s]",
+                   (int)rc, proc, fb_engine_mode_name(), (unsigned)ext_cnt, exts);
+    VK_HYB_TRACE("VK_FB_CDEV", (int32_t)rc, "%s", msg);
+    fb_hilog_emit_error(msg);
+    errno = saved_errno;
+}
+
 static VkResult fb_wrapped_CreateDevice(VkPhysicalDevice pd,
                                         const vk_device_create_info_t *ci,
                                         const void *alloc,
@@ -3201,7 +3357,11 @@ static VkResult fb_wrapped_CreateDevice(VkPhysicalDevice pd,
             }
         }
     }
-    return fn(pd, ci, alloc, out_dev);
+    VkResult rc = fn(pd, ci, alloc, out_dev);
+    if (rc != VK_SUCCESS) {
+        fb_log_create_device_failure(rc, ci);
+    }
+    return rc;
 }
 
 static VkResult fb_wrapped_CreateSurfaceOHOS(VkInstance inst, const vk_ohos_surf_ci_t *ci,

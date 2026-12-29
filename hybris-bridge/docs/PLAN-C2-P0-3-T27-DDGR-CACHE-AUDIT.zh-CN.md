@@ -2,9 +2,9 @@
 
 # PlanC-2 (`P0-3 / T27`) DDGR 缓存加载失败与 `/data/*/shader_cache` SELinux 闭环审计
 
-## 1. 背景与 `.130` 供体二进制实证（对比 `BKY-W20N 7.0.0.111 SP16`）
+## 1. 背景与 `.130` 供体二进制实证（对比 `stock reference baseline`）
 
-- **`BKY-W20N`（`KirinT90` / `vulkan.hvgr_v200.so`）**：`/chip_prod/etc/graphic/` 中不存在 6 枚 32B `ddgr_*` 占位文件，原厂为 `super_cache/` 下 37,432 个 `SUC$` 驱动原生二进制着色器块；`/data/` 下持久化缓存依赖 5 条精确 `file_contexts` 标签。
+- **`stock reference baseline`（`reference SoC` / `vulkan.hvgr_v200.so`）**：`/chip_prod/etc/graphic/` 中不存在 6 枚 32B `ddgr_*` 占位文件，原厂为 `super_cache/` 下 37,432 个 `SUC$` 驱动原生二进制着色器块；`/data/` 下持久化缓存依赖 5 条精确 `file_contexts` 标签。
 - **`.130 SP10` 供体 `libddgr.z.so`（直接扫描与 `llvm-objdump` 实证）**：
   - 全文件命中 `super_cache`: **0** 次，`SUC$`: **0** 次；
   - `PipelineManagerBase::GetSpirvCacheRuntimePath`（`0x3cc144`）返回 `/data/service/el0/render_service/`（`0x154bfa`）；
@@ -21,7 +21,7 @@
 
 ## 2. 5 条 `/data/*/shader_cache` `file_contexts` 核对结果
 
-`.130` 供体 `system_file_contexts:434-438` 与 `vendor_file_contexts:17-21` **已逐字包含全部 5 条**与 `BKY-W20N` 一致的精确上下文：
+`.130` 供体 `system_file_contexts:434-438` 与 `vendor_file_contexts:17-21` **已逐字包含全部 5 条**与 `stock reference baseline` 一致的精确上下文：
 
 | 路径正则 | SELinux 标签 | 供体位置 |
 | :--- | :--- | :--- |

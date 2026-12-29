@@ -44,6 +44,8 @@ static void print_ctrl_usage(const char *prog) {
             "  --privacy-bin <PATH>     Oneshot privacy executor binary path\n"
             "  --param-bin <PATH>       OHOS param binary path\n"
             "  --shared-hald8_color-dir <D>   Shared hald8_color_lut.conf mirror dir (default /dev/unix/socket/dijun)\n"
+            "  --gpu-conf-mirror-dir <D> Shared gpu_engine.conf RO mirror dir (default /dev/dijun_gpu_conf)\n"
+            "  --sync-gpu-mirror        Idempotently sync /data/vendor/dijun/gpu_engine.conf to mirror and exit\n"
             "  --f2f3-overlay-dir <D>   Read-only F-2/F-3 preset overlay dir\n"
             "  --self-test              Run offline self-check and exit 0\n",
             prog, DIJUN_CTRL_SOCKET_ENV, DIJUN_CTRL_DEFAULT_IDLE_SEC);
@@ -145,6 +147,7 @@ int main(int argc, char **argv) {
 
     const char *sock_env = DIJUN_CTRL_SOCKET_ENV;
     const char *sock_path = NULL;
+    int sync_gpu_only = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -179,6 +182,10 @@ int main(int argc, char **argv) {
             snprintf(cfg.param_bin, sizeof(cfg.param_bin), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--shared-hald8_color-dir") == 0 && i + 1 < argc) {
             snprintf(cfg.shared_hald8_color_dir, sizeof(cfg.shared_hald8_color_dir), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--gpu-conf-mirror-dir") == 0 && i + 1 < argc) {
+            snprintf(cfg.gpu_conf_mirror_dir, sizeof(cfg.gpu_conf_mirror_dir), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--sync-gpu-mirror") == 0) {
+            sync_gpu_only = 1;
         } else if (strcmp(argv[i], "--f2f3-overlay-dir") == 0 && i + 1 < argc) {
             snprintf(cfg.f2f3_overlay_dir, sizeof(cfg.f2f3_overlay_dir), "%s", argv[++i]);
         } else {
@@ -186,6 +193,18 @@ int main(int argc, char **argv) {
             print_ctrl_usage(argv[0]);
             return 2;
         }
+    }
+
+    int src = dijun_ctrl_sync_gpu_mirror(&cfg);
+    if (sync_gpu_only) {
+        if (src != 0) {
+            fprintf(stderr, "dijun_ctrl_agent: sync-gpu-mirror failed (rc=%d)\n", src);
+            return 1;
+        }
+        return 0;
+    }
+    if (src != 0) {
+        fprintf(stderr, "dijun_ctrl_agent: startup gpu mirror sync warn (rc=%d)\n", src);
     }
 
     int lfd = -1;

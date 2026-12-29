@@ -3,7 +3,7 @@
 """Idempotent patcher for system:/etc/sandbox/appdata-sandbox.json (DDGR runtime cache
 RO bind-mount) and safe pruner for legacy 32-byte ddgr_* empty placeholder files.
 
-Verified against HarmonyOS 7.0.0.130 SP10 libddgr.z.so & BKY-W20N 7.0.0.111 SP16:
+Verified against HarmonyOS 7.0.0.130 SP10 libddgr.z.so & stock reference baseline:
   - Stock /chip_prod/etc/graphic/ contains NO 32-byte ddgr_* placeholder headers.
     --gen-presets is fail-closed (exit 2) so packaging cannot reintroduce fake 32B
     placeholder files. Use --prune-presets <dir> to safely delete legacy 32B
@@ -51,7 +51,7 @@ LEGACY_PLACEHOLDER_SPECS: tuple[tuple[str, int, int, int], ...] = (
 )
 
 # Exact 5 /data/*/shader_cache SELinux file_contexts entries shared by .130 SP10
-# (system_file_contexts:434-438, vendor_file_contexts:17-21) and BKY-W20N 7.0.0.111 SP16.
+# (system_file_contexts:434-438, vendor_file_contexts:17-21) and stock reference baseline.
 EXPECTED_SHADER_CACHE_FILE_CONTEXTS: tuple[tuple[str, str], ...] = (
     ("/data/local/shader_cache(/.*)?", "u:object_r:data_local_shadercache:s0"),
     ("/data/app/el1/public/shader_cache(/.*)?", "u:object_r:data_app_el1_shadercache:s0"),
@@ -242,7 +242,7 @@ def main() -> int:
     if args.gen_presets is not None:
         print(
             "ERROR: --gen-presets is disabled: 32-byte ddgr_* placeholder headers "
-            "are forbidden in /chip_prod/etc/graphic/ (Stage 1E / BKY-W20N parity).",
+            "are forbidden in /chip_prod/etc/graphic/ (Stage 1E / stock reference baseline parity).",
             file=sys.stderr,
         )
         return 2

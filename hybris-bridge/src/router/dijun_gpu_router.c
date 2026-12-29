@@ -13,6 +13,9 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
+#ifdef DIJUN_ROUTER_ENABLE_TEST_MIRROR_ENV
+#include <sys/auxv.h>
+#endif
 #include <unistd.h>
 
 static pthread_mutex_t g_autofb_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -690,7 +693,28 @@ void dijun_router_eval(const char *opt_conf_path,
      * Supports: default=mali|mali_only|mali_hybris|panvk|angle|auto, auto_fallback=0|1|false|true,
      * angle_proc=..., panvk_proc=..., mali_proc=..., proc=<pattern>:<engine>,
      * fallback_proc=..., primary_proc=..., trace=0|1|false|true */
+#ifndef DIJUN_ROUTER_ENABLE_TEST_MIRROR_ENV
+    int used_mirror = 0;
+#endif
     int cfd = dijun_router_open_reg_nofollow_ro(conf_path);
+    if (cfd < 0 && !explicit_conf) {
+        const char *mpath = DIJUN_GPU_CONF_ISO_MIRROR;
+#ifdef DIJUN_ROUTER_ENABLE_TEST_MIRROR_ENV
+        if (getauxval(AT_SECURE) == 0UL) {
+            const char *mp_env = getenv(DIJUN_GPU_CONF_MIRROR_ENV);
+            if (mp_env && mp_env[0]) {
+                mpath = mp_env;
+            }
+        }
+#endif
+        cfd = dijun_router_open_reg_nofollow_ro(mpath);
+        if (cfd >= 0) {
+            snprintf(out->config_path, sizeof(out->config_path), "%s", mpath);
+#ifndef DIJUN_ROUTER_ENABLE_TEST_MIRROR_ENV
+            used_mirror = 1;
+#endif
+        }
+    }
     if (cfd < 0 && !explicit_conf) {
         cfd = dijun_router_open_reg_nofollow_ro(DIJUN_GPU_CONF_VENDOR);
         if (cfd >= 0) {
@@ -700,7 +724,11 @@ void dijun_router_eval(const char *opt_conf_path,
     if (cfd >= 0) {
         struct stat cst;
         if (fstat(cfd, &cst) != 0 || !S_ISREG(cst.st_mode) ||
-            (cst.st_mode & (S_IWOTH | S_ISUID | S_ISGID)) != 0) {
+            (cst.st_mode & (S_IWOTH | S_ISUID | S_ISGID)) != 0
+#ifndef DIJUN_ROUTER_ENABLE_TEST_MIRROR_ENV
+            || (used_mirror && cst.st_uid != 0U)
+#endif
+            ) {
             close(cfd);
             snprintf(out->reason, sizeof(out->reason), "conf_bad_mode");
             dijun_trace_logf("ROUTER_CONF", -EPERM, "rejected config with unsafe mode");
@@ -710,7 +738,14 @@ void dijun_router_eval(const char *opt_conf_path,
         size_t rlen = 0U;
         int rrc = raw ? read_reg_fd_bounded(cfd, raw, DIJUN_GPU_CONF_MAX_BYTES, &rlen) : -ENOMEM;
         close(cfd);
-        if (rrc == 0 && !validate_conf_encoding(raw, rlen)) {
+        if (rrc != 0) {
+            free(raw);
+            snprintf(out->reason, sizeof(out->reason),
+                     (rrc == -EFBIG) ? "conf_too_large" : "conf_read_error");
+            dijun_trace_logf("ROUTER_CONF", rrc, "rejected config read rc=%d", rrc);
+            return;
+        }
+        if (!validate_conf_encoding(raw, rlen)) {
             free(raw);
             snprintf(out->reason, sizeof(out->reason), "conf_invalid_encoding");
             dijun_trace_logf("ROUTER_CONF", -EINVAL, "rejected config with invalid UTF-8/control bytes");

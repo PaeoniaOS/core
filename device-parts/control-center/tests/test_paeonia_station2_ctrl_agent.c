@@ -105,6 +105,96 @@ static int recv_all(int fd, void *buf, size_t len) {
     return 0;
 }
 
+static int ipc_stage_commit(const char *sock_path, const char *mode,
+                            const char *const *names, const char *const *payloads, size_t count,
+                            char *resp_out, size_t resp_cap, int32_t *status_out) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -errno;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sock_path);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        int e = -errno;
+        close(fd);
+        return e;
+    }
+    uint64_t total = 0ULL;
+    for (size_t i = 0U; i < count; ++i) total += (uint64_t)strlen(payloads[i]);
+
+    dijun_ipc_hdr_t h;
+    char req[256], rb[2048];
+    int n = snprintf(req, sizeof(req), "file_count=%zu\ntotal_bytes=%llu\nmode=%s\n",
+                     count, (unsigned long long)total, mode);
+    if (n <= 0) { close(fd); return -EINVAL; }
+
+    int rc = -1;
+    memset(&h, 0, sizeof(h));
+    h.magic = DIJUN_IPC_MAGIC;
+    h.version = DIJUN_IPC_VERSION;
+    h.opcode = DIJUN_OP_STAGE_PKG_BEGIN;
+    h.payload_len = (uint32_t)n;
+    if (send_all(fd, &h, sizeof(h)) != 0 || send_all(fd, req, h.payload_len) != 0 ||
+        recv_all(fd, &h, sizeof(h)) != 0 || h.payload_len >= sizeof(rb) ||
+        (h.payload_len > 0U && recv_all(fd, rb, h.payload_len) != 0) || h.status != 0) {
+        goto done;
+    }
+    for (size_t i = 0U; i < count; ++i) {
+        uint32_t plen = (uint32_t)strlen(payloads[i]);
+        n = snprintf(req, sizeof(req), "name=%s\nsize=%u\n", names[i], plen);
+        if (n <= 0) goto done;
+        memset(&h, 0, sizeof(h));
+        h.magic = DIJUN_IPC_MAGIC;
+        h.version = DIJUN_IPC_VERSION;
+        h.opcode = DIJUN_OP_STAGE_PKG_FILE;
+        h.payload_len = (uint32_t)n;
+        if (send_all(fd, &h, sizeof(h)) != 0 || send_all(fd, req, h.payload_len) != 0 ||
+            recv_all(fd, &h, sizeof(h)) != 0 || h.payload_len >= sizeof(rb) ||
+            (h.payload_len > 0U && recv_all(fd, rb, h.payload_len) != 0) || h.status != 0) {
+            goto done;
+        }
+        memset(&h, 0, sizeof(h));
+        h.magic = DIJUN_IPC_MAGIC;
+        h.version = DIJUN_IPC_VERSION;
+        h.opcode = DIJUN_OP_STAGE_PKG_CHUNK;
+        h.payload_len = plen;
+        if (send_all(fd, &h, sizeof(h)) != 0 || send_all(fd, payloads[i], plen) != 0 ||
+            recv_all(fd, &h, sizeof(h)) != 0 || h.payload_len >= sizeof(rb) ||
+            (h.payload_len > 0U && recv_all(fd, rb, h.payload_len) != 0) || h.status != 0) {
+            goto done;
+        }
+    }
+    memset(&h, 0, sizeof(h));
+    h.magic = DIJUN_IPC_MAGIC;
+    h.version = DIJUN_IPC_VERSION;
+    h.opcode = DIJUN_OP_STAGE_PKG_COMMIT;
+    h.payload_len = 0U;
+    if (send_all(fd, &h, sizeof(h)) == 0 && recv_all(fd, &h, sizeof(h)) == 0 &&
+        h.payload_len < resp_cap) {
+        if (status_out) *status_out = h.status;
+        if (h.payload_len == 0U || recv_all(fd, resp_out, h.payload_len) == 0) {
+            resp_out[h.payload_len] = '\0';
+            rc = 0;
+        }
+    }
+done:
+    close(fd);
+    return rc;
+}
+
+static int count_dir_entries_simple(const char *dir_path) {
+    DIR *d = opendir(dir_path);
+    if (!d) return -1;
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
 static int ipc_install(const char *sock_path, const char *req_path,
                        char *resp_out, size_t resp_cap, int32_t *status_out) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -312,16 +402,22 @@ int main(void) {
                   "  DATA=$(cat <&3)\n"
                   "  LEAK=$( [ -n \"$GUARD_FD\" ] && [ -e \"/proc/self/fd/$GUARD_FD\" ] && echo 1 || echo 0 )\n"
                   "  printf 'ARGV:%s|%s|REG:%s|LEAK:%s\\n' \"$1\" \"$2\" \"$DATA\" \"$LEAK\"\n"
+                  "  case \"$DATA\" in *FAIL_NOW*) exit 7;; esac\n"
                   "  exit 0\n"
                   "elif [ \"$1\" = \"--in-dir-fd\" ] && [ \"$2\" = \"3\" ]; then\n"
                   "  CNT=$(ls -1 /proc/self/fd/3 2>/dev/null | wc -l | tr -d ' ')\n"
                   "  LEAK=$( [ -n \"$GUARD_FD\" ] && [ -e \"/proc/self/fd/$GUARD_FD\" ] && echo 1 || echo 0 )\n"
                   "  printf 'ARGV:%s|%s|DIRCNT:%s|LEAK:%s\\n' \"$1\" \"$2\" \"$CNT\" \"$LEAK\"\n"
+                  "  if grep -q FAIL_NOW /proc/self/fd/3/* 2>/dev/null; then exit 7; fi\n"
                   "  exit 0\n"
                   "fi\n"
                   "printf 'BAD_ARGV:%s|%s\\n' \"$1\" \"$2\"\n"
                   "exit 9\n") == 0 &&
         chmod(mock_bin, 0755) == 0, "write mock installer");
+    char stage_root[128];
+    snprintf(stage_root, sizeof(stage_root), "%s/s", root);
+    CHK(mkdir(stage_root, 0755) == 0, "mkdir stage_root");
+    snprintf(cfg.pkg_stage_root, sizeof(cfg.pkg_stage_root), "%s", stage_root);
     snprintf(cfg.pkg_installer_bin, sizeof(cfg.pkg_installer_bin), "%s", mock_bin);
     cfg.idle_timeout_ms = 5000U;
     cfg.policy.allow_root_uid = 1;
@@ -354,6 +450,47 @@ int main(void) {
     CHK(ipc_install(sock_p, good_dir, resp, sizeof(resp), &st) == 0 && st == 0 &&
         strstr(resp, "ARGV:--in-dir-fd|3|DIRCNT:2|LEAK:0") != NULL,
         "IPC directory forwards pinned --in-dir-fd 3 with 2 entries and zero extra fd leak");
+
+    /* P0-D1: STAGE_PKG_COMMIT without hooks MUST pin fd & pass --in-fd 3 / --in-dir-fd 3 */
+    {
+        const char *one_names[1] = { "staged_one.hap" };
+        const char *one_data[1] = { "012345678901234567890123456789" };
+        resp[0] = '\0'; st = -1;
+        CHK(ipc_stage_commit(sock_p, "single", one_names, one_data, 1U, resp, sizeof(resp), &st) == 0 &&
+            st == 0 &&
+            strstr(resp, "ARGV:--in-fd|3|REG:012345678901234567890123456789|LEAK:0") != NULL &&
+            count_dir_entries_simple(stage_root) == 0,
+            "STAGE_PKG_COMMIT single file (no hook) forwards pinned --in-fd 3, LEAK:0, cleaned");
+
+        const char *multi_names[2] = { "entry.hap", "feat.hsp" };
+        const char *multi_data[2] = { "012345678901234567890123456789", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123" };
+        resp[0] = '\0'; st = -1;
+        CHK(ipc_stage_commit(sock_p, "indir", multi_names, multi_data, 2U, resp, sizeof(resp), &st) == 0 &&
+            st == 0 &&
+            strstr(resp, "ARGV:--in-dir-fd|3|DIRCNT:2|LEAK:0") != NULL &&
+            count_dir_entries_simple(stage_root) == 0,
+            "STAGE_PKG_COMMIT multi-module (no hook) forwards pinned --in-dir-fd 3, DIRCNT:2, LEAK:0, cleaned");
+
+        const char *one_indir_names[1] = { "solo.hap" };
+        const char *one_indir_data[1] = { "012345678901234567890123456789" };
+        resp[0] = '\0'; st = -1;
+        CHK(ipc_stage_commit(sock_p, "indir", one_indir_names, one_indir_data, 1U, resp, sizeof(resp), &st) == 0 &&
+            st == 0 &&
+            strstr(resp, "ARGV:--in-dir-fd|3|DIRCNT:1|LEAK:0") != NULL &&
+            count_dir_entries_simple(stage_root) == 0,
+            "STAGE_PKG_COMMIT 1-file mode=indir forwards pinned --in-dir-fd 3, DIRCNT:1, LEAK:0, cleaned");
+
+        const char *fail_names[1] = { "fail_one.hap" };
+        const char *fail_data[1] = { "FAIL_NOW_012345678901234567890" };
+        resp[0] = '\0'; st = 0;
+        CHK(ipc_stage_commit(sock_p, "single", fail_names, fail_data, 1U, resp, sizeof(resp), &st) == 0 &&
+            st != 0 && count_dir_entries_simple(stage_root) == 0,
+            "STAGE_PKG_COMMIT single failure cleans staging and returns error");
+        resp[0] = '\0'; st = -1;
+        CHK(ipc_stage_commit(sock_p, "indir", one_indir_names, one_indir_data, 1U, resp, sizeof(resp), &st) == 0 &&
+            st == 0 && count_dir_entries_simple(stage_root) == 0,
+            "STAGE_PKG_COMMIT releases stage_busy after failure so next session succeeds");
+    }
     if (guard_fd >= 0) {
         close(guard_fd);
         unsetenv("GUARD_FD");
