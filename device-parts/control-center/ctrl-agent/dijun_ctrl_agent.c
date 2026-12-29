@@ -136,6 +136,7 @@ void dijun_ctrl_cfg_defaults(dijun_ctrl_cfg_t *cfg) {
     snprintf(cfg->param_bin, sizeof(cfg->param_bin), "/system/bin/param");
     snprintf(cfg->boot_id_path, sizeof(cfg->boot_id_path), "%s", DIJUN_R4P10_BOOT_ID_PROC_PATH);
     snprintf(cfg->shared_hald8_color_dir, sizeof(cfg->shared_hald8_color_dir), "/dev/unix/socket/dijun");
+    snprintf(cfg->gpu_conf_mirror_dir, sizeof(cfg->gpu_conf_mirror_dir), "/dev/dijun_gpu_conf");
     snprintf(cfg->f2f3_overlay_dir, sizeof(cfg->f2f3_overlay_dir),
              "/vendor/etc/dijun/open_imaging/overlays");
     snprintf(cfg->anco_freezer_sock, sizeof(cfg->anco_freezer_sock),
@@ -7856,6 +7857,135 @@ static int five_stage_is_fas_baseline_text(const char *buf) {
     return (strcmp(mode, "stock") == 0 && strcmp(en, "0") == 0) ? 1 : 0;
 }
 
+static int open_optional_gpu_mirror_dir(const dijun_ctrl_cfg_t *cfg, int *out_dfd) {
+    *out_dfd = -1;
+    if (!cfg || !cfg->gpu_conf_mirror_dir[0]) return 0;
+    if (cfg->gpu_conf_mirror_dir[0] != '/' || strstr(cfg->gpu_conf_mirror_dir, "..") != NULL) return -EINVAL;
+    int mdfd = open(cfg->gpu_conf_mirror_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (mdfd < 0) return (errno == ENOENT) ? 0 : ((errno == ENOTDIR) ? -ELOOP : -errno);
+    *out_dfd = mdfd;
+    return 0;
+}
+
+static int five_stage_gpu_mirror_precheck(const dijun_ctrl_cfg_t *cfg) {
+    int mdfd = -1;
+    int rc = open_optional_gpu_mirror_dir(cfg, &mdfd);
+    if (rc != 0 || mdfd < 0) return rc;
+    struct stat st;
+    if (fstatat(mdfd, "gpu_engine.conf", &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        rc = S_ISREG(st.st_mode) ? 0 : -ELOOP;
+    } else if (errno != ENOENT) {
+        rc = -errno;
+    }
+    close(mdfd);
+    return rc;
+}
+
+static int five_stage_gpu_mirror_sync_from_vdfd(const dijun_ctrl_cfg_t *cfg, int vdfd) {
+    int mdfd = -1;
+    int rc = open_optional_gpu_mirror_dir(cfg, &mdfd);
+    if (rc != 0 || mdfd < 0) return rc;
+    struct stat st;
+    if (fstatat(mdfd, "gpu_engine.conf", &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(st.st_mode)) {
+        close(mdfd);
+        return -ELOOP;
+    }
+    uint8_t *raw = NULL;
+    size_t len = 0U;
+    int existed = 0;
+    if (vdfd >= 0) {
+        rc = five_stage_read_reg_at(vdfd, "gpu_engine.conf", &raw, &len, NULL, &existed,
+                                    DIJUN_5STAGE_MAX_CONF_BYTES);
+    }
+    if (rc == 0) {
+        if (existed) {
+            rc = five_stage_write_atomic_mode_at(mdfd, "gpu_engine.conf", raw, len, 0644U);
+        } else if (unlinkat(mdfd, "gpu_engine.conf", 0) != 0 && errno != ENOENT) {
+            rc = -errno;
+        } else {
+            (void)fsync(mdfd);
+        }
+    }
+    free(raw);
+    close(mdfd);
+    return rc;
+}
+
+int dijun_ctrl_sync_gpu_mirror(const dijun_ctrl_cfg_t *cfg) {
+    if (!cfg || !cfg->vendor_dir[0]) return -EINVAL;
+    int prc = five_stage_gpu_mirror_precheck(cfg);
+    if (prc != 0) return prc;
+    int vdfd = five_stage_open_vendor_dir(cfg);
+    if (vdfd == -ENOENT) {
+        return five_stage_gpu_mirror_sync_from_vdfd(cfg, -1);
+    }
+    if (vdfd < 0) return vdfd;
+    int rc = five_stage_gpu_mirror_sync_from_vdfd(cfg, vdfd);
+    close(vdfd);
+    return rc;
+}
+
+static int five_stage_gpu_mirror_matches_primary(const dijun_ctrl_cfg_t *cfg, int vdfd) {
+    int mdfd = -1;
+    if (open_optional_gpu_mirror_dir(cfg, &mdfd) != 0) return 0;
+    if (mdfd < 0) return 1;
+    uint8_t *praw = NULL, *mraw = NULL;
+    size_t plen = 0U, mlen = 0U;
+    mode_t mmode = 0644U;
+    int pex = 0, mex = 0;
+    int prc = five_stage_read_reg_at(vdfd, "gpu_engine.conf", &praw, &plen, NULL, &pex,
+                                     DIJUN_5STAGE_MAX_CONF_BYTES);
+    int mrc = five_stage_read_reg_at(mdfd, "gpu_engine.conf", &mraw, &mlen, &mmode, &mex,
+                                     DIJUN_5STAGE_MAX_CONF_BYTES);
+    close(mdfd);
+    int ok = 0;
+    if (prc == 0 && mrc == 0) {
+        if (!pex) {
+            ok = mex ? 0 : 1;
+        } else {
+            ok = (mex && (mmode & (S_IWOTH | S_ISUID | S_ISGID)) == 0U &&
+                  plen == mlen && (plen == 0U || memcmp(praw, mraw, plen) == 0)) ? 1 : 0;
+        }
+    }
+    free(praw);
+    free(mraw);
+    return ok;
+}
+
+static int five_stage_is_gpu_baseline_text(const char *buf) {
+    char def[32], af[16], tr[16], tmp[128];
+    return (five_stage_kv_get(buf, "default", def, sizeof(def)) && strcmp(def, "mali") == 0 &&
+            (!five_stage_kv_get(buf, "auto_fallback", af, sizeof(af)) || strcmp(af, "0") == 0) &&
+            (!five_stage_kv_get(buf, "trace", tr, sizeof(tr)) || strcmp(tr, "0") == 0) &&
+            !five_stage_kv_get(buf, "angle_proc", tmp, sizeof(tmp)) &&
+            !five_stage_kv_get(buf, "panvk_proc", tmp, sizeof(tmp)) &&
+            !five_stage_kv_get(buf, "mali_proc", tmp, sizeof(tmp)) &&
+            !five_stage_kv_get(buf, "fallback_proc", tmp, sizeof(tmp)) &&
+            !five_stage_kv_get(buf, "primary_proc", tmp, sizeof(tmp)) &&
+            !five_stage_kv_get(buf, "proc", tmp, sizeof(tmp))) ? 1 : 0;
+}
+
+static int five_stage_gpu_mirror_is_baseline(const dijun_ctrl_cfg_t *cfg) {
+    int mdfd = -1;
+    if (open_optional_gpu_mirror_dir(cfg, &mdfd) != 0) return 0;
+    if (mdfd < 0) return 1;
+    uint8_t *raw = NULL;
+    size_t len = 0U;
+    mode_t fmode = 0644U;
+    int existed = 0;
+    int rc = five_stage_read_reg_at(mdfd, "gpu_engine.conf", &raw, &len, &fmode, &existed,
+                                    DIJUN_5STAGE_MAX_CONF_BYTES);
+    close(mdfd);
+    if (rc != 0) return 0;
+    if (!existed) { free(raw); return 1; }
+    int ok = ((fmode & (S_IWOTH | S_ISUID | S_ISGID)) == 0U &&
+              (len == 0U || memchr(raw, '\0', len) == NULL))
+                 ? five_stage_is_gpu_baseline_text(raw ? (const char *)raw : "")
+                 : 0;
+    free(raw);
+    return ok;
+}
+
 static int five_stage_is_switch_baseline_at(int vdfd, int idx) {
     if (vdfd < 0 || idx < 0 || idx >= DIJUN_5STAGE_COUNT) return 0;
     uint8_t *raw = NULL;
@@ -7901,17 +8031,7 @@ static int five_stage_is_switch_baseline_at(int vdfd, int idx) {
                  ? 1 : 0;
         break;
     case 4: { /* gpu_dual */
-        char def[32], af[16], tr[16], tmp[128];
-        ok = (five_stage_kv_get(buf, "default", def, sizeof(def)) && strcmp(def, "mali") == 0 &&
-              (!five_stage_kv_get(buf, "auto_fallback", af, sizeof(af)) || strcmp(af, "0") == 0) &&
-              (!five_stage_kv_get(buf, "trace", tr, sizeof(tr)) || strcmp(tr, "0") == 0) &&
-              !five_stage_kv_get(buf, "angle_proc", tmp, sizeof(tmp)) &&
-              !five_stage_kv_get(buf, "panvk_proc", tmp, sizeof(tmp)) &&
-              !five_stage_kv_get(buf, "mali_proc", tmp, sizeof(tmp)) &&
-              !five_stage_kv_get(buf, "fallback_proc", tmp, sizeof(tmp)) &&
-              !five_stage_kv_get(buf, "primary_proc", tmp, sizeof(tmp)) &&
-              !five_stage_kv_get(buf, "proc", tmp, sizeof(tmp)))
-                 ? 1 : 0;
+        ok = five_stage_is_gpu_baseline_text(buf);
         break;
     }
     case 5: /* vpp (vpp_aie_dyn_hdr in vpu_engine.conf) */
@@ -8388,6 +8508,13 @@ int dijun_ctrl_get_5stage_state(const dijun_ctrl_cfg_t *cfg,
         if (s_rc == 0 && has_snap) g3_snapshot_mask |= t->bit;
 
         int is_base = five_stage_is_switch_baseline_at(vdfd, i);
+        int gpu_mirror_synced = 1;
+        if (i == 4) {
+            gpu_mirror_synced = five_stage_gpu_mirror_matches_primary(cfg, vdfd);
+            if (is_base && (!five_stage_gpu_mirror_is_baseline(cfg) || !gpu_mirror_synced)) {
+                is_base = 0;
+            }
+        }
         if (is_base) g3_baseline_mask |= t->bit;
 
         char mode_str[16];
@@ -8481,9 +8608,12 @@ int dijun_ctrl_get_5stage_state(const dijun_ctrl_cfg_t *cfg,
             json_esc_ctrl(rule, erule, sizeof(erule));
             snprintf(sw_json[i], sizeof(sw_json[i]),
                      "{\"exists\":%s,\"hasSnapshot\":%s,\"baseline\":%s,\"fileMode\":\"%s\","
+                     "\"mirrorSynced\":%s,"
                      "\"default\":\"%s\",\"autoFallback\":\"%s\",\"trace\":\"%s\",\"procRule\":\"%s\"}",
                      existed ? "true" : "false", has_snap ? "true" : "false",
-                     is_base ? "true" : "false", mode_str, edef, eaf, etr, erule);
+                     is_base ? "true" : "false", mode_str,
+                     gpu_mirror_synced ? "true" : "false",
+                     edef, eaf, etr, erule);
         } else {
             char aie[24] = "off", dyn_hdr[24] = "off";
             char eaie[32], edyn_hdr[32];
@@ -8902,10 +9032,20 @@ int dijun_ctrl_set_5stage_switch(const dijun_ctrl_cfg_t *cfg,
     }
 
     const five_stage_target_t *t = &kFiveStageTargets[idx];
+    if (idx == 4) {
+        int mrc = five_stage_gpu_mirror_precheck(cfg);
+        if (mrc != 0) {
+            close(vdfd);
+            if (err_out && err_cap) snprintf(err_out, err_cap, "gpu_engine.conf 镜像路径预检失败 (rc=%d)", mrc);
+            return mrc;
+        }
+    }
     if (gpu_force_baseline) {
         int unlinked = 0, forced = 0;
         int frc = five_stage_force_baseline_one_at(vdfd, idx, 1, &unlinked, &forced);
-        int is_base = (frc == 0) ? five_stage_is_switch_baseline_at(vdfd, idx) : 0;
+        if (frc == 0) frc = five_stage_gpu_mirror_sync_from_vdfd(cfg, vdfd);
+        int is_base = (frc == 0 && five_stage_is_switch_baseline_at(vdfd, idx) &&
+                       five_stage_gpu_mirror_is_baseline(cfg)) ? 1 : 0;
         close(vdfd);
         if (frc != 0) {
             if (err_out && err_cap) {
@@ -8982,8 +9122,8 @@ int dijun_ctrl_set_5stage_switch(const dijun_ctrl_cfg_t *cfg,
     size_t new_len = 0U;
     int mrc = five_stage_patch_kv_text(old_raw, old_len, patches, patch_cnt, drop_bare,
                                        &new_buf, &new_len);
-    free(old_raw);
     if (mrc != 0) {
+        free(old_raw);
         if (snap_created) (void)unlinkat(vdfd, t->snap_name, 0);
         close(vdfd);
         if (err_out && err_cap) {
@@ -8996,8 +9136,9 @@ int dijun_ctrl_set_5stage_switch(const dijun_ctrl_cfg_t *cfg,
 
     int wrc = five_stage_write_atomic_mode_at(vdfd, t->conf_name, new_buf, new_len,
                                               existed ? target_mode : 0644U);
-    free(new_buf);
     if (wrc != 0) {
+        free(old_raw);
+        free(new_buf);
         if (snap_created) (void)unlinkat(vdfd, t->snap_name, 0);
         close(vdfd);
         if (err_out && err_cap) {
@@ -9008,7 +9149,32 @@ int dijun_ctrl_set_5stage_switch(const dijun_ctrl_cfg_t *cfg,
         return wrc;
     }
 
+    if (idx == 4) {
+        int mwrc = five_stage_gpu_mirror_sync_from_vdfd(cfg, vdfd);
+        if (mwrc != 0) {
+            if (existed) {
+                (void)five_stage_write_atomic_mode_at(vdfd, t->conf_name,
+                                                      old_raw ? (const void *)old_raw : (const void *)"",
+                                                      old_len, target_mode);
+            } else {
+                (void)unlinkat(vdfd, t->conf_name, 0);
+                (void)fsync(vdfd);
+            }
+            if (snap_created) (void)unlinkat(vdfd, t->snap_name, 0);
+            free(old_raw);
+            free(new_buf);
+            close(vdfd);
+            if (err_out && err_cap) snprintf(err_out, err_cap, "同步 gpu_engine.conf 镜像失败，已回滚");
+            return mwrc;
+        }
+    }
+    free(old_raw);
+    free(new_buf);
+
     int is_base = five_stage_is_switch_baseline_at(vdfd, idx);
+    if (idx == 4 && is_base && !five_stage_gpu_mirror_is_baseline(cfg)) {
+        is_base = 0;
+    }
     close(vdfd);
 
     int n = snprintf(resp_json, resp_cap,
@@ -9114,9 +9280,13 @@ int dijun_ctrl_rollback_5stage(const dijun_ctrl_cfg_t *cfg,
     } else if (mode_all) {
         for (int i = 0; i < DIJUN_5STAGE_COUNT; ++i) {
             int r_flag = 0, u_flag = 0, f_flag = 0;
-            int rc = mode_force
+            int rc = (i == 4) ? five_stage_gpu_mirror_precheck(cfg) : 0;
+            if (rc == 0) {
+                rc = mode_force
                          ? five_stage_force_baseline_one_at(vdfd, i, 1, &u_flag, &f_flag)
                          : five_stage_rollback_one_at(vdfd, i, 1, &r_flag, &u_flag, &f_flag);
+            }
+            if (rc == 0 && i == 4) rc = five_stage_gpu_mirror_sync_from_vdfd(cfg, vdfd);
             if (rc != 0) {
                 if (first_err == 0) first_err = rc;
                 continue;
@@ -9126,9 +9296,12 @@ int dijun_ctrl_rollback_5stage(const dijun_ctrl_cfg_t *cfg,
             if (f_flag) forced_mask   |= kFiveStageTargets[i].bit;
 
             /* ROLLBACK_ALL guarantees safe stock/0/mali/off baseline even if initial file was dirty */
-            if (!mode_force && !five_stage_is_switch_baseline_at(vdfd, i)) {
+            if (!mode_force &&
+                (!five_stage_is_switch_baseline_at(vdfd, i) ||
+                 (i == 4 && !five_stage_gpu_mirror_is_baseline(cfg)))) {
                 int fu = 0, ff = 0;
                 int frc = five_stage_force_baseline_one_at(vdfd, i, 1, &fu, &ff);
+                if (frc == 0 && i == 4) frc = five_stage_gpu_mirror_sync_from_vdfd(cfg, vdfd);
                 if (frc != 0 && first_err == 0) first_err = frc;
                 if (fu) unlinked_mask |= kFiveStageTargets[i].bit;
                 if (ff) forced_mask   |= kFiveStageTargets[i].bit;
@@ -9136,9 +9309,13 @@ int dijun_ctrl_rollback_5stage(const dijun_ctrl_cfg_t *cfg,
         }
     } else {
         int r_flag = 0, u_flag = 0, f_flag = 0;
-        int rc = mode_force
+        int rc = (target_idx == 4) ? five_stage_gpu_mirror_precheck(cfg) : 0;
+        if (rc == 0) {
+            rc = mode_force
                      ? five_stage_force_baseline_one_at(vdfd, target_idx, 0, &u_flag, &f_flag)
                      : five_stage_rollback_one_at(vdfd, target_idx, 0, &r_flag, &u_flag, &f_flag);
+        }
+        if (rc == 0 && target_idx == 4) rc = five_stage_gpu_mirror_sync_from_vdfd(cfg, vdfd);
         if (rc != 0) first_err = rc;
         else {
             if (r_flag) restored_mask |= kFiveStageTargets[target_idx].bit;
@@ -9150,7 +9327,11 @@ int dijun_ctrl_rollback_5stage(const dijun_ctrl_cfg_t *cfg,
     uint32_t g3_baseline_mask = DIJUN_5STAGE_BIT_CB1_NSCALE | DIJUN_5STAGE_BIT_XPLAYER;
     uint32_t g3_snapshot_mask = 0U;
     for (int i = 0; i < DIJUN_5STAGE_COUNT; ++i) {
-        if (five_stage_is_switch_baseline_at(vdfd, i)) g3_baseline_mask |= kFiveStageTargets[i].bit;
+        int is_base = five_stage_is_switch_baseline_at(vdfd, i);
+        if (i == 4 && is_base && !five_stage_gpu_mirror_is_baseline(cfg)) {
+            is_base = 0;
+        }
+        if (is_base) g3_baseline_mask |= kFiveStageTargets[i].bit;
         int hs = 0;
         if (five_stage_load_snapshot_at(vdfd, i, &hs, NULL, NULL, NULL, NULL) == 0 && hs) {
             g3_snapshot_mask |= kFiveStageTargets[i].bit;
@@ -9715,9 +9896,60 @@ static int handle_stage_pkg_session(dijun_ctrl_server_t *srv, int cfd,
                 }
             }
 
+            int pinned_fd = -1;
+            int has_hook = (invoke_dir && srv->cfg.install_dir_hook) ||
+                           (!invoke_dir && srv->cfg.install_hook);
+            if (!has_hook) {
+                if (invoke_dir) {
+                    pinned_fd = openat(active_dfd, ".",
+                                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                    if (pinned_fd < 0) {
+                        int perr = errno ? -errno : -EIO;
+                        send_err_json_ctrl(cfd, h.opcode, perr, "锚定暂存目录句柄失败");
+                        goto stage_cleanup;
+                    }
+                    struct stat pst;
+                    if (fstat(pinned_fd, &pst) != 0) {
+                        int perr = errno ? -errno : -EIO;
+                        close(pinned_fd);
+                        send_err_json_ctrl(cfd, h.opcode, perr, "暂存目录句柄状态校验失败");
+                        goto stage_cleanup;
+                    }
+                    if (!S_ISDIR(pst.st_mode)) {
+                        close(pinned_fd);
+                        send_err_json_ctrl(cfd, h.opcode, -EINVAL, "暂存目录句柄校验失败");
+                        goto stage_cleanup;
+                    }
+                } else {
+                    pinned_fd = openat(active_dfd, staged_names[0],
+                                       O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                    if (pinned_fd < 0) {
+                        int perr = errno ? -errno : -EIO;
+                        send_err_json_ctrl(cfd, h.opcode, perr, "锚定暂存安装包句柄失败");
+                        goto stage_cleanup;
+                    }
+                    struct stat pst;
+                    if (fstat(pinned_fd, &pst) != 0) {
+                        int perr = errno ? -errno : -EIO;
+                        close(pinned_fd);
+                        send_err_json_ctrl(cfd, h.opcode, perr, "暂存安装包句柄状态校验失败");
+                        goto stage_cleanup;
+                    }
+                    if (!S_ISREG(pst.st_mode)) {
+                        close(pinned_fd);
+                        send_err_json_ctrl(cfd, h.opcode, -ELOOP, "暂存安装包句柄非常规文件");
+                        goto stage_cleanup;
+                    }
+                }
+            }
+
             char imsg[512] = "";
-            int irc = run_pkg_installer_bounded_ex(&srv->cfg, target_path, invoke_dir, -1,
+            int irc = run_pkg_installer_bounded_ex(&srv->cfg, target_path, invoke_dir, pinned_fd,
                                                    imsg, sizeof(imsg));
+            if (pinned_fd >= 0) {
+                close(pinned_fd);
+                pinned_fd = -1;
+            }
 
             /* Unconditional cleanup BEFORE replying so caller sees zero residual staged files */
             for (size_t i = 0U; i < files_opened; ++i) {

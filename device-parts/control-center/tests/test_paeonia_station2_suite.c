@@ -15,6 +15,10 @@
 
 #include "codesign_block.h"
 #include "pkg_direct_core.h"
+
+#ifdef DIJUN_PKG_DIRECT_UNIT_TEST
+extern void pkg_direct_test_set_root_open_errno(int err_no);
+#endif
 #include "sha256_p256.h"
 #include "zip_inflate_hap.h"
 
@@ -1141,6 +1145,139 @@ int main(void) {
             (void)unlink(src_sparse);
         }
     }
+
+#ifdef DIJUN_PKG_DIRECT_UNIT_TEST
+    /* ===== Test 9: P0-D1 open_dir_nofollow_walk anchor fallback when open("/") returns EACCES ===== */
+    {
+        mock_bm_ctx_t bm;
+        pkg_direct_cfg_t cfg;
+        pkg_direct_result_t res;
+        char err[512];
+        memset(&bm, 0, sizeof(bm));
+        snprintf(bm.cert_dir, sizeof(bm.cert_dir), "%s", cert_dir);
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.cert_dir = cert_dir;
+        cfg.work_root = work_dir;
+        cfg.signing_time_utc = "261223000000Z";
+        cfg.exec_hook = mock_bm_hook;
+        cfg.exec_user = &bm;
+
+        char anc_sub[448], anc_hap[512], anc_evil[448], anc_evil_sub[512], anc_evil_hap[560];
+        char anc_mid_lnk[448], anc_mid_target[512], anc_leaf_lnk[448], anc_work_lnk[448];
+        char anc_exact[448], anc_exact_hap[512];
+        snprintf(anc_sub, sizeof(anc_sub), "%s/anc_sub", work_dir);
+        snprintf(anc_hap, sizeof(anc_hap), "%s/entry.hap", anc_sub);
+        snprintf(anc_evil, sizeof(anc_evil), "%s_evil", work_dir);
+        snprintf(anc_evil_sub, sizeof(anc_evil_sub), "%s/sub", anc_evil);
+        snprintf(anc_evil_hap, sizeof(anc_evil_hap), "%s/entry.hap", anc_evil_sub);
+        snprintf(anc_mid_lnk, sizeof(anc_mid_lnk), "%s/anc_mid_lnk", work_dir);
+        snprintf(anc_mid_target, sizeof(anc_mid_target), "%s/anc_sub", anc_mid_lnk);
+        snprintf(anc_leaf_lnk, sizeof(anc_leaf_lnk), "%s/anc_leaf_lnk", work_dir);
+        snprintf(anc_work_lnk, sizeof(anc_work_lnk), "%s/work_lnk", root);
+        snprintf(anc_exact, sizeof(anc_exact), "%s/exact_work", root);
+        snprintf(anc_exact_hap, sizeof(anc_exact_hap), "%s/entry.hap", anc_exact);
+
+        CHK(mkdir(anc_sub, 0755) == 0 &&
+            build_module_zip(anc_hap, "com.paeonia.anchor", "app", "entry", "entry", 1, 0, 0) == 0,
+            "T9a build subdir inside anchor root");
+        CHK(mkdir(anc_evil, 0755) == 0 && mkdir(anc_evil_sub, 0755) == 0 &&
+            build_module_zip(anc_evil_hap, "com.paeonia.evil", "app", "entry", "entry", 1, 0, 0) == 0,
+            "T9b build prefix-collision sibling dir");
+        CHK(symlink(work_dir, anc_mid_lnk) == 0 &&
+            symlink(anc_sub, anc_leaf_lnk) == 0 &&
+            symlink(work_dir, anc_work_lnk) == 0,
+            "T9c create anchor symlink fixtures");
+        CHK(mkdir(anc_exact, 0755) == 0 &&
+            build_module_zip(anc_exact_hap, "com.paeonia.exact", "app", "entry", "entry", 1, 0, 0) == 0,
+            "T9d build exact anchor dir");
+
+        pkg_direct_test_set_root_open_errno(EACCES);
+
+        /* 9a: Positive strict child under anchor root */
+        memset(&bm, 0, sizeof(bm));
+        snprintf(bm.cert_dir, sizeof(bm.cert_dir), "%s", cert_dir);
+        err[0] = '\0';
+        CHK(pkg_direct_install_dir(&cfg, anc_sub, &res, err, sizeof(err)) == 0 &&
+            res.signed_modules == 1U && res.bm_invocations == 1U,
+            "T9a anchor fallback succeeds for strict child under work_root");
+
+        /* 9b: Positive exact match clean_dir == anchor_root */
+        pkg_direct_cfg_t exact_cfg = cfg;
+        exact_cfg.work_root = anc_exact;
+        memset(&bm, 0, sizeof(bm));
+        snprintf(bm.cert_dir, sizeof(bm.cert_dir), "%s", cert_dir);
+        err[0] = '\0';
+        CHK(pkg_direct_install_dir(&exact_cfg, anc_exact, &res, err, sizeof(err)) == 0 &&
+            res.signed_modules == 1U && res.bm_invocations == 1U,
+            "T9b anchor fallback succeeds when clean_dir equals anchor_root");
+
+        /* 9c: Negative prefix collision (<work_root>_evil/sub) */
+        memset(&bm, 0, sizeof(bm));
+        err[0] = '\0';
+        CHK(pkg_direct_install_dir(&cfg, anc_evil_sub, &res, err, sizeof(err)) != 0 &&
+            bm.count == 0U && strstr(err, "cannot anchor install directory walk") != NULL,
+            "T9c prefix collision <work_root>_evil rejected fail-closed");
+
+        /* 9d: Negative intermediate symlink & leaf symlink inside anchor root */
+        memset(&bm, 0, sizeof(bm));
+        err[0] = '\0';
+        CHK(pkg_direct_install_dir(&cfg, anc_mid_target, &res, err, sizeof(err)) != 0 &&
+            bm.count == 0U && strstr(err, "symlink") != NULL,
+            "T9d intermediate symlink under anchor root rejected");
+        memset(&bm, 0, sizeof(bm));
+        err[0] = '\0';
+        CHK(pkg_direct_install_dir(&cfg, anc_leaf_lnk, &res, err, sizeof(err)) != 0 &&
+            bm.count == 0U && strstr(err, "symlink") != NULL,
+            "T9d leaf symlink under anchor root rejected");
+
+        /* 9e: Negative symlinked anchor root itself */
+        pkg_direct_cfg_t sym_cfg = cfg;
+        sym_cfg.work_root = anc_work_lnk;
+        char anc_via_lnk[512];
+        snprintf(anc_via_lnk, sizeof(anc_via_lnk), "%s/anc_sub", anc_work_lnk);
+        memset(&bm, 0, sizeof(bm));
+        err[0] = '\0';
+        CHK(pkg_direct_install_dir(&sym_cfg, anc_via_lnk, &res, err, sizeof(err)) != 0 &&
+            bm.count == 0U && strstr(err, "symlink") != NULL,
+            "T9e symlinked anchor root rejected (strict child)");
+        memset(&bm, 0, sizeof(bm));
+        err[0] = '\0';
+        CHK(pkg_direct_install_dir(&sym_cfg, anc_work_lnk, &res, err, sizeof(err)) != 0 &&
+            bm.count == 0U && strstr(err, "symlink") != NULL,
+            "T9e symlinked anchor root rejected (exact match)");
+
+        /* 9f: Negative dot & dotdot segments and invalid anchor_root */
+        char anc_dot[512], anc_dotdot[512];
+        snprintf(anc_dot, sizeof(anc_dot), "%s/./anc_sub", work_dir);
+        snprintf(anc_dotdot, sizeof(anc_dotdot), "%s/../work/anc_sub", work_dir);
+        memset(&bm, 0, sizeof(bm));
+        CHK(pkg_direct_install_dir(&cfg, anc_dot, &res, err, sizeof(err)) != 0 && bm.count == 0U,
+            "T9f dot segment under anchor root rejected");
+        CHK(pkg_direct_install_dir(&cfg, anc_dotdot, &res, err, sizeof(err)) != 0 && bm.count == 0U,
+            "T9f dotdot segment under anchor root rejected");
+
+        pkg_direct_cfg_t bad_cfg = cfg;
+        bad_cfg.work_root = "/";
+        CHK(pkg_direct_install_dir(&bad_cfg, anc_sub, &res, err, sizeof(err)) != 0 && bm.count == 0U,
+            "T9f root '/' anchor rejected");
+        bad_cfg.work_root = "relative/work";
+        CHK(pkg_direct_install_dir(&bad_cfg, anc_sub, &res, err, sizeof(err)) != 0 && bm.count == 0U,
+            "T9f relative anchor rejected");
+        char bad_anc[512];
+        snprintf(bad_anc, sizeof(bad_anc), "%s/../work", work_dir);
+        bad_cfg.work_root = bad_anc;
+        CHK(pkg_direct_install_dir(&bad_cfg, anc_sub, &res, err, sizeof(err)) != 0 && bm.count == 0U,
+            "T9f dotdot anchor rejected");
+
+        pkg_direct_test_set_root_open_errno(0);
+        (void)unlink(anc_work_lnk);
+        (void)unlink(anc_leaf_lnk);
+        (void)unlink(anc_mid_lnk);
+        clean_tree(anc_sub);
+        clean_tree(anc_evil);
+        clean_tree(anc_exact);
+    }
+#endif
 
     x509_cert_info_free(&app_cert);
     x509_cert_info_free(&sub_ca);

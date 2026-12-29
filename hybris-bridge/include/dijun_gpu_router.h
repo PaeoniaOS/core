@@ -39,6 +39,10 @@ typedef struct dijun_router_decision {
 /* Default device paths (fallback & sentinels live under writable /data so ro EROFS /vendor works;
  * solidified /vendor/lib64 paths enable isolated_gpu sandboxes without /data/vendor to run Mali-G925) */
 #define DIJUN_GPU_CONF_DEFAULT               "/data/vendor/dijun/gpu_engine.conf"
+#define DIJUN_GPU_CONF_ISO_MIRROR            "/dev/dijun_gpu_conf/gpu_engine.conf"
+#ifdef DIJUN_ROUTER_ENABLE_TEST_MIRROR_ENV
+#define DIJUN_GPU_CONF_MIRROR_ENV            "DIJUN_GPU_CONF_MIRROR"
+#endif
 #define DIJUN_GPU_CONF_VENDOR                "/vendor/etc/dijun/gpu_engine.conf"
 #define DIJUN_GPU_AUTO_FALLBACK_LIST_DEFAULT "/data/vendor/dijun/gpu_auto_fallback.list"
 #define DIJUN_GPU_SENTINEL_DIR_DEFAULT       "/data/vendor/dijun/mali_hybris/sentinels"

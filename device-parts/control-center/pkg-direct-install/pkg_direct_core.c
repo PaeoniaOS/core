@@ -2535,7 +2535,116 @@ static int cmp_str_ptr(const void *a, const void *b) {
     return strcmp(sa, sb);
 }
 
-static int open_dir_nofollow_walk(const char *dir_path, char *err_buf, size_t err_cap) {
+#ifdef DIJUN_PKG_DIRECT_UNIT_TEST
+static int g_test_fail_root_open_errno = 0;
+static const char *g_test_stage_anchor_root = NULL;
+
+void pkg_direct_test_set_root_open_errno(int err_no) {
+    g_test_fail_root_open_errno = err_no;
+}
+
+void pkg_direct_test_set_stage_anchor_root(const char *stage_root) {
+    g_test_stage_anchor_root = stage_root;
+}
+#endif
+
+static int open_walk_root(const char *path, int flags) {
+#ifdef DIJUN_PKG_DIRECT_UNIT_TEST
+    if (g_test_fail_root_open_errno != 0 && strcmp(path, "/") == 0) {
+        errno = g_test_fail_root_open_errno;
+        return -1;
+    }
+#endif
+    return open(path, flags);
+}
+
+static int normalize_abs_no_dotdot(const char *path, char *out, size_t out_cap) {
+    if (!path || path[0] != '/' || !out || out_cap < 2U) return -1;
+    size_t len = strlen(path);
+    if (len >= out_cap) return -1;
+    size_t oi = 0U;
+    out[oi++] = '/';
+    const char *p = path + 1;
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != '/') p++;
+        size_t slen = (size_t)(p - start);
+        if (slen == 0U || slen > 255U) return -1;
+        if (slen == 1U && start[0] == '.') return -1;
+        if (slen == 2U && start[0] == '.' && start[1] == '.') return -1;
+        if (oi > 1U) {
+            if (oi + 1U >= out_cap) return -1;
+            out[oi++] = '/';
+        }
+        if (oi + slen >= out_cap) return -1;
+        memcpy(out + oi, start, slen);
+        oi += slen;
+    }
+    out[oi] = '\0';
+    return 0;
+}
+
+static int has_accessible_symlink_prefix(const char *abs_norm) {
+    char buf[PATH_MAX];
+    size_t len = strlen(abs_norm);
+    if (len < 2U || abs_norm[0] != '/' || len >= sizeof(buf)) return 0;
+    memcpy(buf, abs_norm, len + 1U);
+    for (size_t i = 1U; i < len; ++i) {
+        if (buf[i] != '/') continue;
+        buf[i] = '\0';
+        struct stat st;
+        if (lstat(buf, &st) == 0 && S_ISLNK(st.st_mode)) {
+            return 1;
+        }
+        buf[i] = '/';
+    }
+    return 0;
+}
+
+static int open_anchor_dir_nofollow(const char *anchor_norm, int exact_match,
+                                    char *err_buf, size_t err_cap) {
+    if (has_accessible_symlink_prefix(anchor_norm)) {
+        set_err(err_buf, err_cap, "install directory symlink (or parent symlink) rejected");
+        return -2;
+    }
+    int flags = exact_match
+                    ? (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                    : (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int afd = open(anchor_norm, flags);
+    int ae = errno;
+    if (afd < 0) {
+        if (ae == ENOTDIR) {
+            struct stat lst;
+            if (lstat(anchor_norm, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+                ae = ELOOP;
+            }
+        }
+        if (ae == ELOOP) {
+            set_err(err_buf, err_cap, "install directory symlink (or parent symlink) rejected");
+        } else if (ae == ENOTDIR) {
+            set_err(err_buf, err_cap, "install directory must be a real directory (symlinks rejected)");
+        } else {
+            set_err(err_buf, err_cap, "cannot anchor install directory walk");
+        }
+        return -2;
+    }
+    struct stat ast;
+    if (fstat(afd, &ast) != 0 || !S_ISDIR(ast.st_mode)) {
+        close(afd);
+        set_err(err_buf, err_cap,
+                exact_match
+                    ? "install directory must be a real directory (symlinks rejected)"
+                    : "install directory symlink (or parent symlink) rejected");
+        return -2;
+    }
+    return afd;
+}
+
+static int open_dir_nofollow_walk(const char *dir_path,
+                                  const char *const *anchor_roots, size_t anchor_count,
+                                  char *err_buf, size_t err_cap) {
     if (!dir_path || !dir_path[0]) {
         set_err(err_buf, err_cap, "install directory path is empty");
         return -2;
@@ -2556,14 +2665,53 @@ static int open_dir_nofollow_walk(const char *dir_path, char *err_buf, size_t er
     }
 
     int is_abs = (clean_dir[0] == '/');
-    int cur_fd = open(is_abs ? "/" : ".",
-                      O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const char *p = is_abs ? (clean_dir + 1) : clean_dir;
+    char clean_norm[PATH_MAX];
+    int cur_fd = open_walk_root(is_abs ? "/" : ".",
+                                O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int saved_root_e = errno;
     if (cur_fd < 0) {
-        set_err(err_buf, err_cap, "cannot anchor install directory walk");
-        return -2;
+        if (is_abs && (saved_root_e == EACCES || saved_root_e == EPERM) &&
+            anchor_roots && anchor_count > 0U) {
+            if (normalize_abs_no_dotdot(clean_dir, clean_norm, sizeof(clean_norm)) != 0) {
+                set_err(err_buf, err_cap, "cannot anchor install directory walk");
+                return -2;
+            }
+            for (size_t i = 0U; i < anchor_count; ++i) {
+                const char *cand = anchor_roots[i];
+                if (!cand || !cand[0]) {
+                    continue;
+                }
+                char anchor_norm[PATH_MAX];
+                if (normalize_abs_no_dotdot(cand, anchor_norm, sizeof(anchor_norm)) != 0) {
+                    set_err(err_buf, err_cap, "cannot anchor install directory walk");
+                    return -2;
+                }
+                size_t alen = strlen(anchor_norm);
+                if (alen <= 1U) {
+                    set_err(err_buf, err_cap, "cannot anchor install directory walk");
+                    return -2;
+                }
+                if (strcmp(clean_norm, anchor_norm) == 0) {
+                    return open_anchor_dir_nofollow(anchor_norm, 1, err_buf, err_cap);
+                }
+                if (strncmp(clean_norm, anchor_norm, alen) == 0 &&
+                    clean_norm[alen] == '/') {
+                    cur_fd = open_anchor_dir_nofollow(anchor_norm, 0, err_buf, err_cap);
+                    if (cur_fd < 0) {
+                        return -2;
+                    }
+                    p = clean_norm + alen + 1;
+                    break;
+                }
+            }
+        }
+        if (cur_fd < 0) {
+            set_err(err_buf, err_cap, "cannot anchor install directory walk");
+            return -2;
+        }
     }
 
-    const char *p = is_abs ? (clean_dir + 1) : clean_dir;
     size_t seg_count = 0U;
     while (*p != '\0') {
         while (*p == '/') p++;
@@ -3080,7 +3228,19 @@ int pkg_direct_install_dir(const pkg_direct_cfg_t *cfg, const char *dir_path,
     }
     memset(out_res, 0, sizeof(*out_res));
     out_res->kind = PKG_KIND_HMOS_MULTI_APP;
-    int dfd = open_dir_nofollow_walk(dir_path, err_buf, err_cap);
+    const char *stage_anchor = "/data/service/el1/public/dijun_pkg_stage";
+#ifdef DIJUN_PKG_DIRECT_UNIT_TEST
+    if (g_test_stage_anchor_root && g_test_stage_anchor_root[0]) {
+        stage_anchor = g_test_stage_anchor_root;
+    }
+#endif
+    const char *anchor_roots[2];
+    size_t anchor_count = 0U;
+    if (cfg->work_root && cfg->work_root[0]) {
+        anchor_roots[anchor_count++] = cfg->work_root;
+    }
+    anchor_roots[anchor_count++] = stage_anchor;
+    int dfd = open_dir_nofollow_walk(dir_path, anchor_roots, anchor_count, err_buf, err_cap);
     if (dfd < 0) {
         return dfd;
     }

@@ -358,9 +358,153 @@ static int run_u2_vk_fallback_ab_and_afbc_in_child(const char *vk_dual,
     return 0;
 }
 
+static int run_mirror_conf_routing_in_child(const char *hybris_so) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        char tmp_tpl[] = "/tmp/dijun_b48_mirror_XXXXXX";
+        char *mdir = mkdtemp(tmp_tpl);
+        assert(mdir != NULL);
+        char mconf[512], mtarget[512];
+        snprintf(mconf, sizeof(mconf), "%s/gpu_engine.conf", mdir);
+        snprintf(mtarget, sizeof(mtarget), "%s/target.conf", mdir);
+
+        unsetenv("DIJUN_GPU_ENGINE");
+        unsetenv("DIJUN_GPU_FALLBACK_FLAG");
+        unsetenv("DIJUN_GPU_CONF");
+        setenv("DIJUN_GPU_CONF_MIRROR", mconf, 1);
+
+        void *hyb = dlopen(hybris_so, RTLD_NOW | RTLD_LOCAL);
+        assert(hyb != NULL);
+        typedef struct {
+            int configured_mode;
+            int selected_engine;
+            int auto_fallback_allowed;
+            int fallback_triggered;
+            char proc_name[128];
+            char reason[128];
+            char config_path[256];
+        } dec_t;
+        typedef void (*pfn_eval)(const char *, const char *, dec_t *);
+        pfn_eval fn_eval = (pfn_eval)dlsym(hyb, "dijun_router_eval");
+        assert(fn_eval != NULL);
+
+        /* Positive: mirror 0644 routes totemweather:gpu to ANGLE_PANVK (3), others stay Mali (1) */
+        const char *good = "default=mali\nauto_fallback=0\ntrace=1\nangle_proc=com.huawei.hmsapp.totemweather*\n";
+        FILE *fp = fopen(mconf, "wb");
+        assert(fp != NULL && fwrite(good, 1U, strlen(good), fp) == strlen(good));
+        fclose(fp);
+        assert(chmod(mconf, 0644) == 0);
+
+        dec_t d;
+        fn_eval(NULL, "com.huawei.hmsapp.totemweather:gpu", &d);
+        assert(d.selected_engine == 3 && d.auto_fallback_allowed == 0 && strcmp(d.config_path, mconf) == 0);
+        fn_eval(NULL, "com.other.app:gpu", &d);
+        assert(d.selected_engine == 1 && d.auto_fallback_allowed == 0);
+
+        /* Negative 1: world-writable 0666 rejected */
+        assert(chmod(mconf, 0666) == 0);
+        fn_eval(NULL, "com.huawei.hmsapp.totemweather:gpu", &d);
+        assert(d.selected_engine == 1 && d.auto_fallback_allowed == 0 && strcmp(d.reason, "conf_bad_mode") == 0);
+
+        /* Negative 2: oversized (> 65536 B) rejected */
+        assert(chmod(mconf, 0644) == 0);
+        size_t big_sz = 65600U;
+        char *big = (char *)malloc(big_sz);
+        assert(big != NULL);
+        memset(big, '#', big_sz);
+        memcpy(big, good, strlen(good));
+        fp = fopen(mconf, "wb");
+        assert(fp != NULL && fwrite(big, 1U, big_sz, fp) == big_sz);
+        fclose(fp);
+        free(big);
+        fn_eval(NULL, "com.huawei.hmsapp.totemweather:gpu", &d);
+        assert(d.selected_engine == 1 && d.auto_fallback_allowed == 0 && strcmp(d.reason, "conf_too_large") == 0);
+
+        /* Negative 3: illegal control character rejected */
+        const char bad_ctrl[] = "default=mali\nangle_proc=com.huawei.hmsapp.totemweather*\x07\n";
+        fp = fopen(mconf, "wb");
+        assert(fp != NULL && fwrite(bad_ctrl, 1U, sizeof(bad_ctrl) - 1U, fp) == sizeof(bad_ctrl) - 1U);
+        fclose(fp);
+        fn_eval(NULL, "com.huawei.hmsapp.totemweather:gpu", &d);
+        assert(d.selected_engine == 1 && d.auto_fallback_allowed == 0 && strcmp(d.reason, "conf_invalid_encoding") == 0);
+
+        /* Negative 4: symlink rejected */
+        assert(unlink(mconf) == 0);
+        fp = fopen(mtarget, "wb");
+        assert(fp != NULL && fwrite(good, 1U, strlen(good), fp) == strlen(good));
+        fclose(fp);
+        assert(chmod(mtarget, 0644) == 0);
+        assert(symlink(mtarget, mconf) == 0);
+        fn_eval(NULL, "com.huawei.hmsapp.totemweather:gpu", &d);
+        assert(d.selected_engine == 1 && d.auto_fallback_allowed == 0 && strcmp(d.config_path, mconf) != 0);
+
+        unlink(mconf);
+        unlink(mtarget);
+        rmdir(mdir);
+        dlclose(hyb);
+        _exit(0);
+    }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    return 0;
+}
+
+static int run_prod_mirror_env_ignored_in_child(const char *prod_hybris_so) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        char tmp_tpl[] = "/tmp/dijun_b48_prodenv_XXXXXX";
+        char *mdir = mkdtemp(tmp_tpl);
+        assert(mdir != NULL);
+        char mconf[512];
+        snprintf(mconf, sizeof(mconf), "%s/gpu_engine.conf", mdir);
+        const char *good = "default=mali\nauto_fallback=0\nangle_proc=com.huawei.hmsapp.totemweather*\n";
+        FILE *fp = fopen(mconf, "wb");
+        assert(fp != NULL && fwrite(good, 1U, strlen(good), fp) == strlen(good));
+        fclose(fp);
+        assert(chmod(mconf, 0644) == 0);
+
+        unsetenv("DIJUN_GPU_ENGINE");
+        unsetenv("DIJUN_GPU_FALLBACK_FLAG");
+        unsetenv("DIJUN_GPU_CONF");
+        setenv("DIJUN_GPU_CONF_MIRROR", mconf, 1);
+
+        void *hyb = dlopen(prod_hybris_so, RTLD_NOW | RTLD_LOCAL);
+        assert(hyb != NULL);
+        typedef struct {
+            int configured_mode;
+            int selected_engine;
+            int auto_fallback_allowed;
+            int fallback_triggered;
+            char proc_name[128];
+            char reason[128];
+            char config_path[256];
+        } dec_t;
+        typedef void (*pfn_eval)(const char *, const char *, dec_t *);
+        pfn_eval fn_eval = (pfn_eval)dlsym(hyb, "dijun_router_eval");
+        assert(fn_eval != NULL);
+
+        dec_t d;
+        fn_eval(NULL, "com.huawei.hmsapp.totemweather:gpu", &d);
+        /* Production build MUST completely ignore DIJUN_GPU_CONF_MIRROR */
+        assert(d.selected_engine == 1 && d.auto_fallback_allowed == 0 && strcmp(d.config_path, mconf) != 0);
+
+        unlink(mconf);
+        rmdir(mdir);
+        dlclose(hyb);
+        _exit(0);
+    }
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    assert(argc == 5 || argc == 6);
+    assert(argc >= 5 && argc <= 7);
     child_ctx_t c1 = { argv[1], argv[2], argv[3], argv[4], 0, 0, 0 };
     assert(run_isolated_case_in_child(&c1) == 0);
     printf("[OK] test_p3_isolated_gpu_passthrough_sandbox_fb (no /data/vendor -> /dev/dijun_gpu_fb EGL+GLESv2+VK 4-thread PASS)\n");
@@ -380,12 +524,16 @@ int main(int argc, char **argv) {
     assert(run_zero_byte_tier1_skip_in_child(argv[1], argv[2], argv[3], argv[4]) == 0);
     printf("[OK] test_bh13_zero_byte_tier1_fallback_skip (0-byte Tier-1 .so skipped cleanly to valid fallback, 0 SIGSEGV)\n");
 
-    if (argc == 6) {
+    if (argc >= 6) {
         assert(run_vendor_hybris_load_in_child(argv[1], argv[5], argv[4]) == 0);
         printf("[OK] test_w48_p1_isolated_gpu_vendor_hybris_load (no /data/vendor -> /vendor/lib64/mali_hybris PASS)\n");
+        assert(run_prod_mirror_env_ignored_in_child(argv[5]) == 0);
+        printf("[OK] test_b48_prod_mirror_env_ignored (prod build ignores DIJUN_GPU_CONF_MIRROR PASS)\n");
+        assert(run_mirror_conf_routing_in_child((argc >= 7) ? argv[6] : argv[5]) == 0);
+        printf("[OK] test_b48_isolated_gpu_mirror_conf_routing (mirror angle_proc + 0666/oversize/ctrl/symlink negatives PASS)\n");
     }
 
-    assert(run_u2_vk_fallback_ab_and_afbc_in_child(argv[3], argv[4], (argc == 6) ? argv[5] : NULL) == 0);
+    assert(run_u2_vk_fallback_ab_and_afbc_in_child(argv[3], argv[4], (argc >= 6) ? argv[5] : NULL) == 0);
     printf("[OK] test_u2_vk_fallback_path_nonroot_ab_and_afbc (DIJUN_VK_FALLBACK_PATH non-root A/B hybris-absent+present + default LINEAR vs DIJUN_PANVK_ALLOW_AFBC=1 PASS)\n");
 
     printf("TEST_P3_ISOLATED_GPU_PASSTHROUGH=PASS\n");

@@ -5,8 +5,18 @@ import {
   cancelAbilityRequest,
   prepareClaimedRequestForWindowRecreate,
   getInstallRequest,
+  updateInstallRequestStatus,
+  recordInstallExitMeta,
+  buildInstallExitResultFromRecord,
+  markInstallResultDispatched,
   inspectOrderedFiles,
-  inspectInstallUris
+  inspectInstallUris,
+  registerInstallAbilityContext,
+  unregisterInstallAbilityContext,
+  isTrustedSourceDisplayCaller,
+  sanitizeDisplayText,
+  resolvePositiveByteSize,
+  MAX_APP_NAME_LEN
 } from "../model/InstallUriBus";
 import type { InstallRequestRecord } from "../model/InstallUriBus";
 import {
@@ -288,9 +298,18 @@ export default class PackageDirectInstallAbility extends UIAbility {
       const uri = resolved.uri;
       if (this.destroyed || !uri || isCapabilityProbeUri(uri)) return undefined;
 
-      const callerBundle = typeof params["ohos.aafwk.param.callerBundleName"] === "string"
-        ? params["ohos.aafwk.param.callerBundleName"]
-        : (typeof params.source === "string" ? params.source : "");
+      const amsCallerBundle = typeof params["ohos.aafwk.param.callerBundleName"] === "string"
+        ? params["ohos.aafwk.param.callerBundleName"].trim()
+        : "";
+      const fallbackSource = typeof params.source === "string" ? params.source.trim() : "";
+      const effectiveSource = amsCallerBundle.length > 0
+        ? amsCallerBundle
+        : (fallbackSource.length > 0 ? fallbackSource : "external_want");
+      /* P1-1: Only accept caller-supplied sourceDisplayName from strict AMS-verified allowlist */
+      const trustedCaller = isTrustedSourceDisplayCaller(amsCallerBundle);
+      const rawSourceDisplayName = (trustedCaller && typeof params.sourceDisplayName === "string")
+        ? params.sourceDisplayName
+        : "";
       const orderedInfo = inspectOrderedFiles(params.orderedFiles);
       const cleanOrderedFiles = orderedInfo.items;
       /* For official ability.params.stream, preserve exact sender order so InstallSheet
@@ -309,15 +328,26 @@ export default class PackageDirectInstallAbility extends UIAbility {
       const installMode = typeof params.installMode === "string" ? params.installMode : "";
       const sharedHspFirst = params.sharedHspFirst === true;
       const modCount = cleanOrderedFiles.length > 0 ? cleanOrderedFiles.length : alignedUris.length;
-      let displayName = typeof params.displayName === "string"
-        ? params.displayName
-        : (typeof params.fileName === "string" ? params.fileName : "");
-      if (!displayName && isMultiModule && modCount > 0) {
-        displayName = versionName.length > 0
-          ? "多模块安装包 v" + versionName + " (" + String(modCount) + " 个模块)"
-          : "多模块安装包 (" + String(modCount) + " 个模块)";
-      }
-      const fileSize = typeof params.fileSize === "number" ? params.fileSize : 0;
+      const cleanDisplayName = typeof params.displayName === "string"
+        ? sanitizeDisplayText(params.displayName, MAX_APP_NAME_LEN)
+        : "";
+      const cleanAppName = typeof params.appName === "string"
+        ? sanitizeDisplayText(params.appName, MAX_APP_NAME_LEN)
+        : "";
+      const resolvedDisplayName = cleanDisplayName.length > 0 ? cleanDisplayName : cleanAppName;
+      const rawFileName = typeof params.fileName === "string" ? params.fileName.trim() : "";
+      const fallbackFileName = rawFileName.length > 0
+        ? rawFileName
+        : ((isMultiModule && modCount > 0)
+          ? (versionName.length > 0
+            ? "多模块安装包 v" + versionName + " (" + String(modCount) + " 个模块)"
+            : "多模块安装包 (" + String(modCount) + " 个模块)")
+          : resolvedDisplayName);
+      const fileSize = resolvePositiveByteSize(
+        params.fileSizeBytes,
+        params.totalSizeBytes,
+        params.fileSize
+      );
       const userId = typeof params.userId === "number" ? params.userId : 100;
 
       /* P1-19: Allocate an isolated requestId & per-Ability LocalStorage (NEVER shared AppStorage!)
@@ -327,8 +357,13 @@ export default class PackageDirectInstallAbility extends UIAbility {
       const rec = createInstallRequest({
         uri,
         uris: alignedUris,
-        fileName: displayName,
-        source: callerBundle || "external_want",
+        fileName: fallbackFileName,
+        appName: resolvedDisplayName,
+        displayName: resolvedDisplayName,
+        source: effectiveSource,
+        sourceDisplayName: rawSourceDisplayName,
+        trustedCaller,
+        appIconBase64: params.appIconBase64,
         fileSizeBytes: fileSize,
         userId,
         isMultiModule,
@@ -342,6 +377,11 @@ export default class PackageDirectInstallAbility extends UIAbility {
         orderedFilesOverflow: orderedInfo.overflow
       }, this.abilityInstanceId);
       this.bindRequest(rec.requestId);
+      if (resolved.streamConflict) {
+        recordInstallExitMeta(rec.requestId, -22, "STREAM_URI_CONFLICT");
+      } else if (resolved.urisOverflow || orderedInfo.overflow) {
+        recordInstallExitMeta(rec.requestId, -22, "MODULE_COUNT_OVERFLOW");
+      }
       return rec;
     } catch (_e) {
       return undefined;
@@ -383,6 +423,7 @@ export default class PackageDirectInstallAbility extends UIAbility {
 
   onCreate(want: any, _launchParam: any): void {
     /* Never clobber active SettingsMenuExtAbility hostEmbedded / session state! */
+    registerInstallAbilityContext(this.abilityInstanceId, (this as any).context);
     syncColorModeFromConfig((this as any).context ? (this as any).context.config : undefined);
     updateSafeArea(48, 16, 0, 0);
     this.captureWantRequest(want);
@@ -397,6 +438,7 @@ export default class PackageDirectInstallAbility extends UIAbility {
   }
 
   onNewWant(want: any, _launchParam: any): void {
+    registerInstallAbilityContext(this.abilityInstanceId, (this as any).context);
     this.captureWantRequest(want);
     if (this.mainWinRef) {
       this.updateAvoidArea(this.mainWinRef);
@@ -405,6 +447,7 @@ export default class PackageDirectInstallAbility extends UIAbility {
 
   onWindowStageCreate(windowStage: any): void {
     if (this.destroyed) return;
+    registerInstallAbilityContext(this.abilityInstanceId, (this as any).context);
     const loadGen = ++this.windowLoadGeneration;
     const rec = getInstallRequest(this.activeRequestId);
     const canBind = Boolean(
@@ -470,6 +513,55 @@ export default class PackageDirectInstallAbility extends UIAbility {
   }
 
   onBackPressed(): boolean {
+    const rec = getInstallRequest(this.activeRequestId);
+    if (rec && rec.status === "installing") {
+      return true;
+    }
+    const ctx = (this as any).context;
+    if (rec && !this.destroyed && ctx && typeof ctx.terminateSelfWithResult === "function") {
+      if (!markInstallResultDispatched(rec.requestId)) {
+        return true;
+      }
+      const exitRes = buildInstallExitResultFromRecord(rec);
+      if (exitRes.status === "cancelled") {
+        updateInstallRequestStatus(rec.requestId, "cancelled");
+      }
+      let started = false;
+      try {
+        const p = ctx.terminateSelfWithResult({
+          resultCode: exitRes.resultCode,
+          want: {
+            parameters: {
+              status: exitRes.status,
+              rc: exitRes.rc,
+              reason: exitRes.reason,
+              requestId: exitRes.requestId
+            }
+          }
+        });
+        started = true;
+        if (p && typeof p.catch === "function") {
+          p.catch(() => {
+            if (typeof ctx.terminateSelf === "function") {
+              try {
+                const fb = ctx.terminateSelf();
+                if (fb && typeof fb.catch === "function") fb.catch(() => {});
+              } catch (_eFb) {
+              }
+            }
+          });
+        }
+      } catch (_eRes) {
+        if (!started && typeof ctx.terminateSelf === "function") {
+          try {
+            const fb = ctx.terminateSelf();
+            if (fb && typeof fb.catch === "function") fb.catch(() => {});
+          } catch (_eFb2) {
+          }
+        }
+      }
+      return true;
+    }
     return false;
   }
 
@@ -482,6 +574,7 @@ export default class PackageDirectInstallAbility extends UIAbility {
     this.windowLoadGeneration += 1;
     this.detachAvoidListener();
     cancelAbilityRequest(this.activeRequestId, this.abilityInstanceId, true);
+    unregisterInstallAbilityContext(this.abilityInstanceId);
     this.bindRequest("");
   }
 }

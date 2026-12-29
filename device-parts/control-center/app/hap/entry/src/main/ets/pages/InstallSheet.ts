@@ -11,9 +11,16 @@ import {
   claimPendingRequest,
   releaseClaimedForWindowRecreate,
   beginInstallRequestSubmission,
-  updateInstallRequestStatus
+  updateInstallRequestStatus,
+  cancelAbilityRequest,
+  recordInstallExitMeta,
+  markInstallResultDispatched,
+  buildInstallExitResult,
+  classifyInstallFailure,
+  getInstallAbilityContext,
+  formatInstallMetaLine
 } from "../model/InstallUriBus";
-import type { InstallRequestRecord } from "../model/InstallUriBus";
+import type { InstallExitResult, InstallRequestRecord } from "../model/InstallUriBus";
 import {
   getSafeTopVp,
   getSafeBottomVp,
@@ -36,7 +43,6 @@ import {
   SYS_SYMBOL,
   wordBreakSafe,
   sanitizeUserMessage,
-  renderDivider,
   renderSymbolIcon
 } from "../model/NativeUiKit";
 
@@ -44,19 +50,21 @@ declare const ViewPU: any;
 declare const LocalStorage: any;
 declare const ObservedPropertySimplePU: any;
 declare const SubscriberManager: any;
+declare const Stack: any;
 declare const Column: any;
-declare const Row: any;
 declare const Scroll: any;
+declare const Image: any;
+declare const ImageFit: any;
 declare const Text: any;
 declare const Button: any;
 declare const ButtonType: any;
 declare const HorizontalAlign: any;
-declare const VerticalAlign: any;
 declare const Alignment: any;
 declare const FlexAlign: any;
 declare const FontWeight: any;
 declare const TextAlign: any;
 declare const TextOverflow: any;
+declare const Visibility: any;
 declare const BarState: any;
 declare const EdgeEffect: any;
 declare const registerNamedRoute: any;
@@ -166,14 +174,21 @@ export class InstallSheet extends ViewPU {
   /* P1-19: Immutable per-page request binding so concurrent opens NEVER hijack confirmation */
   private readonly boundRequestId: string;
   private readonly boundOwnerAbilityId: string;
+  private readonly storageOwnerAbilityId: string;
   private readonly boundHandoverGen: number;
   private readonly boundUri: string;
   private readonly boundFileName: string;
-  private readonly boundSource: string;
+  private readonly boundAppName: string;
+  private readonly boundSourceDisplayName: string;
+  private readonly boundIconUri: string;
+  private readonly boundMetaLine: string;
   private readonly boundIsMulti: boolean;
   private readonly boundModuleCount: number;
   private readonly hasValidRequest: boolean;
   private explicitlyCancelled: boolean = false;
+  private closing: boolean = false;
+  private lastFailureCode: number = -1;
+  private lastFailureReason: string = "";
   private safeAreaListener: ((topVp: number, botVp: number, leftVp: number, rightVp: number) => void) | undefined = undefined;
   private darkModeListener: ((dark: boolean) => void) | undefined = undefined;
   private __safeTopVp: any;
@@ -181,13 +196,17 @@ export class InstallSheet extends ViewPU {
   private __safeLeftVp: any;
   private __safeRightVp: any;
   private __darkMode: any;
-  private __requestIdLabel: any;
-  private __pkgSource: any;
-  private __pkgUri: any;
-  private __pkgName: any;
+  private __appName: any;
+  private __metaLine: any;
+  private __sourceLabel: any;
+  private __iconLoadFailed: any;
   private __busy: any;
+  private __completed: any;
+  private __installFailed: any;
   private __isError: any;
   private __statusMsg: any;
+  private __techDetail: any;
+  private __showTechDetail: any;
 
   constructor(parent: any, params: any, localStorage: any = undefined, elmtId: number = -1, extraInfo: any = undefined) {
     super(parent, localStorage, elmtId, extraInfo);
@@ -247,6 +266,7 @@ export class InstallSheet extends ViewPU {
     let boundRec: InstallRequestRecord | undefined = undefined;
     const explicit = params && typeof params.requestId === "string" ? params.requestId.trim() : undefined;
     let hasReqIdInStorage = false;
+    let storageOwner = "";
     if (selectedStorage) {
       let id: any = undefined;
       let owner: any = undefined;
@@ -260,6 +280,9 @@ export class InstallSheet extends ViewPU {
           : undefined;
       } catch (_eOwner) {
       }
+      if (typeof owner === "string") {
+        storageOwner = owner.trim();
+      }
       hasReqIdInStorage = (typeof id === "string" && id.trim().length > 0);
       if (typeof id === "string" && (explicit === undefined || explicit === id)) {
         boundRec = claimPendingRequest(id, typeof owner === "string" ? owner : undefined);
@@ -269,10 +292,10 @@ export class InstallSheet extends ViewPU {
     }
     this.boundRequestId = boundRec ? boundRec.requestId : "";
     this.boundOwnerAbilityId = boundRec ? boundRec.abilityInstanceId : "";
+    this.storageOwnerAbilityId = storageOwner;
     this.boundHandoverGen = boundRec ? boundRec.handoverGen : 0;
     this.boundUri = boundRec ? boundRec.uri : "";
     this.boundFileName = boundRec ? boundRec.fileName : extractFileName(this.boundUri);
-    this.boundSource = boundRec ? boundRec.source : "未知来源";
     this.boundIsMulti = Boolean(boundRec && boundRec.isMultiModule);
     const ordLen = (boundRec && Array.isArray(boundRec.orderedFiles)) ? boundRec.orderedFiles.length : 0;
     const uriLen = (boundRec && Array.isArray(boundRec.uris)) ? boundRec.uris.length : 0;
@@ -286,6 +309,19 @@ export class InstallSheet extends ViewPU {
       )
     );
     this.boundModuleCount = ordLen > 0 ? ordLen : uriLen;
+    this.boundAppName = boundRec
+      ? (boundRec.displayName || boundRec.appName || this.boundFileName)
+      : "未接收到安装包";
+    this.boundSourceDisplayName = boundRec ? (boundRec.sourceDisplayName || "未知来源") : "";
+    this.boundIconUri = boundRec ? (boundRec.appIconBase64 || "") : "";
+    this.boundMetaLine = boundRec
+      ? formatInstallMetaLine(
+          boundRec.versionName || "",
+          boundRec.fileSizeBytes || 0,
+          this.boundIsMulti,
+          this.boundModuleCount
+        )
+      : "";
     this.hasValidRequest = (
       this.boundRequestId.length > 0 &&
       this.boundUri.length > 0 &&
@@ -296,36 +332,49 @@ export class InstallSheet extends ViewPU {
       hilog.info(
         0xD148,
         "DeviceServices",
-        "InstallSheet bind src=%{public}s hasArg=%{public}d hasCtxLs=%{public}d hasSharedLs=%{public}d hasReqId=%{public}d bound=%{public}d multi=%{public}d",
+        "InstallSheet bind src=%{public}s hasArg=%{public}d hasCtxLs=%{public}d hasSharedLs=%{public}d hasReqId=%{public}d bound=%{public}d multi=%{public}d icon=%{public}d",
         selectedTag,
         localStorage ? 1 : 0,
         ctxSharedStorage ? 1 : 0,
         globalSharedStorage ? 1 : 0,
         hasReqIdInStorage ? 1 : 0,
         this.hasValidRequest ? 1 : 0,
-        this.boundIsMulti ? 1 : 0
+        this.boundIsMulti ? 1 : 0,
+        this.boundIconUri.length > 0 ? 1 : 0
       );
     } catch (_eLog) {
     }
 
-    this.__requestIdLabel = this.mkObs(this.boundRequestId.length > 0 ? this.boundRequestId : "未绑定请求");
-    this.__pkgSource = this.mkObs(this.boundSource);
-    this.__pkgUri = this.mkObs(this.boundUri.length > 0 ? this.boundUri : "未接收到安装包，请返回重试");
-    this.__pkgName = this.mkObs(this.boundFileName);
+    const initFailReason = hasPrecheckConflict
+      ? "STREAM_URI_CONFLICT"
+      : (hasPrecheckOverflow
+        ? "MODULE_COUNT_OVERFLOW"
+        : (this.hasValidRequest ? "" : "INVALID_REQUEST"));
+    if (!this.hasValidRequest) {
+      this.lastFailureCode = -22;
+      this.lastFailureReason = initFailReason;
+      if (this.boundRequestId.length > 0) {
+        recordInstallExitMeta(this.boundRequestId, -22, initFailReason);
+      }
+    }
+    this.__appName = this.mkObs(this.boundAppName);
+    this.__metaLine = this.mkObs(this.boundMetaLine);
+    this.__sourceLabel = this.mkObs(this.boundSourceDisplayName);
+    this.__iconLoadFailed = this.mkObs(false);
     this.__busy = this.mkObs(false);
+    this.__completed = this.mkObs(false);
+    this.__installFailed = this.mkObs(!this.hasValidRequest);
     this.__isError = this.mkObs(!this.hasValidRequest);
+    this.__showTechDetail = this.mkObs(false);
+    this.__techDetail = this.mkObs(
+      !this.hasValidRequest ? ("原因: " + initFailReason + "  返回值: -22") : ""
+    );
     this.__statusMsg = this.mkObs(
       hasPrecheckConflict
         ? "安装包主文件与授权列表不一致，已中止"
         : (hasPrecheckOverflow
           ? "单次安装模块数量超过上限，已中止"
-          : (this.hasValidRequest
-            ? (this.boundIsMulti
-              ? (this.boundModuleCount > 0
-                ? "检测到多模块安装包（共 " + String(this.boundModuleCount) + " 个模块），请核对来源后点击确认安装"
-                : "检测到多模块安装包，请核对来源后点击确认安装")
-              : "请核对来源与文件名后，点击下方按钮确认安装")
-            : "未接收到安装包，请返回重试"))
+          : (this.hasValidRequest ? "" : "未接收到安装包，请返回重试"))
     );
     this.safeAreaListener = (topVp: number, botVp: number, leftVp: number, rightVp: number) => {
       if (!this.disposed) {
@@ -392,15 +441,126 @@ export class InstallSheet extends ViewPU {
     this.aboutToBeDeletedInternal();
   }
 
+  private resolveAbilityContext(): any {
+    try {
+      if (typeof (this as any).getUIContext === "function") {
+        const uiCtx = (this as any).getUIContext();
+        if (uiCtx && typeof uiCtx.getHostContext === "function") {
+          const hostCtx = uiCtx.getHostContext();
+          if (hostCtx && (typeof hostCtx.terminateSelfWithResult === "function" ||
+                          typeof hostCtx.terminateSelf === "function")) {
+            return hostCtx;
+          }
+        }
+      }
+    } catch (_eCtx) {
+    }
+    const owner = this.boundOwnerAbilityId.length > 0
+      ? this.boundOwnerAbilityId
+      : this.storageOwnerAbilityId;
+    if (owner.length > 0) {
+      return getInstallAbilityContext(owner);
+    }
+    return undefined;
+  }
+
+  private buildExitResult(): InstallExitResult {
+    if (Boolean(this.__completed.get())) {
+      return buildInstallExitResult("installed", 0, "", this.boundRequestId);
+    }
+    if (Boolean(this.__installFailed.get())) {
+      return buildInstallExitResult(
+        "failed",
+        this.lastFailureCode,
+        this.lastFailureReason,
+        this.boundRequestId
+      );
+    }
+    return buildInstallExitResult("cancelled", -1, "", this.boundRequestId);
+  }
+
+  private invokeTerminateSelfFallback(ctx: any): void {
+    try {
+      if (ctx && typeof ctx.terminateSelf === "function") {
+        const p = ctx.terminateSelf();
+        if (p && typeof p.catch === "function") {
+          p.catch(() => {});
+        }
+      }
+    } catch (_eFb) {
+    }
+  }
+
+  private closeSheetWindow(): void {
+    if (this.closing) return;
+    const ctx = this.resolveAbilityContext();
+    if (!ctx) return;
+    const exitRes = this.buildExitResult();
+    if (typeof ctx.terminateSelfWithResult === "function") {
+      this.closing = true;
+      if (this.boundRequestId.length > 0 && !markInstallResultDispatched(this.boundRequestId)) {
+        return;
+      }
+      let started = false;
+      try {
+        const p = ctx.terminateSelfWithResult({
+          resultCode: exitRes.resultCode,
+          want: {
+            parameters: {
+              status: exitRes.status,
+              rc: exitRes.rc,
+              reason: exitRes.reason,
+              requestId: exitRes.requestId
+            }
+          }
+        });
+        started = true;
+        if (p && typeof p.catch === "function") {
+          p.catch(() => {
+            this.invokeTerminateSelfFallback(ctx);
+          });
+        }
+      } catch (_eClose) {
+        if (!started) {
+          this.invokeTerminateSelfFallback(ctx);
+        }
+      }
+      return;
+    }
+    if (typeof ctx.terminateSelf === "function") {
+      this.closing = true;
+      if (this.boundRequestId.length > 0) {
+        markInstallResultDispatched(this.boundRequestId);
+      }
+      this.invokeTerminateSelfFallback(ctx);
+    }
+  }
+
+  onBackPress(): boolean {
+    if (Boolean(this.__busy.get())) {
+      return true;
+    }
+    this.cancelInstall();
+    return this.closing;
+  }
+
   cancelInstall(): void {
     if (this.__busy.get()) return;
-    if (this.boundRequestId.length === 0) return;
-    this.explicitlyCancelled = true;
-    updateInstallRequestStatus(this.boundRequestId, "cancelled");
-    if (!this.disposed) {
-      this.__isError.set(false);
-      this.__statusMsg.set("已取消本次安装");
+    if (this.boundRequestId.length > 0 &&
+        !this.__completed.get() &&
+        !this.__installFailed.get()) {
+      this.explicitlyCancelled = true;
+      if (this.boundOwnerAbilityId.length > 0) {
+        cancelAbilityRequest(this.boundRequestId, this.boundOwnerAbilityId, true);
+      } else {
+        updateInstallRequestStatus(this.boundRequestId, "cancelled");
+      }
+      if (!this.disposed) {
+        this.__isError.set(false);
+        this.__statusMsg.set("已取消本次安装");
+      }
     }
+    this.closeSheetWindow();
   }
 
   rerender(): void {
@@ -415,8 +575,22 @@ export class InstallSheet extends ViewPU {
     return this.boundUri;
   }
 
+  getDisplayAppName(): string {
+    return this.boundAppName;
+  }
+
+  getDisplaySourceName(): string {
+    return this.boundSourceDisplayName;
+  }
+
+  getDisplayMetaLine(): string {
+    return this.boundMetaLine;
+  }
+
   isConfirmEnabled(): boolean {
-    return this.hasValidRequest && !Boolean(this.__busy.get());
+    return this.hasValidRequest &&
+      !Boolean(this.__busy.get()) &&
+      !Boolean(this.__installFailed.get());
   }
 
   private async runFdStagedInstallAsync(rec: InstallRequestRecord): Promise<InstallPackageResult> {
@@ -515,19 +689,44 @@ export class InstallSheet extends ViewPU {
 
   private confirmInstallAsync(): void {
     if (this.__busy.get()) return;
+    if (this.__completed.get()) {
+      this.closeSheetWindow();
+      return;
+    }
     /* P1-19: Atomically verify & lock single-submission state by boundRequestId. */
     const guard = beginInstallRequestSubmission(this.boundRequestId);
     if (!guard.ok || !guard.record || guard.record.uri.length === 0) {
+      if (this.boundRequestId.length > 0) {
+        if (guard.ok) {
+          /* Submission transitioned record to installing before empty-URI rejection; mark failed. */
+          updateInstallRequestStatus(this.boundRequestId, "failed", -22, "REQUEST_REJECTED");
+        } else if (guard.record && guard.record.status === "pending") {
+          recordInstallExitMeta(this.boundRequestId, -22, "REQUEST_REJECTED");
+        }
+      }
+      this.lastFailureCode = -22;
+      this.lastFailureReason = "REQUEST_REJECTED";
+      this.__installFailed.set(true);
       this.__isError.set(true);
+      this.__showTechDetail.set(false);
+      this.__techDetail.set("原因: REQUEST_REJECTED  返回值: -22");
       this.__statusMsg.set(sanitizeUserMessage(guard.reason || "", "未接收到安装包，请返回重试"));
       return;
     }
     const targetUri = guard.record.uri;
-    this.__pkgUri.set(targetUri);
-    this.__pkgName.set(guard.record.fileName || this.boundFileName);
+    const nextName = guard.record.displayName || guard.record.appName || this.boundAppName;
+    if (nextName.length > 0) {
+      this.__appName.set(nextName);
+    }
+    this.lastFailureCode = -1;
+    this.lastFailureReason = "";
     this.__busy.set(true);
+    this.__completed.set(false);
+    this.__installFailed.set(false);
     this.__isError.set(false);
-    this.__statusMsg.set("正在提交安装请求并校验文件，请稍候...");
+    this.__showTechDetail.set(false);
+    this.__techDetail.set("");
+    this.__statusMsg.set("正在安装，请稍候...");
 
     const p = shouldUseFdStagedInstall(guard.record)
       ? this.runFdStagedInstallAsync(guard.record)
@@ -536,60 +735,77 @@ export class InstallSheet extends ViewPU {
         : this.bridge.installPackageAsync(targetUri));
 
     p.then((res) => {
-      if (this.boundRequestId.length > 0) {
-        updateInstallRequestStatus(this.boundRequestId, res.ok ? "completed" : "failed");
+      if (res && res.ok) {
+        this.lastFailureCode = 0;
+        this.lastFailureReason = "";
+        if (this.boundRequestId.length > 0) {
+          updateInstallRequestStatus(this.boundRequestId, "completed", 0, "");
+        }
+        if (this.disposed) return;
+        this.__busy.set(false);
+        this.__completed.set(true);
+        this.__installFailed.set(false);
+        this.__isError.set(false);
+        this.__showTechDetail.set(false);
+        this.__techDetail.set("");
+        this.__statusMsg.set(sanitizeUserMessage(res.message || "", "安装完成"));
+      } else {
+        const resObj = res || { ok: false, code: -1, message: "" };
+        const rawCode = (typeof resObj.code === "number" && Number.isFinite(resObj.code) && resObj.code !== 0)
+          ? Math.trunc(resObj.code)
+          : -1;
+        const info = classifyInstallFailure(rawCode, resObj.message || "");
+        this.lastFailureCode = rawCode;
+        this.lastFailureReason = info.reasonCode;
+        if (this.boundRequestId.length > 0) {
+          updateInstallRequestStatus(this.boundRequestId, "failed", rawCode, info.reasonCode);
+        }
+        if (this.disposed) return;
+        this.__busy.set(false);
+        this.__completed.set(false);
+        this.__installFailed.set(true);
+        this.__isError.set(true);
+        this.__showTechDetail.set(false);
+        this.__techDetail.set(info.techDetail);
+        this.__statusMsg.set(info.userMessage);
       }
-      if (this.disposed) return;
-      this.__busy.set(false);
-      this.__isError.set(!res.ok);
-      this.__statusMsg.set(sanitizeUserMessage(res.message || "", res.ok ? "安装完成" : "安装未完成"));
-    }).catch(() => {
+    }).catch((err: any) => {
+      const rawCode = (err && typeof err.code === "number" && Number.isFinite(err.code) && err.code !== 0)
+        ? Math.trunc(err.code)
+        : -1;
+      const errMsg = typeof err === "string"
+        ? err
+        : (err && typeof err.message === "string" ? err.message : "");
+      const info = classifyInstallFailure(rawCode, errMsg);
+      this.lastFailureCode = rawCode;
+      this.lastFailureReason = info.reasonCode;
       if (this.boundRequestId.length > 0) {
-        updateInstallRequestStatus(this.boundRequestId, "failed");
+        updateInstallRequestStatus(this.boundRequestId, "failed", rawCode, info.reasonCode);
       }
       if (!this.disposed) {
         this.__busy.set(false);
+        this.__completed.set(false);
+        this.__installFailed.set(true);
         this.__isError.set(true);
-        this.__statusMsg.set("安装过程出现异常，已自动中止");
+        this.__showTechDetail.set(false);
+        this.__techDetail.set(info.techDetail);
+        this.__statusMsg.set(
+          info.reasonCode !== "INSTALL_FAILED"
+            ? info.userMessage
+            : "安装过程出现异常，已自动中止"
+        );
       }
     });
   }
 
-  private renderInfoItem(label: string, getVal: () => string, emphasize: boolean = false): void {
-    this.observeComponentCreation2(() => {
-      Column.create({ space: 4 });
-      Column.width("100%");
-      Column.padding({ left: 16, right: 16, top: 12, bottom: 12 });
-      Column.alignItems(HorizontalAlign.Start);
-    }, Column);
-
-    this.observeComponentCreation2(() => {
-      const th = getThemePalette(this.__darkMode.get());
-      Text.create(label);
-      Text.width("100%");
-      Text.fontSize(SUBTITLE_FP);
-      Text.maxFontScale(MAX_FONT_SCALE);
-      Text.fontColor(th.textSecondary);
-      Text.wordBreak(wordBreakSafe());
-    }, Text);
-    Text.pop();
-
-    this.observeComponentCreation2(() => {
-      const th = getThemePalette(this.__darkMode.get());
-      Text.create(getVal());
-      Text.width("100%");
-      Text.fontSize(emphasize ? TITLE_FP : SUBTITLE_FP);
-      Text.maxFontScale(MAX_FONT_SCALE);
-      Text.fontWeight(emphasize ? FontWeight.Medium : 400);
-      Text.fontColor(th.textPrimary);
-      Text.wordBreak(wordBreakSafe());
-    }, Text);
-    Text.pop();
-    Column.pop();
-  }
-
   initialRender(): void {
     const getDark = (): boolean => Boolean(this.__darkMode.get());
+    const visVisible = (typeof Visibility !== "undefined" && typeof Visibility.Visible === "number")
+      ? Visibility.Visible
+      : 0;
+    const visNone = (typeof Visibility !== "undefined" && typeof Visibility.None === "number")
+      ? Visibility.None
+      : 2;
 
     this.observeComponentCreation2(() => {
       const th = getThemePalette(getDark());
@@ -609,7 +825,7 @@ export class InstallSheet extends ViewPU {
         left: PAGE_PAD_H + this.__safeLeftVp.get(),
         right: PAGE_PAD_H + this.__safeRightVp.get(),
         top: this.__safeTopVp.get(),
-        bottom: 10
+        bottom: 12
       });
       Column.backgroundColor(th.pageBg);
       Column.border({ width: { bottom: DIVIDER_STROKE }, color: th.divider });
@@ -618,7 +834,7 @@ export class InstallSheet extends ViewPU {
 
     this.observeComponentCreation2(() => {
       const th = getThemePalette(getDark());
-      Text.create("应用安装确认");
+      Text.create("安装应用");
       Text.width("100%");
       Text.fontSize(20);
       Text.maxFontScale(MAX_FONT_SCALE);
@@ -641,147 +857,295 @@ export class InstallSheet extends ViewPU {
     }, Scroll);
 
     this.observeComponentCreation2(() => {
-      Column.create({ space: 12 });
+      Column.create({ space: 16 });
       Column.width("100%");
       Column.padding({
         left: PAGE_PAD_H + this.__safeLeftVp.get(),
         right: PAGE_PAD_H + this.__safeRightVp.get(),
-        top: 16,
+        top: 24,
         bottom: this.__safeBottomVp.get() + 24
       });
     }, Column);
 
-    /* Package Details Card */
-    this.observeComponentCreation2(() => {
-      const th = getThemePalette(getDark());
-      Column.create();
-      Column.width("100%");
-      Column.padding({ top: 4, bottom: 4 });
-      Column.backgroundColor(th.cardBg);
-      Column.borderRadius(CARD_RADIUS);
-      Column.clip(true);
-      Column.alignItems(HorizontalAlign.Start);
-    }, Column);
-
-    this.observeComponentCreation2(() => {
-      Row.create({ space: 12 });
-      Row.width("100%");
-      Row.padding({ left: 16, right: 16, top: 12, bottom: 12 });
-      Row.alignItems(VerticalAlign.Center);
-    }, Row);
-
-    this.observeComponentCreation2(() => {
-      const th = getThemePalette(getDark());
-      Column.create();
-      Column.flexShrink(0);
-      Column.width(40);
-      Column.height(40);
-      Column.backgroundColor(th.iconBlueBg);
-      Column.borderRadius(12);
-      Column.justifyContent(FlexAlign.Center);
-      Column.alignItems(HorizontalAlign.Center);
-    }, Column);
-    renderSymbolIcon(this, getDark, SYS_SYMBOL.arrow_down_circle, 22, (th) => th.iconBlueFg, 1.0);
-    Column.pop();
-
-    this.observeComponentCreation2(() => {
-      Column.create({ space: 2 });
-      Column.layoutWeight(1);
-      Column.flexShrink(1);
-      Column.alignItems(HorizontalAlign.Start);
-    }, Column);
-    this.observeComponentCreation2(() => {
-      const th = getThemePalette(getDark());
-      Text.create(String(this.__pkgName.get()));
-      Text.width("100%");
-      Text.fontSize(TITLE_FP);
-      Text.maxFontScale(MAX_FONT_SCALE);
-      Text.fontWeight(FontWeight.Medium);
-      Text.fontColor(th.textPrimary);
-      Text.wordBreak(wordBreakSafe());
-    }, Text);
-    Text.pop();
-    this.observeComponentCreation2(() => {
-      const th = getThemePalette(getDark());
-      Text.create("来源: " + String(this.__pkgSource.get()));
-      Text.width("100%");
-      Text.fontSize(SUBTITLE_FP);
-      Text.maxFontScale(MAX_FONT_SCALE);
-      Text.fontColor(th.textSecondary);
-      Text.wordBreak(wordBreakSafe());
-    }, Text);
-    Text.pop();
-    Column.pop();
-    Row.pop();
-
-    renderDivider(this, getDark, 16, 16);
-    this.renderInfoItem("请求编号", () => String(this.__requestIdLabel.get()));
-    renderDivider(this, getDark, 16, 16);
-    this.renderInfoItem("文件位置", () => String(this.__pkgUri.get()));
-    Column.pop();
-
-    /* Security Hint & Status Card */
+    /* Centered App Summary Card */
     this.observeComponentCreation2(() => {
       const th = getThemePalette(getDark());
       Column.create({ space: 8 });
       Column.width("100%");
-      Column.padding(16);
+      Column.padding({ left: 20, right: 20, top: 28, bottom: 24 });
       Column.backgroundColor(th.cardBg);
       Column.borderRadius(CARD_RADIUS);
-      Column.alignItems(HorizontalAlign.Start);
+      Column.clip(true);
+      Column.alignItems(HorizontalAlign.Center);
     }, Column);
+
+    /* App Icon Slot (64x64vp, radius 14vp) with strict data-URI fallback */
+    this.observeComponentCreation2(() => {
+      const th = getThemePalette(getDark());
+      const alignCenter = (typeof Alignment !== "undefined" && typeof Alignment.Center === "number")
+        ? Alignment.Center
+        : 4;
+      Stack.create({ alignContent: alignCenter });
+      Stack.width(64);
+      Stack.height(64);
+      Stack.borderRadius(14);
+      Stack.backgroundColor(th.iconBlueBg);
+      Stack.clip(true);
+      Stack.margin({ bottom: 8 });
+    }, Stack);
 
     this.observeComponentCreation2(() => {
       const th = getThemePalette(getDark());
-      Text.create("安全提示: 安装请求将由系统安装服务统一校验，若文件异常将自动拒绝安装。");
+      const showFallback = this.boundIconUri.length === 0 || Boolean(this.__iconLoadFailed.get());
+      Column.create();
+      Column.width(64);
+      Column.height(64);
+      Column.backgroundColor(th.iconBlueBg);
+      Column.borderRadius(14);
+      Column.justifyContent(FlexAlign.Center);
+      Column.alignItems(HorizontalAlign.Center);
+      if (typeof Column.visibility === "function") {
+        Column.visibility(showFallback ? visVisible : visNone);
+      }
+    }, Column);
+    renderSymbolIcon(this, getDark, SYS_SYMBOL.square_fill_grid_2x2, 30, (th) => th.iconBlueFg, 1.0);
+    Column.pop();
+
+    if (this.boundIconUri.length > 0) {
+      /* Toggle visibility on wrapper Column so Image.create() is never re-invoked on error fallback */
+      this.observeComponentCreation2(() => {
+        const showImg = !Boolean(this.__iconLoadFailed.get());
+        Column.create();
+        Column.width(64);
+        Column.height(64);
+        if (typeof Column.visibility === "function") {
+          Column.visibility(showImg ? visVisible : visNone);
+        }
+      }, Column);
+
+      /* Leaf Image component (strictly NO Image.pop() in .130 SP10 ArkUI) */
+      this.observeComponentCreation2(() => {
+        const fitCover = (typeof ImageFit !== "undefined" && typeof ImageFit.Cover === "number")
+          ? ImageFit.Cover
+          : 1;
+        Image.create(this.boundIconUri);
+        Image.width(64);
+        Image.height(64);
+        if (typeof Image.borderRadius === "function") {
+          Image.borderRadius(14);
+        }
+        if (typeof Image.objectFit === "function") {
+          Image.objectFit(fitCover);
+        }
+        if (typeof Image.draggable === "function") {
+          Image.draggable(false);
+        }
+        if (typeof Image.onError === "function") {
+          Image.onError(() => {
+            if (!this.disposed) {
+              this.__iconLoadFailed.set(true);
+            }
+          });
+        }
+      }, Image);
+      Column.pop();
+    }
+    Stack.pop();
+
+    this.observeComponentCreation2(() => {
+      const th = getThemePalette(getDark());
+      Text.create(String(this.__appName.get()));
       Text.width("100%");
-      Text.fontSize(SUBTITLE_FP);
+      Text.fontSize(18);
       Text.maxFontScale(MAX_FONT_SCALE);
-      Text.fontColor(th.warningText);
+      Text.fontWeight(FontWeight.Bold);
+      Text.fontColor(th.textPrimary);
+      Text.textAlign(TextAlign.Center);
+      Text.maxLines(2);
+      Text.textOverflow({ overflow: TextOverflow.Ellipsis });
       Text.wordBreak(wordBreakSafe());
     }, Text);
     Text.pop();
 
-    renderDivider(this, getDark, 0, 0);
-
     this.observeComponentCreation2(() => {
       const th = getThemePalette(getDark());
-      Text.create(String(this.__statusMsg.get()));
+      const meta = String(this.__metaLine.get() || "");
+      Text.create(meta);
       Text.width("100%");
       Text.fontSize(SUBTITLE_FP);
       Text.maxFontScale(MAX_FONT_SCALE);
-      Text.fontColor(this.__isError.get() ? th.dangerText : th.accent);
+      Text.fontColor(th.textSecondary);
+      Text.textAlign(TextAlign.Center);
+      Text.maxLines(2);
+      Text.textOverflow({ overflow: TextOverflow.Ellipsis });
       Text.wordBreak(wordBreakSafe());
+      if (typeof Text.visibility === "function") {
+        Text.visibility(meta.length > 0 ? visVisible : visNone);
+      }
+    }, Text);
+    Text.pop();
+
+    this.observeComponentCreation2(() => {
+      const th = getThemePalette(getDark());
+      const srcLabel = String(this.__sourceLabel.get() || "");
+      Text.create(srcLabel.length > 0 ? "来自 " + srcLabel : "");
+      Text.width("100%");
+      Text.fontSize(SUBTITLE_FP);
+      Text.maxFontScale(MAX_FONT_SCALE);
+      Text.fontColor(th.textSecondary);
+      Text.textAlign(TextAlign.Center);
+      Text.maxLines(1);
+      Text.textOverflow({ overflow: TextOverflow.Ellipsis });
+      Text.wordBreak(wordBreakSafe());
+      if (typeof Text.visibility === "function") {
+        Text.visibility(srcLabel.length > 0 ? visVisible : visNone);
+      }
     }, Text);
     Text.pop();
     Column.pop();
 
+    /* Status Strip (hidden while idle in confirmation state) */
+    this.observeComponentCreation2(() => {
+      const th = getThemePalette(getDark());
+      const msg = String(this.__statusMsg.get() || "");
+      const isErr = Boolean(this.__isError.get());
+      const done = Boolean(this.__completed.get());
+      Column.create();
+      Column.width("100%");
+      Column.padding({ left: 16, right: 16, top: 12, bottom: 12 });
+      Column.backgroundColor(isErr ? th.dangerBg : (done ? th.badgeSuccessBg : th.cardBg));
+      Column.borderRadius(CARD_RADIUS);
+      Column.alignItems(HorizontalAlign.Center);
+      if (typeof Column.visibility === "function") {
+        Column.visibility(msg.length > 0 ? visVisible : visNone);
+      }
+    }, Column);
+
+    this.observeComponentCreation2(() => {
+      const th = getThemePalette(getDark());
+      const msg = String(this.__statusMsg.get() || "");
+      const isErr = Boolean(this.__isError.get());
+      const done = Boolean(this.__completed.get());
+      Text.create(msg);
+      Text.width("100%");
+      Text.fontSize(SUBTITLE_FP);
+      Text.maxFontScale(MAX_FONT_SCALE);
+      Text.fontColor(isErr ? th.dangerText : (done ? th.badgeSuccessFg : th.accent));
+      Text.textAlign(TextAlign.Center);
+      Text.wordBreak(wordBreakSafe());
+    }, Text);
+    Text.pop();
+
+    /* Collapsible Technical Details (default collapsed on failure) */
+    this.observeComponentCreation2(() => {
+      const th = getThemePalette(getDark());
+      const isErr = Boolean(this.__isError.get());
+      const detail = String(this.__techDetail.get() || "");
+      const showToggle = isErr && detail.length > 0;
+      Button.createWithChild({ type: ButtonType.Normal, stateEffect: showToggle });
+      Button.enabled(showToggle);
+      Button.margin({ top: 8 });
+      Button.constraintSize({ minHeight: 36 });
+      Button.padding({ left: 12, right: 12, top: 6, bottom: 6 });
+      Button.backgroundColor(th.dangerBg);
+      Button.borderRadius(10);
+      if (typeof Button.visibility === "function") {
+        Button.visibility(showToggle ? visVisible : visNone);
+      }
+      Button.onClick(() => {
+        this.__showTechDetail.set(!Boolean(this.__showTechDetail.get()));
+      });
+    }, Button);
+    this.observeComponentCreation2(() => {
+      const th = getThemePalette(getDark());
+      const expanded = Boolean(this.__showTechDetail.get());
+      Text.create(expanded ? "收起技术详情" : "查看技术详情");
+      Text.fontSize(12);
+      Text.maxFontScale(MAX_FONT_SCALE);
+      Text.fontWeight(FontWeight.Medium);
+      Text.fontColor(th.dangerText);
+      Text.textAlign(TextAlign.Center);
+      Text.maxLines(1);
+    }, Text);
+    Text.pop();
+    Button.pop();
+
+    this.observeComponentCreation2(() => {
+      const th = getThemePalette(getDark());
+      const isErr = Boolean(this.__isError.get());
+      const detail = String(this.__techDetail.get() || "");
+      const expanded = Boolean(this.__showTechDetail.get());
+      const showBox = isErr && detail.length > 0 && expanded;
+      Column.create();
+      Column.width("100%");
+      Column.margin({ top: 8 });
+      Column.padding({ left: 12, right: 12, top: 10, bottom: 10 });
+      Column.backgroundColor(th.cardBg);
+      Column.borderRadius(12);
+      Column.alignItems(HorizontalAlign.Start);
+      if (typeof Column.visibility === "function") {
+        Column.visibility(showBox ? visVisible : visNone);
+      }
+    }, Column);
+    this.observeComponentCreation2(() => {
+      const th = getThemePalette(getDark());
+      const isErr = Boolean(this.__isError.get());
+      const detail = String(this.__techDetail.get() || "");
+      const expanded = Boolean(this.__showTechDetail.get());
+      const textStart = (typeof TextAlign !== "undefined" && typeof TextAlign.Start === "number")
+        ? TextAlign.Start
+        : 0;
+      Text.create(isErr && expanded ? detail : "");
+      Text.width("100%");
+      Text.fontSize(12);
+      Text.maxFontScale(MAX_FONT_SCALE);
+      Text.fontColor(th.textSecondary);
+      Text.textAlign(textStart);
+      Text.wordBreak(wordBreakSafe());
+    }, Text);
+    Text.pop();
+    Column.pop();
+    Column.pop();
+
     /* Action Buttons */
+    this.observeComponentCreation2(() => {
+      Column.create({ space: 10 });
+      Column.width("100%");
+    }, Column);
+
     this.observeComponentCreation2(() => {
       const th = getThemePalette(getDark());
       const busy = Boolean(this.__busy.get());
-      const canConfirm = this.hasValidRequest && !busy;
-      Button.createWithChild({ type: ButtonType.Normal, stateEffect: canConfirm });
-      Button.enabled(canConfirm);
+      const done = Boolean(this.__completed.get());
+      const failed = Boolean(this.__installFailed.get());
+      const showPrimary = done || (this.hasValidRequest && !failed);
+      const canClick = done || (this.hasValidRequest && !busy && !failed);
+      Button.createWithChild({ type: ButtonType.Normal, stateEffect: canClick });
+      Button.enabled(canClick);
       Button.width("100%");
       Button.constraintSize({ minHeight: 44 });
       Button.padding({ left: 16, right: 16, top: 10, bottom: 10 });
-      Button.backgroundColor(canConfirm ? th.accentSolidBg : th.disabledBg);
+      Button.backgroundColor(canClick ? th.accentSolidBg : th.disabledBg);
       Button.borderRadius(CARD_RADIUS);
+      if (typeof Button.visibility === "function") {
+        Button.visibility(showPrimary ? visVisible : visNone);
+      }
       Button.onClick(() => { this.confirmInstallAsync(); });
     }, Button);
     this.observeComponentCreation2(() => {
       const th = getThemePalette(getDark());
       const busy = Boolean(this.__busy.get());
-      const canConfirm = this.hasValidRequest && !busy;
-      Text.create(busy ? "正在提交校验..." : "确认执行校验与安装");
+      const done = Boolean(this.__completed.get());
+      const failed = Boolean(this.__installFailed.get());
+      const canClick = done || (this.hasValidRequest && !busy && !failed);
+      Text.create(done ? "完成" : (busy ? "正在安装..." : "安装"));
       Text.width("100%");
       Text.fontSize(TITLE_FP);
       Text.maxFontScale(MAX_FONT_SCALE);
       Text.fontWeight(FontWeight.Medium);
-      Text.fontColor(canConfirm ? "#FFFFFF" : th.disabledText);
+      Text.fontColor(canClick ? "#FFFFFF" : th.disabledText);
       Text.textAlign(TextAlign.Center);
-      Text.maxLines(2);
+      Text.maxLines(1);
       Text.textOverflow({ overflow: TextOverflow.Ellipsis });
     }, Text);
     Text.pop();
@@ -790,30 +1154,38 @@ export class InstallSheet extends ViewPU {
     this.observeComponentCreation2(() => {
       const th = getThemePalette(getDark());
       const busy = Boolean(this.__busy.get());
+      const done = Boolean(this.__completed.get());
       Button.createWithChild({ type: ButtonType.Normal, stateEffect: !busy });
+      Button.enabled(!busy);
       Button.width("100%");
       Button.constraintSize({ minHeight: 44 });
       Button.padding({ left: 16, right: 16, top: 10, bottom: 10 });
       Button.backgroundColor(busy ? th.disabledBg : th.neutralBtnBg);
       Button.borderRadius(CARD_RADIUS);
+      if (typeof Button.visibility === "function") {
+        Button.visibility(done ? visNone : visVisible);
+      }
       Button.onClick(() => { this.cancelInstall(); });
     }, Button);
     this.observeComponentCreation2(() => {
       const th = getThemePalette(getDark());
       const busy = Boolean(this.__busy.get());
-      Text.create("取消本次安装");
+      const failed = Boolean(this.__installFailed.get());
+      const showClose = failed || !this.hasValidRequest;
+      Text.create(showClose ? "关闭" : "取消");
       Text.width("100%");
       Text.fontSize(TITLE_FP);
       Text.maxFontScale(MAX_FONT_SCALE);
       Text.fontWeight(FontWeight.Medium);
       Text.fontColor(busy ? th.disabledText : th.textPrimary);
       Text.textAlign(TextAlign.Center);
-      Text.maxLines(2);
+      Text.maxLines(1);
       Text.textOverflow({ overflow: TextOverflow.Ellipsis });
     }, Text);
     Text.pop();
     Button.pop();
 
+    Column.pop();
     Column.pop();
     Scroll.pop();
     Column.pop();

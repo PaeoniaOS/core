@@ -6,7 +6,7 @@
 ;;   /vendor/bin/dijun_ddgr_cache_seed    u:object_r:dijun_ddgr_seed_exec:s0
 ;;
 ;; Required /data/*/shader_cache file_contexts (already present verbatim in .130
-;; system_file_contexts:434-438 & vendor_file_contexts:17-21, matching BKY-W20N):
+;; system_file_contexts:434-438 & vendor_file_contexts:17-21, matching stock reference baseline):
 ;;   /data/local/shader_cache(/.*)?                                 u:object_r:data_local_shadercache:s0
 ;;   /data/app/el1/public/shader_cache(/.*)?                        u:object_r:data_app_el1_shadercache:s0
 ;;   /data/app/el1/[0-9]+/shader_cache(/.*)?                        u:object_r:data_app_el1_shadercache:s0

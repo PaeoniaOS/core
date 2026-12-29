@@ -58,51 +58,97 @@
 ### 3.1 `libddgr.z.so::HisiInterface` (基址 `0x716178`, 45 槽) 全量审计表
 除去 3 项标准/OHOS 接口 (`+0x000 vkGetDeviceProcAddr`, `+0x068 vkGetBufferDeviceAddress`, `+0x098 vkGetMemoryNativeBufferOHOS`), 其余 **42 项** (`41` 个 `vk*HUAWEI` + `1` 个 `vkGetPerFrameLoad`) 全量核查结果如下 (另计 ICD 既有 `vkSetFrontWindowStatusHUAWEI`, 白名单总计 4 项 A 类, 其余 39 项严格 Fail-Closed 返回 `NULL`):
 
-| # | 偏移 | 符号名 | 加载函数 | 分类 | ICD 裁决 | 证据与原因 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 0 | (外部) | `vkSetFrontWindowStatusHUAWEI` | `render_service` 窗口状态通知 | **A 类** | **白名单 (既有)** | 无状态前后台提示, `return VK_SUCCESS` |
-| 1 | `+0x008` | `vkSetMemoryPoolSizeHUAWEI` | `HisiInterface::Init` | **A 类** | **白名单 (新增)** | `void (VkDevice, uint32_t)`, 纯内存池配额提示无状态无返回 |
-| 2 | `+0x010` | `vkCreateGraphicsPipelineTableHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 私有管线表对象创建, 有句柄生命周期 |
-| 3 | `+0x018` | `vkUpdateGraphicsPipelineTableHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 依赖私有管线表句柄 |
-| 4 | `+0x020` | `vkDestroyGraphicsPipelineTableHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 私有管线表句柄销毁 |
-| 5 | `+0x028` | `vkCreateDescriptorSetTableHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 私有描述符集表对象创建 |
-| 6 | `+0x030` | `vkUpdateDescriptorSetTableHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 依赖私有描述符集表句柄 |
-| 7 | `+0x038` | `vkDestroyDescriptorSetTableHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 私有描述符集表句柄销毁 |
-| 8 | `+0x040` | `vkCreateRenderNodeTreeHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 私有渲染节点树硬件卸载 |
-| 9 | `+0x048` | `vkDestroyRenderNodeTreeHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 私有渲染节点树销毁 |
-| 10 | `+0x050` | `vkMapRenderNodesHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 依赖私有渲染节点内存映射 |
-| 11 | `+0x058` | `vkUnmapRenderNodesHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 依赖私有渲染节点解除映射 |
-| 12 | `+0x060` | `vkCmdRenderTreesHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 私有命令缓冲树绘制 |
-| 13 | `+0x070` | `vkCmdDrawBlurImageHUAWEI` | `HisiInterface::Init` | D 类 (HPS) | 保持 `NULL` | HPS 硬件模糊绘制, 严禁伪造, 走 Mali `GEMESABlur` |
-| 14 | `+0x078` | `vkGetBlurImageSizeHUAWEI` | `HisiInterface::Init` | D 类 (HPS) | 保持 `NULL` | HPS 模糊缓冲尺寸查询, 严禁伪造 |
-| 15 | `+0x080` | `vkCreateSamplerMultiplaneConversionHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 私有 YUV 多平面采样转换对象 |
-| 16 | `+0x088` | `vkDestroySamplerMultiplaneConversionHUAWEI` | `HisiInterface::Init` | C 类 | 保持 `NULL` | 私有 YUV 多平面采样转换销毁 |
-| 17 | `+0x090` | `vkGetPerFrameLoad` | `HisiInterface::Init` | B 类 | 保持 `NULL` | 每帧硬件负载遥测, 不可造假数值 |
-| 18 | `+0x0a0` | `vkCmdSetOpaqueRegionHUAWEI` | `HisiInterface::Init` | **A 类** | **白名单 (新增)** | `void (VkCommandBuffer, uint32_t, const void *)`, 纯不透明区域遮挡提示 (`DDGRConfig::gEnableOpaqueRegion` 默认 0) |
-| 19 | `+0x0a8` | `vkCmdDrawImageEffectHUAWEI` | `HisiInterface::Init` | D 类 (HPS) | 保持 `NULL` | HPS 硬件特效绘制, 严禁伪造 |
-| 20 | `+0x0b0` | `vkGetDeviceFaultStatusHUAWEI` | `HisiInterface::Init` | **A 类** | **白名单 (新增)** | 反汇编 `0x1b4188`/`0x24f8a4`/`0x267158` 实证 24B 结构体, `uint8_t isFault @ +0x10`; 校验非空指针后置 0 返回 `VK_SUCCESS`, 真实故障仍经 Mali `VK_ERROR_DEVICE_LOST` 上报 |
-| 21 | `+0x0b8` | `vkQueryHpsEffectTypeHUAWEI` | `HisiInterface::Init` | D 类 (HPS) | 保持 `NULL` | HPS 能力探测入口, 必须返回 `NULL` 防止误入 HPS |
-| 22 | `+0x0e8` | `vkCmdBeginTaskHUAWEI` | `HisiInterface::Init` | B/C 类 | 保持 `NULL` | 绑定缺失的 `vkGetDeviceFaultInfoEXT` DFX 任务追踪 |
-| 23 | `+0x0f0` | `vkCmdEndTaskHUAWEI` | `HisiInterface::Init` | B/C 类 | 保持 `NULL` | 同上配对任务结束命令 |
-| 24 | `+0x0f8` | `vkCreateObjectGroupHUAWEI` | `InitMaleoonAPI` | D 类 | 保持 `NULL` | Maleoon DataGraph 对象组 |
-| 25 | `+0x100` | `vkDestroyObjectGroupHUAWEI` | `InitMaleoonAPI` | D 类 | 保持 `NULL` | Maleoon DataGraph 对象组销毁 |
-| 26 | `+0x108` | `vkCreateDataGraphHUAWEI` | `InitMaleoonAPI` | D 类 | 保持 `NULL` | Maleoon DataGraph 创建 |
-| 27 | `+0x110` | `vkDestroyDataGraphHUAWEI` | `InitMaleoonAPI` | D 类 | 保持 `NULL` | Maleoon DataGraph 销毁 |
-| 28 | `+0x118` | `vkCmdDispatchDataGraphHUAWEI` | `InitMaleoonAPI` | D 类 | 保持 `NULL` | Maleoon DataGraph 调度 |
-| 29 | `+0x120` | `vkUpdateObjectGroupHUAWEI` | `InitMaleoonAPI` | D 类 | 保持 `NULL` | Maleoon 对象组更新 |
-| 30 | `+0x128` | `vkCmdDispatchDataGraph2HUAWEI` | `InitMaleoonAPI` | D 类 | 保持 `NULL` | Maleoon DataGraph v2 调度 |
-| 31 | `+0x130` | `vkCreateClearObjectGroupHUAWEI` | `InitMaleoonAPI` | D 类 | 保持 `NULL` | Maleoon Clear 对象组 |
-| 32 | `+0x138` | `vkCreateHpsObjectGroupHUAWEI` | `InitMaleoonAPI` | D 类 (HPS) | 保持 `NULL` | Maleoon HPS 对象组 |
-| 33 | `+0x140` | `vkCreateResourceHeapHUAWEI` | `InitResourceHeapAPI` | C/D 类 | 保持 `NULL` | VQMA 私有资源堆, 必须保持 `NULL` 以走标准 VMA |
-| 34 | `+0x148` | `vkDestroyResourceHeapHUAWEI` | `InitResourceHeapAPI` | C/D 类 | 保持 `NULL` | VQMA 私有资源堆销毁 |
-| 35 | `+0x150` | `vkCreateImageFromHeapHUAWEI` | `InitResourceHeapAPI` | C/D 类 | 保持 `NULL` | VQMA 堆图像分配 |
-| 36 | `+0x158` | `vkCreateBufferFromHeapHUAWEI` | `InitResourceHeapAPI` | C/D 类 | 保持 `NULL` | VQMA 堆缓冲分配 |
-| 37 | `+0x160` | `vkMapBufferHUAWEI` | `InitResourceHeapAPI` | C/D 类 | 保持 `NULL` | VQMA 堆缓冲映射 |
-| 38 | `+0x168` | `vkUnMapBufferHUAWEI` | `InitResourceHeapAPI` | C/D 类 | 保持 `NULL` | VQMA 堆缓冲解映射 |
-| 39 | `+0x170` | `vkFlushMappedBufferHUAWEI` | `InitResourceHeapAPI` | C/D 类 | 保持 `NULL` | VQMA 堆缓冲刷新 |
-| 40 | `+0x178` | `vkInvalidateMappedBufferHUAWEI` | `InitResourceHeapAPI` | C/D 类 | 保持 `NULL` | VQMA 堆缓冲失效 |
-| 41 | `+0x180` | `vkDefragmentResourceHeapHUAWEI` | `InitResourceHeapAPI` | C/D 类 | 保持 `NULL` | VQMA 堆整理 |
-| 42 | `+0x188` | `vkResizeImageHUAWEI` | `InitResourceHeapAPI` | C/D 类 | 保持 `NULL` | VQMA 图像原位改尺寸 (`TryReuseImage` 仅在其非空时调用) |
+| # | 偏移 | 加载函数 |
+| :--- | :--- | :--- |
+| 0 | (外部) | render_service` 窗口状态通知 |
+| 1 | `+0x008` | `HisiInterface::Init` |
+| 2 | `+0x010` | `HisiInterface::Init` |
+| 3 | `+0x018` | `HisiInterface::Init` |
+| 4 | `+0x020` | `HisiInterface::Init` |
+| 5 | `+0x028` | `HisiInterface::Init` |
+| 6 | `+0x030` | `HisiInterface::Init` |
+| 7 | `+0x038` | `HisiInterface::Init` |
+| 8 | `+0x040` | `HisiInterface::Init` |
+| 9 | `+0x048` | `HisiInterface::Init` |
+| 10 | `+0x050` | `HisiInterface::Init` |
+| 11 | `+0x058` | `HisiInterface::Init` |
+| 12 | `+0x060` | `HisiInterface::Init` |
+| 13 | `+0x070` | `HisiInterface::Init` |
+| 14 | `+0x078` | `HisiInterface::Init` |
+| 15 | `+0x080` | `HisiInterface::Init` |
+| 16 | `+0x088` | `HisiInterface::Init` |
+| 17 | `+0x090` | `HisiInterface::Init` |
+| 18 | `+0x0a0` | `HisiInterface::Init` |
+| 19 | `+0x0a8` | `HisiInterface::Init` |
+| 20 | `+0x0b0` | `HisiInterface::Init` |
+| 21 | `+0x0b8` | `HisiInterface::Init` |
+| 22 | `+0x0e8` | `HisiInterface::Init` |
+| 23 | `+0x0f0` | `HisiInterface::Init` |
+| 24 | `+0x0f8` | `InitMaleoonAPI` |
+| 25 | `+0x100` | `InitMaleoonAPI` |
+| 26 | `+0x108` | `InitMaleoonAPI` |
+| 27 | `+0x110` | `InitMaleoonAPI` |
+| 28 | `+0x118` | `InitMaleoonAPI` |
+| 29 | `+0x120` | `InitMaleoonAPI` |
+| 30 | `+0x128` | `InitMaleoonAPI` |
+| 31 | `+0x130` | `InitMaleoonAPI` |
+| 32 | `+0x138` | `InitMaleoonAPI` |
+| 33 | `+0x140` | `InitResourceHeapAPI` |
+| 34 | `+0x148` | `InitResourceHeapAPI` |
+| 35 | `+0x150` | `InitResourceHeapAPI` |
+| 36 | `+0x158` | `InitResourceHeapAPI` |
+| 37 | `+0x160` | `InitResourceHeapAPI` |
+| 38 | `+0x168` | `InitResourceHeapAPI` |
+| 39 | `+0x170` | `InitResourceHeapAPI` |
+| 40 | `+0x178` | `InitResourceHeapAPI` |
+| 41 | `+0x180` | `InitResourceHeapAPI` |
+| 42 | `+0x188` | `InitResourceHeapAPI` |
+
+**Table Notes**
+
+- 0 (符号名: `vkSetFrontWindowStatusHUAWEI`; 加载函数: `render_service` 窗口状态通知; 分类: **A 类**; ICD 裁决: **白名单 (既有)**; 证据与原因: 无状态前后台提示, `return VK_SUCCESS`)
+- 1 (符号名: `vkSetMemoryPoolSizeHUAWEI`; 分类: **A 类**; ICD 裁决: **白名单 (新增)**; 证据与原因: `void (VkDevice, uint32_t)`, 纯内存池配额提示无状态无返回)
+- 2 (符号名: `vkCreateGraphicsPipelineTableHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 私有管线表对象创建, 有句柄生命周期)
+- 3 (符号名: `vkUpdateGraphicsPipelineTableHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 依赖私有管线表句柄)
+- 4 (符号名: `vkDestroyGraphicsPipelineTableHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 私有管线表句柄销毁)
+- 5 (符号名: `vkCreateDescriptorSetTableHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 私有描述符集表对象创建)
+- 6 (符号名: `vkUpdateDescriptorSetTableHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 依赖私有描述符集表句柄)
+- 7 (符号名: `vkDestroyDescriptorSetTableHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 私有描述符集表句柄销毁)
+- 8 (符号名: `vkCreateRenderNodeTreeHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 私有渲染节点树硬件卸载)
+- 9 (符号名: `vkDestroyRenderNodeTreeHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 私有渲染节点树销毁)
+- 10 (符号名: `vkMapRenderNodesHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 依赖私有渲染节点内存映射)
+- 11 (符号名: `vkUnmapRenderNodesHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 依赖私有渲染节点解除映射)
+- 12 (符号名: `vkCmdRenderTreesHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 私有命令缓冲树绘制)
+- 13 (符号名: `vkCmdDrawBlurImageHUAWEI`; 分类: D 类 (HPS); ICD 裁决: 保持 `NULL`; 证据与原因: HPS 硬件模糊绘制, 严禁伪造, 走 Mali `GEMESABlur`)
+- 14 (符号名: `vkGetBlurImageSizeHUAWEI`; 分类: D 类 (HPS); ICD 裁决: 保持 `NULL`; 证据与原因: HPS 模糊缓冲尺寸查询, 严禁伪造)
+- 15 (符号名: `vkCreateSamplerMultiplaneConversionHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 私有 YUV 多平面采样转换对象)
+- 16 (符号名: `vkDestroySamplerMultiplaneConversionHUAWEI`; 分类: C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 私有 YUV 多平面采样转换销毁)
+- 17 (符号名: `vkGetPerFrameLoad`; 分类: B 类; ICD 裁决: 保持 `NULL`; 证据与原因: 每帧硬件负载遥测, 不可造假数值)
+- 18 (符号名: `vkCmdSetOpaqueRegionHUAWEI`; 分类: **A 类**; ICD 裁决: **白名单 (新增)**; 证据与原因: `void (VkCommandBuffer, uint32_t, const void *)`, 纯不透明区域遮挡提示 (`DDGRConfig::gEnableOpaqueRegion` 默认 0))
+- 19 (符号名: `vkCmdDrawImageEffectHUAWEI`; 分类: D 类 (HPS); ICD 裁决: 保持 `NULL`; 证据与原因: HPS 硬件特效绘制, 严禁伪造)
+- 20 (符号名: `vkGetDeviceFaultStatusHUAWEI`; 分类: **A 类**; ICD 裁决: **白名单 (新增)**; 证据与原因: 反汇编 `0x1b4188`/`0x24f8a4`/`0x267158` 实证 24B 结构体, `uint8_t isFault @ +0x10`; 校验非空指针后置 0 返回 `VK_SUCCESS`, 真实故障仍经 Mali `VK_ERROR_DEVICE_LOST` 上报)
+- 21 (符号名: `vkQueryHpsEffectTypeHUAWEI`; 分类: D 类 (HPS); ICD 裁决: 保持 `NULL`; 证据与原因: HPS 能力探测入口, 必须返回 `NULL` 防止误入 HPS)
+- 22 (符号名: `vkCmdBeginTaskHUAWEI`; 分类: B/C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 绑定缺失的 `vkGetDeviceFaultInfoEXT` DFX 任务追踪)
+- 23 (符号名: `vkCmdEndTaskHUAWEI`; 分类: B/C 类; ICD 裁决: 保持 `NULL`; 证据与原因: 同上配对任务结束命令)
+- 24 (符号名: `vkCreateObjectGroupHUAWEI`; 分类: D 类; ICD 裁决: 保持 `NULL`; 证据与原因: Maleoon DataGraph 对象组)
+- 25 (符号名: `vkDestroyObjectGroupHUAWEI`; 分类: D 类; ICD 裁决: 保持 `NULL`; 证据与原因: Maleoon DataGraph 对象组销毁)
+- 26 (符号名: `vkCreateDataGraphHUAWEI`; 分类: D 类; ICD 裁决: 保持 `NULL`; 证据与原因: Maleoon DataGraph 创建)
+- 27 (符号名: `vkDestroyDataGraphHUAWEI`; 分类: D 类; ICD 裁决: 保持 `NULL`; 证据与原因: Maleoon DataGraph 销毁)
+- 28 (符号名: `vkCmdDispatchDataGraphHUAWEI`; 分类: D 类; ICD 裁决: 保持 `NULL`; 证据与原因: Maleoon DataGraph 调度)
+- 29 (符号名: `vkUpdateObjectGroupHUAWEI`; 分类: D 类; ICD 裁决: 保持 `NULL`; 证据与原因: Maleoon 对象组更新)
+- 30 (符号名: `vkCmdDispatchDataGraph2HUAWEI`; 分类: D 类; ICD 裁决: 保持 `NULL`; 证据与原因: Maleoon DataGraph v2 调度)
+- 31 (符号名: `vkCreateClearObjectGroupHUAWEI`; 分类: D 类; ICD 裁决: 保持 `NULL`; 证据与原因: Maleoon Clear 对象组)
+- 32 (符号名: `vkCreateHpsObjectGroupHUAWEI`; 分类: D 类 (HPS); ICD 裁决: 保持 `NULL`; 证据与原因: Maleoon HPS 对象组)
+- 33 (符号名: `vkCreateResourceHeapHUAWEI`; 分类: C/D 类; ICD 裁决: 保持 `NULL`; 证据与原因: VQMA 私有资源堆, 必须保持 `NULL` 以走标准 VMA)
+- 34 (符号名: `vkDestroyResourceHeapHUAWEI`; 分类: C/D 类; ICD 裁决: 保持 `NULL`; 证据与原因: VQMA 私有资源堆销毁)
+- 35 (符号名: `vkCreateImageFromHeapHUAWEI`; 分类: C/D 类; ICD 裁决: 保持 `NULL`; 证据与原因: VQMA 堆图像分配)
+- 36 (符号名: `vkCreateBufferFromHeapHUAWEI`; 分类: C/D 类; ICD 裁决: 保持 `NULL`; 证据与原因: VQMA 堆缓冲分配)
+- 37 (符号名: `vkMapBufferHUAWEI`; 分类: C/D 类; ICD 裁决: 保持 `NULL`; 证据与原因: VQMA 堆缓冲映射)
+- 38 (符号名: `vkUnMapBufferHUAWEI`; 分类: C/D 类; ICD 裁决: 保持 `NULL`; 证据与原因: VQMA 堆缓冲解映射)
+- 39 (符号名: `vkFlushMappedBufferHUAWEI`; 分类: C/D 类; ICD 裁决: 保持 `NULL`; 证据与原因: VQMA 堆缓冲刷新)
+- 40 (符号名: `vkInvalidateMappedBufferHUAWEI`; 分类: C/D 类; ICD 裁决: 保持 `NULL`; 证据与原因: VQMA 堆缓冲失效)
+- 41 (符号名: `vkDefragmentResourceHeapHUAWEI`; 分类: C/D 类; ICD 裁决: 保持 `NULL`; 证据与原因: VQMA 堆整理)
+- 42 (符号名: `vkResizeImageHUAWEI`; 分类: C/D 类; ICD 裁决: 保持 `NULL`; 证据与原因: VQMA 图像原位改尺寸 (`TryReuseImage` 仅在其非空时调用))
 
 ### 3.2 `TryReuseImage` 452 次与 `mali-hybris-loader` 真实泄漏核查与修复
 - `TryReuseImage` (`libddgr.z.so:0x1d1470`) 经反汇编实证: 当 `vkResizeImageHUAWEI == NULL` (标准 VMA 路径) 时直接返回 `-11` (`VK_ERROR_FORMAT_NOT_SUPPORTED` 语义的内部未支持码), 不修改任何对象且由标准 `shared_ptr` / VMA 正常析构, **不是内存泄漏**。

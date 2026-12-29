@@ -187,6 +187,7 @@ typedef struct {
     uint32_t                   stage_io_timeout_ms;                   /* Default 0 => 30000 ms per frame */
     dijun_ctrl_install_hook_fn install_dir_hook;                      /* Optional test hook for --in-dir <stage_dir> */
     void                      *install_dir_hook_ctx;
+    char                       gpu_conf_mirror_dir[256];              /* Default "/dev/dijun_gpu_conf" (isolated_gpu RO mirror) */
 } dijun_ctrl_cfg_t;
 
 typedef struct {
@@ -396,6 +397,7 @@ int  dijun_ctrl_rollback_5stage(const dijun_ctrl_cfg_t *cfg,
                                 const char *req_payload,
                                 char *resp_json, size_t resp_cap,
                                 char *err_out, size_t err_cap);
+int  dijun_ctrl_sync_gpu_mirror(const dijun_ctrl_cfg_t *cfg);
 
 /* Standalone AF_UNIX SOCK_STREAM bind using umask (ZERO chmod/fchmod). */
 int dijun_ctrl_bind_unix_socket(const char *sock_path, mode_t mode);

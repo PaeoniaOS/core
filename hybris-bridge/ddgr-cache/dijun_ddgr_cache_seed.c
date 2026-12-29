@@ -4,8 +4,8 @@
  * dijun_ddgr_cache_seed.c - Native C11 idempotent DDGR runtime cache directory
  * initializer, legacy 32-byte placeholder pruner, and empty PipelineCache creator.
  *
- * Verified against HarmonyOS 7.0.0.130 SP10 libddgr.z.so & BKY-W20N 7.0.0.111 SP16:
- *   1. BKY-W20N stock /chip_prod/etc/graphic/ has NO 32-byte ddgr_* placeholder files
+ * Verified against HarmonyOS 7.0.0.130 SP10 libddgr.z.so & stock reference baseline:
+ *   1. stock reference baseline stock /chip_prod/etc/graphic/ has NO 32-byte ddgr_* placeholder files
  *      (it uses super_cache/ SUC$ native driver blobs). Synthesizing 32-byte empty
  *      DDGRK2HS/DDGRH2SS headers in /chip_prod/etc/graphic/ or runtime dir violates
  *      Stage 1E anti-fabrication rules; --preset is now fail-closed (exit 2).
@@ -381,7 +381,7 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--preset") == 0) {
             fprintf(stderr,
                     "dijun_ddgr_cache_seed: --preset is disabled: 32-byte ddgr_* "
-                    "placeholder headers are forbidden (Stage 1E / BKY-W20N parity)\n");
+                    "placeholder headers are forbidden (Stage 1E / stock reference baseline parity)\n");
             return 2;
         } else if (strcmp(argv[i], "--verify") == 0) {
             verify_only = 1;

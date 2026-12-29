@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #include "dijun_gpu_router.h"
+#include "dijun_mali_trace.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -148,7 +151,42 @@ extern void dijun_vk_test_bind_mock_backend(
 
 static int g_mock_panvk_has_rtuv2 = 1;
 static int g_mock_panvk_create_dev_calls = 0;
+#ifndef DIJUN_G2_NO_HILOG_MOCK
 static int g_mock_mali_create_dev_calls = 0;
+#endif
+static VkResult g_mock_panvk_create_dev_rc = VK_SUCCESS;
+
+#ifndef DIJUN_G2_NO_HILOG_MOCK
+static pthread_mutex_t g_hilog_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_hilog_calls = 0;
+static int g_hilog_last_type = -1;
+static int g_hilog_last_level = -1;
+static unsigned int g_hilog_last_domain = 0U;
+static char g_hilog_last_tag[64];
+static char g_hilog_last_msg[512];
+
+int HiLogPrint(int type, int level, unsigned int domain, const char *tag, const char *fmt, ...) {
+    char tmp[512];
+    va_list ap;
+    va_start(ap, fmt);
+    if (fmt && strcmp(fmt, "%{public}s") == 0) {
+        const char *s = va_arg(ap, const char *);
+        snprintf(tmp, sizeof(tmp), "%s", s ? s : "");
+    } else {
+        vsnprintf(tmp, sizeof(tmp), fmt ? fmt : "", ap);
+    }
+    va_end(ap);
+    pthread_mutex_lock(&g_hilog_mu);
+    g_hilog_calls++;
+    g_hilog_last_type = type;
+    g_hilog_last_level = level;
+    g_hilog_last_domain = domain;
+    snprintf(g_hilog_last_tag, sizeof(g_hilog_last_tag), "%s", tag ? tag : "");
+    snprintf(g_hilog_last_msg, sizeof(g_hilog_last_msg), "%s", tmp);
+    pthread_mutex_unlock(&g_hilog_mu);
+    return 0;
+}
+#endif
 
 static void *mock_rt_create_as_stub(void) { return NULL; }
 static void *mock_rt_build_as_stub(void) { return NULL; }
@@ -200,6 +238,11 @@ static VkResult mock_panvk_create_dev(VkPhysicalDevice pd, const vk_device_creat
     (void)ci;
     (void)alloc;
     __atomic_fetch_add(&g_mock_panvk_create_dev_calls, 1, __ATOMIC_RELAXED);
+    VkResult rc = __atomic_load_n(&g_mock_panvk_create_dev_rc, __ATOMIC_RELAXED);
+    if (rc != VK_SUCCESS) {
+        if (out_dev) *out_dev = NULL;
+        return rc;
+    }
     if (out_dev) *out_dev = (VkDevice)(uintptr_t)0x55AA0001ULL;
     return VK_SUCCESS;
 }
@@ -284,6 +327,7 @@ static PFN_vkVoidFunction mock_panvk_gipa(VkInstance inst, const char *pName) {
     return mock_panvk_gdpa(NULL, pName);
 }
 
+#ifndef DIJUN_G2_NO_HILOG_MOCK
 static VkResult mock_mali_create_dev(VkPhysicalDevice pd, const void *ci,
                                      const void *alloc, VkDevice *out_dev) {
     (void)pd;
@@ -300,6 +344,7 @@ static PFN_vkVoidFunction mock_mali_gdpa(VkDevice dev, const char *pName) {
         return mock_rt_create_as_stub;
     return NULL;
 }
+#endif
 
 static void clear_test_envs(void) {
     unsetenv("PANVK_DEBUG");
@@ -313,6 +358,7 @@ static void clear_test_envs(void) {
     unsetenv("DIJUN_GPU_FALLBACK_FLAG");
 }
 
+#ifndef DIJUN_G2_NO_HILOG_MOCK
 static void test_default_mali_baseline_and_caps_policy(void) {
     clear_test_envs();
 
@@ -684,11 +730,164 @@ static void test_concurrent_rtuv2_deny_tsan(void) {
     clear_test_envs();
     printf("[OK] test_concurrent_rtuv2_deny_tsan\n");
 }
+#endif
+
+static void *fb_cdev_fail_worker(void *arg) {
+    (void)arg;
+    typedef VkResult (*cdev_fn_t)(VkPhysicalDevice, const vk_device_create_info_t *, const void *, VkDevice *);
+    VkInstance inst = (VkInstance)(uintptr_t)0x1000ULL;
+    VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)0x2000ULL;
+    cdev_fn_t fn_cdev = (cdev_fn_t)(void *)vk_icdGetInstanceProcAddr(inst, "vkCreateDevice");
+    assert(fn_cdev != NULL);
+    const char *exts[] = { "VK_KHR_swapchain" };
+    vk_device_create_info_t ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.enabledExtensionCount = 1U;
+    ci.ppEnabledExtensionNames = exts;
+    for (int i = 0; i < 64; ++i) {
+        VkDevice dev = (VkDevice)(uintptr_t)0x1ULL;
+        errno = EPERM;
+        assert(fn_cdev(pd, &ci, NULL, &dev) == -3);
+        assert(errno == EPERM);
+        assert(dev == NULL);
+    }
+    return NULL;
+}
+
+static void test_fb_create_device_failure_hilog(void) {
+    clear_test_envs();
+    dijun_trace_clear();
+#ifndef DIJUN_G2_NO_HILOG_MOCK
+    pthread_mutex_lock(&g_hilog_mu);
+    g_hilog_calls = 0;
+    g_hilog_last_msg[0] = '\0';
+    pthread_mutex_unlock(&g_hilog_mu);
+#endif
+
+    dijun_vk_test_bind_panvk_fallback(mock_panvk_gipa, NULL);
+    dijun_vk_test_bind_panvk_gppa(mock_panvk_gipa);
+
+    typedef VkResult (*cdev_fn_t)(VkPhysicalDevice, const vk_device_create_info_t *, const void *, VkDevice *);
+    VkInstance inst = (VkInstance)(uintptr_t)0x1000ULL;
+    VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)0x2000ULL;
+    cdev_fn_t fn_cdev = (cdev_fn_t)(void *)vk_icdGetInstanceProcAddr(inst, "vkCreateDevice");
+    assert(fn_cdev != NULL);
+
+    /* Case 1: rc=-3 with 2 extensions + strict errno=EPERM preservation */
+    const char *exts2[] = { "VK_KHR_swapchain", "VK_OHOS_surface" };
+    vk_device_create_info_t ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.enabledExtensionCount = 2U;
+    ci.ppEnabledExtensionNames = exts2;
+    VkDevice dev = (VkDevice)(uintptr_t)0x1234ULL;
+    __atomic_store_n(&g_mock_panvk_create_dev_rc, (VkResult)-3, __ATOMIC_RELAXED);
+    errno = EPERM;
+    assert(fn_cdev(pd, &ci, NULL, &dev) == -3);
+    assert(errno == EPERM);
+    assert(dev == NULL);
+#ifndef DIJUN_G2_NO_HILOG_MOCK
+    pthread_mutex_lock(&g_hilog_mu);
+    assert(g_hilog_calls == 1 && g_hilog_last_type == 3 && g_hilog_last_level == 6 &&
+           g_hilog_last_domain == 0xD002516u);
+    assert(strcmp(g_hilog_last_tag, "DIJUN_GPU_VK") == 0);
+    assert(strstr(g_hilog_last_msg, "rc=-3") != NULL);
+    assert(strstr(g_hilog_last_msg, "ext_cnt=2") != NULL);
+    assert(strstr(g_hilog_last_msg, "VK_KHR_swapchain,VK_OHOS_surface") != NULL);
+    pthread_mutex_unlock(&g_hilog_mu);
+#endif
+
+    dijun_trace_event_t evs[4];
+    size_t nev = dijun_trace_snapshot(evs, 4U);
+    assert(nev >= 1U && strcmp(evs[nev - 1U].cat, "VK_FB_CDEV") == 0 && evs[nev - 1U].code == -3);
+
+    /* Case 2: rc=-7 with 10 extensions (truncates after 8 with +(2)) + errno preservation */
+    const char *exts10[] = {
+        "VK_EXT_0", "VK_EXT_1", "VK_EXT_2", "VK_EXT_3", "VK_EXT_4",
+        "VK_EXT_5", "VK_EXT_6", "VK_EXT_7", "VK_EXT_8", "VK_EXT_9"
+    };
+    ci.enabledExtensionCount = 10U;
+    ci.ppEnabledExtensionNames = exts10;
+    __atomic_store_n(&g_mock_panvk_create_dev_rc, (VkResult)-7, __ATOMIC_RELAXED);
+    errno = EPERM;
+    assert(fn_cdev(pd, &ci, NULL, &dev) == -7);
+    assert(errno == EPERM);
+#ifndef DIJUN_G2_NO_HILOG_MOCK
+    pthread_mutex_lock(&g_hilog_mu);
+    assert(g_hilog_calls == 2 && strstr(g_hilog_last_msg, "rc=-7") != NULL);
+    assert(strstr(g_hilog_last_msg, "ext_cnt=10") != NULL);
+    assert(strstr(g_hilog_last_msg, "+(2)") != NULL);
+    pthread_mutex_unlock(&g_hilog_mu);
+#else
+    nev = dijun_trace_snapshot(evs, 4U);
+    assert(nev >= 1U && strcmp(evs[nev - 1U].cat, "VK_FB_CDEV") == 0 && evs[nev - 1U].code == -7);
+#endif
+
+    /* Case 3: NULL / 0 / null_ptrs / NULL element boundaries */
+    __atomic_store_n(&g_mock_panvk_create_dev_rc, (VkResult)-3, __ATOMIC_RELAXED);
+    errno = EPERM;
+    assert(fn_cdev(pd, NULL, NULL, &dev) == -3 && errno == EPERM);
+#ifndef DIJUN_G2_NO_HILOG_MOCK
+    pthread_mutex_lock(&g_hilog_mu);
+    assert(strstr(g_hilog_last_msg, "(ci=null)") != NULL);
+    pthread_mutex_unlock(&g_hilog_mu);
+#endif
+
+    ci.enabledExtensionCount = 0U;
+    ci.ppEnabledExtensionNames = NULL;
+    assert(fn_cdev(pd, &ci, NULL, &dev) == -3);
+#ifndef DIJUN_G2_NO_HILOG_MOCK
+    pthread_mutex_lock(&g_hilog_mu);
+    assert(strstr(g_hilog_last_msg, "(none)") != NULL);
+    pthread_mutex_unlock(&g_hilog_mu);
+#endif
+
+    ci.enabledExtensionCount = 2U;
+    ci.ppEnabledExtensionNames = NULL;
+    assert(fn_cdev(pd, &ci, NULL, &dev) == -3);
+#ifndef DIJUN_G2_NO_HILOG_MOCK
+    pthread_mutex_lock(&g_hilog_mu);
+    assert(strstr(g_hilog_last_msg, "(null_ptrs)") != NULL);
+    pthread_mutex_unlock(&g_hilog_mu);
+#endif
+
+    const char *exts_null_elem[] = { NULL, "VK_KHR_swapchain" };
+    ci.enabledExtensionCount = 2U;
+    ci.ppEnabledExtensionNames = exts_null_elem;
+    assert(fn_cdev(pd, &ci, NULL, &dev) == -3);
+#ifndef DIJUN_G2_NO_HILOG_MOCK
+    pthread_mutex_lock(&g_hilog_mu);
+    assert(strstr(g_hilog_last_msg, "<null>,VK_KHR_swapchain") != NULL);
+    pthread_mutex_unlock(&g_hilog_mu);
+#endif
+
+    /* Case 4: 8-thread concurrent failure logging under TSan + errno preservation */
+    pthread_t th[8];
+    for (int i = 0; i < 8; ++i) {
+        assert(pthread_create(&th[i], NULL, fb_cdev_fail_worker, NULL) == 0);
+    }
+    for (int i = 0; i < 8; ++i) {
+        assert(pthread_join(th[i], NULL) == 0);
+    }
+
+    __atomic_store_n(&g_mock_panvk_create_dev_rc, VK_SUCCESS, __ATOMIC_RELAXED);
+    dijun_vk_test_bind_panvk_fallback(NULL, NULL);
+#ifdef DIJUN_G2_NO_HILOG_MOCK
+    printf("[OK] test_fb_create_device_failure_no_hilog_8t\n");
+#else
+    printf("[OK] test_fb_create_device_failure_hilog_8t\n");
+#endif
+}
 
 int main(void) {
+#ifdef DIJUN_G2_NO_HILOG_MOCK
+    test_fb_create_device_failure_hilog();
+    printf("TEST_G2_NO_HILOG_NEGATIVE=PASS\n");
+#else
     test_default_mali_baseline_and_caps_policy();
     test_panvk_rtuv2_passthrough_deny_gppa_features_props();
+    test_fb_create_device_failure_hilog();
     test_concurrent_rtuv2_deny_tsan();
     printf("TEST_G2_GPU_OVERTAKE_RTUV2_GUARD=PASS\n");
+#endif
     return 0;
 }

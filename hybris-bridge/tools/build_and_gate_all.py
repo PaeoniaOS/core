@@ -478,6 +478,7 @@ def check_ohos_elf_gates(artifacts: dict[str, Path], donor_v2: Path, donor_v3: P
         tprel = len(re.findall(r"R_AARCH64_TLS_TPREL|TPREL", rels))
         tlsdesc = len(re.findall(r"R_AARCH64_TLSDESC|TLSDESC", rels))
         home_path_leaks = p.read_bytes().count(str(HOME_DIR).encode("utf-8"))
+        mirror_env_leaks = p.read_bytes().count(b"DIJUN_GPU_CONF_MIRROR")
 
         defs = nm_defined(p)
         unds = nm_undef(p)
@@ -501,6 +502,7 @@ def check_ohos_elf_gates(artifacts: dict[str, Path], donor_v2: Path, donor_v3: P
         assert tprel == 0, f"{nm_k}: TPREL={tprel}"
         assert tlsdesc == 0, f"{nm_k}: TLSDESC={tlsdesc}"
         assert home_path_leaks == 0, f"{nm_k}: home_path_leaks={home_path_leaks}"
+        assert mirror_env_leaks == 0, f"{nm_k}: DIJUN_GPU_CONF_MIRROR leaked in prod ELF ({mirror_env_leaks})"
         assert emutls == 0, f"{nm_k}: emutls={emutls}"
         assert not bad_und, f"{nm_k}: forbidden UND={bad_und}"
 
@@ -517,6 +519,7 @@ def check_ohos_elf_gates(artifacts: dict[str, Path], donor_v2: Path, donor_v3: P
             "tprel": tprel,
             "tlsdesc": tlsdesc,
             "home_path_leaks": home_path_leaks,
+            "mirror_env_leaks": mirror_env_leaks,
             "emutls": emutls,
             "rwx": rwx,
             "textrel": textrel,
@@ -828,18 +831,25 @@ def run_host_tests(work_dir: Path, out_dir: Path) -> dict:
         run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args, str(mock_vk_c),
              "-o", str(sb_dir / "libvulkan_panfrost_fallback.so")])
         host_hybris = vdir / "host_libdijun_mali_hybris.so"
+        host_hybris_testenv = vdir / "host_libdijun_mali_hybris_testenv.so"
+        hyb_srcs = [
+            str(SRC_PKG / "src/loader/dijun_tcb.c"),
+            str(SRC_PKG / "src/loader/dijun_bionic_loader.c"),
+            str(SRC_PKG / "src/bridge/dijun_bionic_libc_bridge.c"),
+            str(SRC_PKG / "src/bridge/dijun_ohos_wsi_bridge.c"),
+            str(SRC_PKG / "src/bridge/dijun_aimapper_v5.c"),
+            str(SRC_PKG / "src/router/dijun_gpu_router.c"),
+            str(SRC_PKG / "src/router/dijun_mali_runtime.c"),
+            str(SRC_PKG / "src/router/dijun_gles_dual_router.c"),
+            str(SRC_PKG / "src/router/dijun_mali_trace.c"),
+        ]
         run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args,
              "-I", str(SRC_PKG / "include"), "-I", str(build_dir),
-             str(SRC_PKG / "src/loader/dijun_tcb.c"),
-             str(SRC_PKG / "src/loader/dijun_bionic_loader.c"),
-             str(SRC_PKG / "src/bridge/dijun_bionic_libc_bridge.c"),
-             str(SRC_PKG / "src/bridge/dijun_ohos_wsi_bridge.c"),
-             str(SRC_PKG / "src/bridge/dijun_aimapper_v5.c"),
-             str(SRC_PKG / "src/router/dijun_gpu_router.c"),
-             str(SRC_PKG / "src/router/dijun_mali_runtime.c"),
-             str(SRC_PKG / "src/router/dijun_gles_dual_router.c"),
-             str(SRC_PKG / "src/router/dijun_mali_trace.c"),
-             "-ldl", "-lpthread", "-o", str(host_hybris)])
+             *hyb_srcs, "-ldl", "-lpthread", "-o", str(host_hybris)])
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args,
+             "-DDIJUN_ROUTER_ENABLE_TEST_MIRROR_ENV=1",
+             "-I", str(SRC_PKG / "include"), "-I", str(build_dir),
+             *hyb_srcs, "-ldl", "-lpthread", "-o", str(host_hybris_testenv)])
         host_egl = vdir / "host_libEGL_dijun_dual.so"
         host_gles = vdir / "host_libGLESv2_dijun_dual.so"
         host_gles3 = vdir / "host_libGLESv3_dijun_dual.so"
@@ -861,9 +871,10 @@ def run_host_tests(work_dir: Path, out_dir: Path) -> dict:
         iso_exe = vdir / f"test_p3_isolated_gpu_{tag}"
         run(["clang", "-O1", "-g", *san_args, "-fno-omit-frame-pointer",
              str(SRC_PKG / "tests/test_p3_isolated_gpu_passthrough.c"), "-ldl", "-lpthread", "-o", str(iso_exe)])
-        out = run([str(iso_exe), str(host_egl), str(host_gles), str(host_vk), str(sb_dir), str(host_hybris)], capture=True)
+        out = run([str(iso_exe), str(host_egl), str(host_gles), str(host_vk), str(sb_dir), str(host_hybris), str(host_hybris_testenv)], capture=True)
         assert "TEST_P3_ISOLATED_GPU_PASSTHROUGH=PASS" in out, out
         assert "test_w48_p1_isolated_gpu_vendor_hybris_load" in out, out
+        assert "test_b48_prod_mirror_env_ignored" in out, out
         assert "test_u2_vk_fallback_path_nonroot_ab_and_afbc" in out, out
         return out.strip().splitlines()
 
@@ -1445,12 +1456,27 @@ def run_host_tests(work_dir: Path, out_dir: Path) -> dict:
             ])
             objs.append(str(co))
         run([
-            "clang", "-O1", "-g", *san_args, "-fno-omit-frame-pointer",
+            "clang", "-O1", "-g", "-rdynamic", *san_args, "-fno-omit-frame-pointer",
             *objs, "-lpthread", "-ldl", "-o", str(exe),
         ])
         out = run([str(exe)], env=DET_ENV, capture=True)
         assert "TEST_G2_GPU_OVERTAKE_RTUV2_GUARD=PASS" in out, out
-        return out.strip().splitlines()
+        # Separate binary with ZERO HiLogPrint/OH_LOG_Print symbol (negative test + errno preservation + TSan)
+        no_hilog_exe = host_bin / f"test_g2_no_hilog_{tag}"
+        no_hilog_0 = host_bin / f"g2_nohilog_{tag}_0.o"
+        run([
+            "clang", "-O1", "-g", *san_args, "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror", "-DDIJUN_G2_NO_HILOG_MOCK=1",
+            "-I", str(SRC_PKG / "include"), "-I", str(build_dir),
+            "-c", g2_gpu_srcs[0], "-o", str(no_hilog_0),
+        ])
+        run([
+            "clang", "-O1", "-g", *san_args, "-fno-omit-frame-pointer",
+            str(no_hilog_0), *objs[1:], "-lpthread", "-ldl", "-o", str(no_hilog_exe),
+        ])
+        nh_out = run([str(no_hilog_exe)], env=DET_ENV, capture=True)
+        assert "TEST_G2_NO_HILOG_NEGATIVE=PASS" in nh_out, nh_out
+        return out.strip().splitlines() + nh_out.strip().splitlines()
 
     g2_gpu_norm_out = run_g2_gpu_variant("normal", None)
     g2_gpu_asan_out = run_g2_gpu_variant("asan", "-fsanitize=address,undefined")

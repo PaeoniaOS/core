@@ -15,7 +15,7 @@ Shared userspace runtime for HarmonyOS and OpenHarmony ports: early boot, sideca
 </div>
 
 > [!NOTE]
-> PaeoniaOS brings HarmonyOS and OpenHarmony to non-native hardware and is not a standalone operating system. Repositories hold only open-source code, configs, and documentation; no firmware or prebuilt images are hosted. See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
+> PaeoniaOS is not a standalone operating system; it provides open-source porting code for HarmonyOS and OpenHarmony with zero hosted firmware ([`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md)).
 
 <p align="center">
   <picture>
@@ -48,6 +48,8 @@ A few source files still keep `dijun_*` prefixes or reference paths, such as the
 
 Requires `clang` (preferred default in `native-player/Makefile`; pass `CC=gcc` to build with GCC).
 
+CI scope: runs hygiene, syntax checks, `test-cpu`, and `usb-udc-guard` host tests; GPU tests requiring external UOB1 packs and ARM64 cross-builds run outside CI.
+
 ```bash
 python3 scripts/check_hygiene.py
 make -C device-parts/bootanimation/native-player test-cpu
@@ -69,4 +71,4 @@ make -C device-parts/bootanimation/native-player test-cpu
 ## License
 
 - [Apache-2.0](LICENSE). Attributions in [`NOTICE`](NOTICE) and [`CREDITS.md`](CREDITS.md).
-- Source code and configuration only; no proprietary binaries. Please sign commits with `git commit -s` (DCO 1.1). Unofficial community project; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
+Legal & DCO 1.1: [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) | [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).

@@ -1476,6 +1476,173 @@ static void test_suite_e_opt2a_omnisu_and_8switches(const char *root) {
     pthread_mutex_destroy(&mp.mu);
 }
 
+static void test_suite_f_gpu_mirror_sync(const char *root) {
+    char vdir[240], mdir[240], pdir[240], sock[240];
+    snprintf(vdir, sizeof(vdir), "%s/vendor_f", root);
+    snprintf(mdir, sizeof(mdir), "%s/mirror_f", root);
+    snprintf(pdir, sizeof(pdir), "%s/proc_f", root);
+    snprintf(sock, sizeof(sock), "%s/ctrl_f.sock", root);
+    mkdir_p_t(vdir);
+    mkdir_p_t(mdir);
+    mkdir_p_t(pdir);
+
+    char gpu_p[384], m_gpu_p[384], snap_p[384];
+    snprintf(gpu_p, sizeof(gpu_p), "%s/gpu_engine.conf", vdir);
+    snprintf(m_gpu_p, sizeof(m_gpu_p), "%s/gpu_engine.conf", mdir);
+    snprintf(snap_p, sizeof(snap_p), "%s/.dijun_5stage_snap_gpu_dual.bin", vdir);
+    (void)unlink(gpu_p);
+    (void)unlink(m_gpu_p);
+    (void)unlink(snap_p);
+
+    seed_fake_proc_pid(pdir, 7101, 20010042U, 20010042U, "org.paeoniaos.device.services");
+    mock_peer_t mp;
+    pthread_mutex_init(&mp.mu, NULL);
+    mp.cred = (dijun_ctrl_peer_cred_t){ 7101, 20010042U, 20010042U };
+    snprintf(mp.peersec, sizeof(mp.peersec), "u:r:system_basic_hap:s0");
+
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", vdir);
+    snprintf(cfg.gpu_conf_mirror_dir, sizeof(cfg.gpu_conf_mirror_dir), "%s", mdir);
+    snprintf(cfg.policy.proc_root, sizeof(cfg.policy.proc_root), "%s", pdir);
+    cfg.policy.require_peersec = 1;
+    cfg.policy.peer_cred_fn = mock_peer_cred_cb;
+    cfg.policy.peer_cred_ctx = &mp;
+    cfg.policy.peer_sec_fn = mock_peer_sec_cb;
+    cfg.policy.peer_sec_ctx = &mp;
+    cfg.idle_timeout_ms = 0U;
+
+    srv_runner_t sr;
+    CHECK(start_ctrl_srv(&cfg, sock, &sr) == 0, "F0 start ctrl server with gpu_conf_mirror_dir");
+
+    char resp[4096];
+    uint8_t pbuf[1024], mbuf[1024];
+    size_t plen = 0U, mlen = 0U;
+    mode_t pmode = 0U, mmode = 0U;
+    int32_t st = -1;
+
+    /* F1: absent primary -> SET angle_proc_bench creates both (mirror is 0644) -> rollback unlinks both */
+    CHECK(raw_ipc_call(sock, DIJUN_OP_SET_5STAGE_SWITCH,
+                       "switch=gpu_dual\nprofile=angle_proc_bench\nproc=com.huawei.hmsapp.totemweather*\n",
+                       &st, resp, sizeof(resp)) == 0 && st == 0,
+          "F1 SET angle_proc_bench creates primary + mirror");
+    CHECK(read_file_all(gpu_p, pbuf, sizeof(pbuf), &plen, &pmode) == 0 &&
+          read_file_all(m_gpu_p, mbuf, sizeof(mbuf), &mlen, &mmode) == 0 &&
+          plen == mlen && memcmp(pbuf, mbuf, plen) == 0 && mmode == 0644U &&
+          strstr((char *)mbuf, "angle_proc=com.huawei.hmsapp.totemweather*\n") != NULL,
+          "F1 mirror matches primary byte-for-byte with mode 0644");
+    CHECK(raw_ipc_call(sock, DIJUN_OP_ROLLBACK_5STAGE,
+                       "action=rollback\nswitch=gpu_dual\n",
+                       &st, resp, sizeof(resp)) == 0 && st == 0 &&
+          !path_exists_lstat(gpu_p) && !path_exists_lstat(m_gpu_p),
+          "F1 rollback unlinks both absent-origin primary and mirror");
+
+    /* F2: pre-existing 0600 primary -> SET panvk_proc_bench -> rollback restores 0600 primary + 0644 mirror */
+    static const char kBase0600[] = "# stock\ndefault=mali\nauto_fallback=0\ntrace=0\n";
+    CHECK(write_file_mode(gpu_p, kBase0600, strlen(kBase0600), 0600) == 0, "F2 seed 0600 primary");
+    CHECK(raw_ipc_call(sock, DIJUN_OP_SET_5STAGE_SWITCH,
+                       "switch=gpu_dual\nprofile=panvk_proc_bench\nproc=vulkan_bench*\n",
+                       &st, resp, sizeof(resp)) == 0 && st == 0,
+          "F2 SET panvk_proc_bench");
+    CHECK(read_file_all(m_gpu_p, mbuf, sizeof(mbuf), &mlen, &mmode) == 0 && mmode == 0644U &&
+          strstr((char *)mbuf, "panvk_proc=vulkan_bench*\n") != NULL,
+          "F2 mirror updated to panvk_proc with 0644");
+    CHECK(raw_ipc_call(sock, DIJUN_OP_ROLLBACK_5STAGE,
+                       "action=rollback\nswitch=gpu_dual\n",
+                       &st, resp, sizeof(resp)) == 0 && st == 0 &&
+          strstr(resp, "\"allBaseline\":true") != NULL,
+          "F2 rollback restores allBaseline=true");
+    CHECK(read_file_all(gpu_p, pbuf, sizeof(pbuf), &plen, &pmode) == 0 &&
+          read_file_all(m_gpu_p, mbuf, sizeof(mbuf), &mlen, &mmode) == 0 &&
+          pmode == 0600U && mmode == 0644U &&
+          plen == strlen(kBase0600) && mlen == plen &&
+          memcmp(pbuf, kBase0600, plen) == 0 && memcmp(mbuf, kBase0600, mlen) == 0,
+          "F2 primary restored 0600 and mirror restored 0644 byte-for-byte");
+
+    /* F3: force_baseline + stale mirror tamper detection & rollback_all cleanup */
+    CHECK(raw_ipc_call(sock, DIJUN_OP_SET_5STAGE_SWITCH,
+                       "switch=gpu_dual\nprofile=angle_proc_bench\nproc=com.ohos.browser*\n",
+                       &st, resp, sizeof(resp)) == 0 && st == 0,
+          "F3 SET angle_proc_bench before force_baseline");
+    CHECK(raw_ipc_call(sock, DIJUN_OP_SET_5STAGE_SWITCH,
+                       "switch=gpu_dual\nprofile=force_baseline\n",
+                       &st, resp, sizeof(resp)) == 0 && st == 0 &&
+          strstr(resp, "\"baseline\":true") != NULL,
+          "F3 force_baseline succeeds");
+    CHECK(read_file_all(m_gpu_p, mbuf, sizeof(mbuf), &mlen, &mmode) == 0 &&
+          mmode == 0644U && strstr((char *)mbuf, "default=mali\n") != NULL &&
+          strstr((char *)mbuf, "angle_proc=") == NULL,
+          "F3 force_baseline strips angle_proc in mirror");
+    const char *stale = "default=mali\nauto_fallback=0\nangle_proc=stale.evil*\n";
+    CHECK(write_file_mode(m_gpu_p, stale, strlen(stale), 0644) == 0, "F3 plant stale mirror");
+    CHECK(raw_ipc_call(sock, DIJUN_OP_GET_5STAGE_STATE, NULL, &st, resp, sizeof(resp)) == 0 &&
+          st == 0 && strstr(resp, "\"allBaseline\":false") != NULL,
+          "F3 GET_5STAGE_STATE detects tampered/stale mirror");
+    CHECK(raw_ipc_call(sock, DIJUN_OP_ROLLBACK_5STAGE,
+                       "action=rollback_all\n",
+                       &st, resp, sizeof(resp)) == 0 && st == 0 &&
+          strstr(resp, "\"allBaseline\":true") != NULL,
+          "F3 rollback_all cleans stale mirror back to baseline");
+
+    /* F4: symlink in mirror dir rejected -ELOOP without mutating primary, err reports actual rc */
+    CHECK(unlink(m_gpu_p) == 0 && symlink("/etc/hosts", m_gpu_p) == 0, "F4 plant mirror symlink");
+    CHECK(raw_ipc_call(sock, DIJUN_OP_SET_5STAGE_SWITCH,
+                       "switch=gpu_dual\nprofile=panvk_proc_bench\nproc=vk_test\n",
+                       &st, resp, sizeof(resp)) == 0 && st == -ELOOP &&
+          strstr(resp, "rc=-40") != NULL,
+          "F4 SET rejects mirror symlink -ELOOP with actual rc");
+    CHECK(read_file_all(gpu_p, pbuf, sizeof(pbuf), &plen, &pmode) == 0 &&
+          strstr((char *)pbuf, "panvk_proc=") == NULL,
+          "F4 primary untouched after mirror symlink rejection");
+    (void)unlink(m_gpu_p);
+
+    /* F5: simulate reboot wiping /dev tmpfs while primary persists -> --sync-gpu-mirror rebuilds 0644 */
+    CHECK(raw_ipc_call(sock, DIJUN_OP_SET_5STAGE_SWITCH,
+                       "switch=gpu_dual\nprofile=angle_proc_bench\nproc=com.huawei.hmsapp.totemweather*\n",
+                       &st, resp, sizeof(resp)) == 0 && st == 0,
+          "F5 SET non-baseline angle_proc_bench");
+    CHECK(unlink(m_gpu_p) == 0, "F5 wipe mirror simulating reboot tmpfs reset");
+    CHECK(raw_ipc_call(sock, DIJUN_OP_GET_5STAGE_STATE, NULL, &st, resp, sizeof(resp)) == 0 &&
+          st == 0 && strstr(resp, "\"mirrorSynced\":false") != NULL,
+          "F5 GET_5STAGE_STATE flags missing mirror on non-baseline primary");
+    CHECK(dijun_ctrl_sync_gpu_mirror(&cfg) == 0, "F5 sync_gpu_mirror rebuilds mirror");
+    CHECK(read_file_all(gpu_p, pbuf, sizeof(pbuf), &plen, &pmode) == 0 &&
+          read_file_all(m_gpu_p, mbuf, sizeof(mbuf), &mlen, &mmode) == 0 &&
+          mmode == 0644U && plen == mlen && memcmp(pbuf, mbuf, plen) == 0,
+          "F5 rebuilt mirror matches primary byte-for-byte with mode 0644");
+    CHECK(raw_ipc_call(sock, DIJUN_OP_GET_5STAGE_STATE, NULL, &st, resp, sizeof(resp)) == 0 &&
+          st == 0 && strstr(resp, "\"mirrorSynced\":true") != NULL,
+          "F5 GET_5STAGE_STATE reports mirrorSynced=true after sync");
+
+    /* F6: primary absent with stale mirror -> sync cleans stale mirror -> allBaseline=true & mirrorSynced=true */
+    CHECK(unlink(gpu_p) == 0, "F6 remove primary");
+    CHECK(raw_ipc_call(sock, DIJUN_OP_GET_5STAGE_STATE, NULL, &st, resp, sizeof(resp)) == 0 &&
+          st == 0 && strstr(resp, "\"mirrorSynced\":false") != NULL,
+          "F6 GET_5STAGE_STATE flags stale mirror when primary absent");
+    CHECK(dijun_ctrl_sync_gpu_mirror(&cfg) == 0 && !path_exists_lstat(m_gpu_p),
+          "F6 sync_gpu_mirror unlinks stale mirror when primary absent");
+    CHECK(raw_ipc_call(sock, DIJUN_OP_GET_5STAGE_STATE, NULL, &st, resp, sizeof(resp)) == 0 &&
+          st == 0 && strstr(resp, "\"mirrorSynced\":true") != NULL &&
+          strstr(resp, "\"allBaseline\":true") != NULL,
+          "F6 GET_5STAGE_STATE reports mirrorSynced=true and allBaseline=true");
+
+    /* F7: nonexistent vendor_dir cleans stale mirror; symlink mirror rejected -ELOOP */
+    {
+        dijun_ctrl_cfg_t miss_cfg = cfg;
+        snprintf(miss_cfg.vendor_dir, sizeof(miss_cfg.vendor_dir), "%s/missing_vendor_f7", root);
+        CHECK(write_file_mode(m_gpu_p, stale, strlen(stale), 0644) == 0, "F7 plant stale mirror");
+        CHECK(dijun_ctrl_sync_gpu_mirror(&miss_cfg) == 0 && !path_exists_lstat(m_gpu_p),
+              "F7 sync_gpu_mirror cleans stale mirror when vendor_dir absent");
+        CHECK(symlink("/etc/hosts", m_gpu_p) == 0 &&
+              dijun_ctrl_sync_gpu_mirror(&cfg) == -ELOOP,
+              "F7 sync_gpu_mirror rejects symlink mirror -ELOOP");
+        (void)unlink(m_gpu_p);
+    }
+
+    stop_ctrl_srv(&sr, sock);
+    pthread_mutex_destroy(&mp.mu);
+}
+
 int main(int argc, char **argv) {
     const char *work_root = (argc >= 2 && argv[1][0]) ? argv[1] : NULL;
     char tmp_dir[256];
@@ -1490,6 +1657,7 @@ int main(int argc, char **argv) {
     test_suite_c_adversarial(work_root);
     test_suite_d_bridge_and_concurrency(work_root);
     test_suite_e_opt2a_omnisu_and_8switches(work_root);
+    test_suite_f_gpu_mirror_sync(work_root);
     int fd1 = count_open_fds();
     int fd_delta = fd1 - fd0;
     CHECK(fd_delta == 0, "FINAL fd_delta == 0 (zero FD leaks)");
