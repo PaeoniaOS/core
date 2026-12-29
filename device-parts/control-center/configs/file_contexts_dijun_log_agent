@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# file_contexts_dijun_log_agent - SELinux file contexts for the on-demand
+# read-only offline diagnostic log collector agent (dijun_log_collector_agent).
+#
+# Socket DAC + SELinux + peer-auth layered defense contract (Gate-V3):
+#   - init creates /dev/unix/socket/dijun_log_agent with mode 0666 + SOCKET_OPTION_PASSCRED
+#     so org.paeoniaos.device.services (app UID 20010xxx/20017 without supplementary system
+#     GID) can reach connect().
+#   - SELinux type dijun_log_agent_socket restricts unix_stream_socket:connectto strictly
+#     to system_basic_hap_40 (and root diagnostic domain omnisu_root).
+#   - Server enforces SO_PEERCRED + /proc/<pid> anti-PID-reuse + exact extension allowlist
+#     + Fail-Closed SO_PEERSEC (system_basic_hap:s0 / dijun_control_hap:s0).
+
+/vendor/bin/dijun_log_collector_agent          u:object_r:dijun_log_agent_exec:s0
+/dev/unix/socket/dijun_log_agent               u:object_r:dijun_log_agent_socket:s0
+/data/vendor/dijun/log_agent_state(/.*)?       u:object_r:dijun_log_agent_state_file:s0

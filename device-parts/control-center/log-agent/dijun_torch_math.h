@@ -32,22 +32,42 @@ extern "C" {
 #endif
 
 #define DIJUN_TORCH_MAX_LEVEL          255U
+#define DIJUN_TORCH_DEFAULT_REMEMBERED_LEVEL 128U
 #define DIJUN_TORCH_MAX_CCT            100U
+#define DIJUN_TORCH_MAX_PER_CH_MA      250U
+#define DIJUN_TORCH_MAX_PER_CH_CMA     25000U
 #define DIJUN_TORCH_MAX_TOTAL_MA       500U
 #define DIJUN_TORCH_MAX_TOTAL_CMA      50000U
 #define DIJUN_TORCH_THERM_WARN_MC      55000
 #define DIJUN_TORCH_THERM_CRIT_MC      65000
+#define DIJUN_TORCH_FLASH_ABS_CRIT_MC  68000
 #define DIJUN_TORCH_THERM_SHUTOFF_MC   75000
+#define DIJUN_TORCH_THERM_HYST_MC      2000
+#define DIJUN_TORCH_SHUTOFF_UNLOCK_MC  70000
+#define DIJUN_TORCH_CHASSIS_COOL_MC    40000
+#define DIJUN_TORCH_CHASSIS_WARM_MC    45000
+#define DIJUN_TORCH_CHASSIS_DERATE_MC  43000
+#define DIJUN_TORCH_CHASSIS_CRIT_MC    48000
+#define DIJUN_TORCH_CHASSIS_SHUTOFF_MC 55000
+#define DIJUN_TORCH_CHASSIS_SHUTOFF_UNLOCK_MC 50000
+#define DIJUN_TORCH_LED_LOCAL_MARGIN_MC 10000
 #define DIJUN_TORCH_THERM_MIN_VALID_MC (-40000)
 #define DIJUN_TORCH_THERM_MAX_VALID_MC 150000
 #define DIJUN_TORCH_THERM_UNKNOWN_MC   (-2147483647 - 1)
 #define DIJUN_TORCH_THERM_WARN_END_CMA 25000U
 #define DIJUN_TORCH_THERM_CRIT_CMA     12000U
 
-#define DIJUN_TORCH_THERM_STATE_NORMAL      0U
-#define DIJUN_TORCH_THERM_STATE_WARN_DERATE 1U
-#define DIJUN_TORCH_THERM_STATE_CRIT_CLAMP  2U
-#define DIJUN_TORCH_THERM_STATE_SHUTOFF     3U
+#define DIJUN_TORCH_THERM_STATE_NORMAL             0U
+#define DIJUN_TORCH_THERM_STATE_WARN_DERATE        1U
+#define DIJUN_TORCH_THERM_STATE_CRIT_CLAMP         2U
+#define DIJUN_TORCH_THERM_STATE_SHUTOFF            3U
+#define DIJUN_TORCH_THERM_STATE_SENSOR_UNAVAILABLE 4U
+
+#define DIJUN_TORCH_OWNER_AGENT          0U
+#define DIJUN_TORCH_OWNER_SYSTEM         1U
+#define DIJUN_TORCH_FLAG_SYNC_OFF        (1U << 0)
+#define DIJUN_TORCH_FLAG_PROBE_ONLY      (1U << 1)
+#define DIJUN_TORCH_FLAG_FORCE_POWER_OFF (1U << 2)
 
 /* Exact round((12.0 + 488.0 * ((L-1)/254.0)^2.2) * 100.0) in centi-mA (0.01 mA) */
 static const uint16_t kDijunTorchGammaCma[256] = {
@@ -93,7 +113,10 @@ typedef struct {
     uint32_t led_polarity;       /* 0: LED1=Cool/LED2=Warm, 1: swapped */
     uint32_t raw_total_cma;      /* gamma curve output in 0.01 mA */
     uint32_t thermal_cap_cma;    /* flash_therm ceiling in 0.01 mA */
-    uint32_t thermal_state;      /* 0=normal, 1=warn_derate(55..65C), 2=crit_clamp(>=65C or sensor fail), 3=shutoff(>=75C) */
+    uint32_t thermal_cap_ma;     /* rounded flash_therm ceiling in mA (0..500) */
+    uint32_t max_effective_level;/* highest 0..255 level achievable under thermal_cap_cma */
+    int32_t  flash_therm_mc;     /* measured flash_therm in mC, or DIJUN_TORCH_THERM_UNKNOWN_MC */
+    uint32_t thermal_state;      /* 0=normal, 1=warn_derate(55..65C), 2=crit_clamp(>=65C), 3=shutoff(>=75C), 4=sensor_unavailable */
     uint32_t thermal_sensor_ok;  /* 1=valid flash_therm read, 0=sensor read failed (conservative fail-safe clamp) */
     uint32_t eff_total_cma;      /* min(raw, cap) <= 50000 */
     uint32_t led1_cma;           /* LED1 current in 0.01 mA */
@@ -105,6 +128,10 @@ typedef struct {
     uint8_t  led2_reg;           /* SGM37864 reg 0x06 (0..255) */
     uint8_t  led1_en;            /* 0 or 1 */
     uint8_t  led2_en;            /* 0 or 1 */
+    int32_t  chassis_therm_mc;   /* measured quiet_therm/battery board NTC in mC, or UNKNOWN_MC */
+    int32_t  effective_therm_mc; /* dual-zone effective temp fed into thermal derating curve */
+    uint32_t chassis_sensor_ok;  /* 1=valid board chassis NTC read, 0=unavailable */
+    uint32_t remembered_level;   /* persisted 1..255 remembered brightness across OFF */
 } dijun_torch_solution_t;
 
 static inline uint32_t dijun_torch_legacy_gear_to_level(uint32_t gear) {
@@ -161,12 +188,27 @@ static inline int dijun_torch_normalize_sysfs_temp_mc(long raw_val, int32_t *out
     return 0;
 }
 
+static inline uint32_t dijun_torch_max_level_for_cap_cma(uint32_t cap_cma) {
+    if (cap_cma == 0U) return 0U;
+    if (cap_cma >= DIJUN_TORCH_MAX_TOTAL_CMA) return DIJUN_TORCH_MAX_LEVEL;
+    uint32_t best = 0U;
+    for (uint32_t lvl = 1U; lvl <= DIJUN_TORCH_MAX_LEVEL; ++lvl) {
+        if ((uint32_t)kDijunTorchGammaCma[lvl] <= cap_cma) {
+            best = lvl;
+        } else {
+            break;
+        }
+    }
+    return best;
+}
+
 static inline uint32_t dijun_torch_thermal_cap_cma(int32_t flash_therm_mc, uint32_t *state_out) {
-    /* Fail-Closed conservative clamp when thermal sensor is missing/invalid (NEVER assume 25 C!) */
+    /* Fail-Closed conservative clamp when thermal sensor is missing/invalid (NEVER assume 25 C!),
+     * reported as distinct SENSOR_UNAVAILABLE (state=4) rather than false >=65C overheat (state=2). */
     if (flash_therm_mc == DIJUN_TORCH_THERM_UNKNOWN_MC ||
         flash_therm_mc < DIJUN_TORCH_THERM_MIN_VALID_MC ||
         flash_therm_mc > DIJUN_TORCH_THERM_MAX_VALID_MC) {
-        if (state_out) *state_out = DIJUN_TORCH_THERM_STATE_CRIT_CLAMP;
+        if (state_out) *state_out = DIJUN_TORCH_THERM_STATE_SENSOR_UNAVAILABLE;
         return DIJUN_TORCH_THERM_CRIT_CMA;
     }
     if (flash_therm_mc >= DIJUN_TORCH_THERM_SHUTOFF_MC) {
@@ -193,10 +235,152 @@ static inline uint32_t dijun_torch_thermal_cap_cma(int32_t flash_therm_mc, uint3
     return DIJUN_TORCH_MAX_TOTAL_CMA;
 }
 
-static inline int dijun_torch_solve(uint32_t level, uint32_t cct_0_100,
-                                    uint32_t dual_cct_verified, uint32_t led_polarity,
-                                    int32_t flash_therm_mc,
-                                    dijun_torch_solution_t *out) {
+static inline int dijun_torch_ci_contains(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p != '\0'; ++p) {
+        size_t i = 0U;
+        while (i < nlen && p[i] != '\0') {
+            unsigned char a = (unsigned char)p[i];
+            unsigned char b = (unsigned char)needle[i];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + 32U);
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + 32U);
+            if (a != b) break;
+            ++i;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+/* Reject all XRING O1 SoC/CPU/GPU/NPU/DDR/ISP/MODEM/emulated thermal zones so the
+ * flashlight controller NEVER misreads a volatile SoC junction tsensor as board temp. */
+static inline int dijun_torch_is_soc_junction_zone_type(const char *type_str) {
+    if (!type_str || !type_str[0]) return 1;
+    static const char *const kSocTokens[] = {
+        "cpu", "cpub", "soc", "gpu", "npu", "ddr", "media", "peri",
+        "modem", "isp", "xrisp", "shell", "tsens", "cluster",
+        "thermal_s", "emul", "virtual", "ipa", "big", "mid", "lit"
+    };
+    for (size_t i = 0U; i < sizeof(kSocTokens) / sizeof(kSocTokens[0]); ++i) {
+        if (dijun_torch_ci_contains(type_str, kSocTokens[i])) return 1;
+    }
+    return 0;
+}
+
+/* Priority of physical board/chassis NTC zones (1=highest, 0=not a chassis NTC). */
+static inline int dijun_torch_chassis_zone_priority(const char *type_str) {
+    if (!type_str || !type_str[0]) return 0;
+    if (dijun_torch_is_soc_junction_zone_type(type_str)) return 0;
+    if (strcmp(type_str, "flash_therm") == 0) return 0;
+    if (strcmp(type_str, "quiet_therm") == 0) return 1;
+    if (strcmp(type_str, "battery") == 0) return 2;
+    if (strcmp(type_str, "board_therm") == 0) return 3;
+    if (strcmp(type_str, "charger_therm") == 0) return 4;
+    return 0;
+}
+
+static inline uint32_t dijun_torch_level_to_gamma_ma(uint32_t level) {
+    if (level == 0U) return 0U;
+    if (level > DIJUN_TORCH_MAX_LEVEL) level = DIJUN_TORCH_MAX_LEVEL;
+    uint32_t ma = ((uint32_t)kDijunTorchGammaCma[level] + 50U) / 100U;
+    if (ma > DIJUN_TORCH_MAX_TOTAL_MA) ma = DIJUN_TORCH_MAX_TOTAL_MA;
+    if (ma == 0U) ma = 1U;
+    return ma;
+}
+
+static inline uint32_t dijun_torch_level_to_per_ch_ma(uint32_t level) {
+    if (level == 0U) return 0U;
+    uint32_t total_ma = dijun_torch_level_to_gamma_ma(level);
+    uint32_t per_ch = total_ma / 2U;
+    if (per_ch > (DIJUN_TORCH_MAX_TOTAL_MA / 2U)) per_ch = DIJUN_TORCH_MAX_TOTAL_MA / 2U;
+    if (per_ch == 0U) per_ch = 1U;
+    return per_ch;
+}
+
+/* Dual-zone thermal fusion for XRING O1 board NTCs:
+ *   - flash_therm (ntc_sensor 4, DTS trip 100 C) sits millimeters from the SGM37864 / LED dies
+ *     and warms locally to 56..64 C during light-load flashlight use even while chassis
+ *     (quiet_therm / battery) stays at ~32 C.
+ *   - Hard LED safety ceilings are NEVER relaxed by cool chassis compensation:
+ *       * flash_therm >= 75 C -> hard SHUTOFF (0 mA)
+ *       * flash_therm >= 68 C -> mandatory CRIT_CLAMP (120 mA, effective >= 65 C), eliminating
+ *         the 252 mA -> 0 mA cliff drop at 74.9 -> 75.0 C.
+ *   - When chassis NTC is valid and cool (<= 40 C), allow up to 10 C local LED-flex margin
+ *     (linearly tapered to 0 C by chassis 45 C), eliminating false 56..64 C "device warm"
+ *     warnings while simultaneously protecting chassis/battery >= 43/48/55 C.
+ *   - When chassis NTC is unavailable (UNKNOWN_MC), falls back 1:1 to raw flash_mc. */
+static inline int32_t dijun_torch_effective_therm_mc(int32_t flash_mc, int32_t chassis_mc) {
+    if (flash_mc == DIJUN_TORCH_THERM_UNKNOWN_MC ||
+        flash_mc < DIJUN_TORCH_THERM_MIN_VALID_MC ||
+        flash_mc > DIJUN_TORCH_THERM_MAX_VALID_MC) {
+        return DIJUN_TORCH_THERM_UNKNOWN_MC;
+    }
+    if (flash_mc >= DIJUN_TORCH_THERM_SHUTOFF_MC) {
+        return flash_mc;
+    }
+    int chassis_valid = (chassis_mc != DIJUN_TORCH_THERM_UNKNOWN_MC &&
+                         chassis_mc >= DIJUN_TORCH_THERM_MIN_VALID_MC &&
+                         chassis_mc <= DIJUN_TORCH_THERM_MAX_VALID_MC) ? 1 : 0;
+    if (!chassis_valid) {
+        return flash_mc;
+    }
+
+    int32_t local_margin = 0;
+    if (chassis_mc <= DIJUN_TORCH_CHASSIS_COOL_MC) {
+        local_margin = DIJUN_TORCH_LED_LOCAL_MARGIN_MC;
+    } else if (chassis_mc < DIJUN_TORCH_CHASSIS_WARM_MC) {
+        int32_t span = DIJUN_TORCH_CHASSIS_WARM_MC - DIJUN_TORCH_CHASSIS_COOL_MC;
+        int32_t rem = DIJUN_TORCH_CHASSIS_WARM_MC - chassis_mc;
+        local_margin = (int32_t)(((int64_t)DIJUN_TORCH_LED_LOCAL_MARGIN_MC * (int64_t)rem) / (int64_t)span);
+    }
+    int32_t flash_adj = flash_mc - local_margin;
+    if (flash_adj < chassis_mc) {
+        flash_adj = chassis_mc;
+    }
+    /* Absolute LED-die CRIT floor: flash_therm >= 68 C ALWAYS enforces CRIT_CLAMP (120 mA),
+     * preventing cool chassis margin from bypassing CRIT_CLAMP up to 74.9 C. */
+    if (flash_mc >= DIJUN_TORCH_FLASH_ABS_CRIT_MC && flash_adj < DIJUN_TORCH_THERM_CRIT_MC) {
+        flash_adj = DIJUN_TORCH_THERM_CRIT_MC;
+    }
+
+    int32_t chassis_mapped = chassis_mc;
+    if (chassis_mc >= DIJUN_TORCH_CHASSIS_SHUTOFF_MC) {
+        chassis_mapped = DIJUN_TORCH_THERM_SHUTOFF_MC;
+    } else if (chassis_mc >= DIJUN_TORCH_CHASSIS_CRIT_MC) {
+        chassis_mapped = DIJUN_TORCH_THERM_CRIT_MC;
+    } else if (chassis_mc >= DIJUN_TORCH_CHASSIS_DERATE_MC) {
+        int32_t c_delta = chassis_mc - DIJUN_TORCH_CHASSIS_DERATE_MC;
+        int32_t c_span = DIJUN_TORCH_CHASSIS_CRIT_MC - DIJUN_TORCH_CHASSIS_DERATE_MC;
+        chassis_mapped = DIJUN_TORCH_THERM_WARN_MC +
+            (int32_t)(((int64_t)(DIJUN_TORCH_THERM_CRIT_MC - DIJUN_TORCH_THERM_WARN_MC) *
+                       (int64_t)c_delta) / (int64_t)c_span);
+    }
+
+    return (flash_adj > chassis_mapped) ? flash_adj : chassis_mapped;
+}
+
+/* Cooldown hysteresis predicate for a latched SHUTOFF state:
+ * Requires BOTH flash_therm < 70 C AND (chassis unavailable OR chassis_therm < 50 C)
+ * before unlocking. Fail-Closed when flash sensor is unreadable while latched. */
+static inline int dijun_torch_shutoff_still_hot(const dijun_torch_solution_t *sol) {
+    if (!sol) return 1;
+    if (sol->thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF) return 1;
+    if (!sol->thermal_sensor_ok) return 1;
+    if (sol->flash_therm_mc >= DIJUN_TORCH_SHUTOFF_UNLOCK_MC) return 1;
+    if (sol->chassis_sensor_ok &&
+        sol->chassis_therm_mc >= DIJUN_TORCH_CHASSIS_SHUTOFF_UNLOCK_MC) {
+        return 1;
+    }
+    if (sol->effective_therm_mc >= DIJUN_TORCH_SHUTOFF_UNLOCK_MC) return 1;
+    return 0;
+}
+
+static inline int dijun_torch_solve_with_chassis(uint32_t level, uint32_t cct_0_100,
+                                                 uint32_t dual_cct_verified, uint32_t led_polarity,
+                                                 int32_t flash_therm_mc,
+                                                 int32_t chassis_therm_mc,
+                                                 dijun_torch_solution_t *out) {
     if (!out) return -EINVAL;
     if (level > DIJUN_TORCH_MAX_LEVEL || cct_0_100 > DIJUN_TORCH_MAX_CCT) {
         return -ERANGE;
@@ -210,7 +394,19 @@ static inline int dijun_torch_solve(uint32_t level, uint32_t cct_0_100,
     out->thermal_sensor_ok = (flash_therm_mc != DIJUN_TORCH_THERM_UNKNOWN_MC &&
                               flash_therm_mc >= DIJUN_TORCH_THERM_MIN_VALID_MC &&
                               flash_therm_mc <= DIJUN_TORCH_THERM_MAX_VALID_MC) ? 1U : 0U;
-    out->thermal_cap_cma = dijun_torch_thermal_cap_cma(flash_therm_mc, &out->thermal_state);
+    out->flash_therm_mc = out->thermal_sensor_ok ? flash_therm_mc : DIJUN_TORCH_THERM_UNKNOWN_MC;
+    out->chassis_sensor_ok = (chassis_therm_mc != DIJUN_TORCH_THERM_UNKNOWN_MC &&
+                              chassis_therm_mc >= DIJUN_TORCH_THERM_MIN_VALID_MC &&
+                              chassis_therm_mc <= DIJUN_TORCH_THERM_MAX_VALID_MC) ? 1U : 0U;
+    out->chassis_therm_mc = out->chassis_sensor_ok ? chassis_therm_mc : DIJUN_TORCH_THERM_UNKNOWN_MC;
+    out->effective_therm_mc = dijun_torch_effective_therm_mc(out->flash_therm_mc, out->chassis_therm_mc);
+    out->thermal_cap_cma = dijun_torch_thermal_cap_cma(out->effective_therm_mc, &out->thermal_state);
+    out->thermal_cap_ma = (out->thermal_cap_cma + 50U) / 100U;
+    if (out->thermal_cap_ma > DIJUN_TORCH_MAX_TOTAL_MA) {
+        out->thermal_cap_ma = DIJUN_TORCH_MAX_TOTAL_MA;
+    }
+    out->max_effective_level = dijun_torch_max_level_for_cap_cma(out->thermal_cap_cma);
+    out->remembered_level = (level > 0U) ? level : DIJUN_TORCH_DEFAULT_REMEMBERED_LEVEL;
 
     uint32_t eff_cma = out->raw_total_cma;
     if (eff_cma > out->thermal_cap_cma) eff_cma = out->thermal_cap_cma;
@@ -245,15 +441,32 @@ static inline int dijun_torch_solve(uint32_t level, uint32_t cct_0_100,
         }
     }
 
-    out->eff_total_ma = (eff_cma + 50U) / 100U;
-    if (out->eff_total_ma > DIJUN_TORCH_MAX_TOTAL_MA) {
-        out->eff_total_ma = DIJUN_TORCH_MAX_TOTAL_MA;
+    /* Hardware electrical safety invariant: SGM37864 single channel <= 250 mA, sum <= 500 mA */
+    if (out->led1_cma > DIJUN_TORCH_MAX_PER_CH_CMA) {
+        out->led1_cma = DIJUN_TORCH_MAX_PER_CH_CMA;
     }
-    if (out->eff_total_ma == 0U) out->eff_total_ma = 1U;
+    if (out->led2_cma > DIJUN_TORCH_MAX_PER_CH_CMA) {
+        out->led2_cma = DIJUN_TORCH_MAX_PER_CH_CMA;
+    }
+    out->eff_total_cma = out->led1_cma + out->led2_cma;
+    if (out->eff_total_cma > DIJUN_TORCH_MAX_TOTAL_CMA) {
+        out->eff_total_cma = DIJUN_TORCH_MAX_TOTAL_CMA;
+    }
 
-    out->led1_ma = (out->led1_cma + 50U) / 100U;
-    out->led2_ma = (out->led2_cma + 50U) / 100U;
-    if (out->led1_ma + out->led2_ma > out->eff_total_ma) {
+    uint32_t raw_sum_ma = (out->eff_total_cma + 50U) / 100U;
+    if (raw_sum_ma > DIJUN_TORCH_MAX_TOTAL_MA) {
+        raw_sum_ma = DIJUN_TORCH_MAX_TOTAL_MA;
+    }
+
+    out->led1_ma = (out->led1_cma >= 98U) ? ((out->led1_cma + 50U) / 100U) : 0U;
+    out->led2_ma = (out->led2_cma >= 98U) ? ((out->led2_cma + 50U) / 100U) : 0U;
+    if (out->led1_ma > DIJUN_TORCH_MAX_PER_CH_MA) {
+        out->led1_ma = DIJUN_TORCH_MAX_PER_CH_MA;
+    }
+    if (out->led2_ma > DIJUN_TORCH_MAX_PER_CH_MA) {
+        out->led2_ma = DIJUN_TORCH_MAX_PER_CH_MA;
+    }
+    if (out->led1_ma + out->led2_ma > raw_sum_ma) {
         if (out->led1_ma >= out->led2_ma && out->led1_ma > 0U) out->led1_ma--;
         else if (out->led2_ma > 0U) out->led2_ma--;
     }
@@ -267,19 +480,42 @@ static inline int dijun_torch_solve(uint32_t level, uint32_t cct_0_100,
         }
     }
 
-    out->led1_reg = dijun_torch_cma_to_sgm37864_reg(out->led1_cma);
-    out->led2_reg = dijun_torch_cma_to_sgm37864_reg(out->led2_cma);
     out->led1_en = (out->led1_cma >= 98U && out->led1_ma > 0U) ? 1U : 0U;
     out->led2_en = (out->led2_cma >= 98U && out->led2_ma > 0U) ? 1U : 0U;
+    if (!out->led1_en) {
+        out->led1_ma = 0U;
+        out->led1_reg = 0U;
+    } else {
+        out->led1_reg = dijun_torch_cma_to_sgm37864_reg(out->led1_cma);
+    }
+    if (!out->led2_en) {
+        out->led2_ma = 0U;
+        out->led2_reg = 0U;
+    } else {
+        out->led2_reg = dijun_torch_cma_to_sgm37864_reg(out->led2_cma);
+    }
+    out->eff_total_ma = out->led1_ma + out->led2_ma;
     return 0;
 }
 
-/* Parse "SET_TORCH <level_0_255> [<cct_0_100>]", "SET_TORCH_GEAR <0..5>",
- * or "level=<0..255>\ncct=<0..100>\n" (also rejects explicit ma > 500 Fail-Closed). */
-static inline int dijun_torch_parse_request(const char *req,
-                                            uint32_t *out_level,
-                                            uint32_t *out_cct) {
+static inline int dijun_torch_solve(uint32_t level, uint32_t cct_0_100,
+                                    uint32_t dual_cct_verified, uint32_t led_polarity,
+                                    int32_t flash_therm_mc,
+                                    dijun_torch_solution_t *out) {
+    return dijun_torch_solve_with_chassis(level, cct_0_100, dual_cct_verified, led_polarity,
+                                          flash_therm_mc, DIJUN_TORCH_THERM_UNKNOWN_MC, out);
+}
+
+/* Parse "SET_TORCH <level_0_255> [<cct_0_100>] [agent|system|sync_off|probe|force_off]",
+ * "SET_TORCH_GEAR <0..5>", or key=value payload (also rejects explicit ma > 500 Fail-Closed). */
+static inline int dijun_torch_parse_request_ex(const char *req,
+                                               uint32_t *out_level,
+                                               uint32_t *out_cct,
+                                               uint32_t *out_owner,
+                                               uint32_t *out_flags) {
     if (!req || !req[0] || !out_level || !out_cct) return -EINVAL;
+    uint32_t owner = DIJUN_TORCH_OWNER_AGENT;
+    uint32_t flags = 0U;
     while (*req == ' ' || *req == '\t') req++;
 
     if (strncmp(req, "SET_TORCH_GEAR", 14U) == 0 &&
@@ -290,22 +526,48 @@ static inline int dijun_torch_parse_request(const char *req,
         if (gear < 0 || gear > 5) return -ERANGE;
         *out_level = dijun_torch_legacy_gear_to_level((uint32_t)gear);
         *out_cct = 50U;
+        if (out_owner) *out_owner = owner;
+        if (out_flags) *out_flags = flags;
         return 0;
     }
 
     if (strncmp(req, "SET_TORCH", 9U) == 0 &&
         (req[9] == ' ' || req[9] == '\t')) {
         long lvl = -1, cct = 50;
+        char mode_tok[24] = "";
         char extra = '\0';
-        int n = sscanf(req + 10, "%ld %ld %c", &lvl, &cct, &extra);
-        if (n != 1 && n != 2) return -EINVAL;
+        int n = sscanf(req + 10, "%ld %ld %23s %c", &lvl, &cct, mode_tok, &extra);
+        if (n < 1 || n > 3) return -EINVAL;
         if (lvl < 0 || lvl > 255 || cct < 0 || cct > 100) return -ERANGE;
+        if (n == 3) {
+            if (strcmp(mode_tok, "agent") == 0) {
+                owner = DIJUN_TORCH_OWNER_AGENT;
+            } else if (strcmp(mode_tok, "system") == 0) {
+                owner = DIJUN_TORCH_OWNER_SYSTEM;
+            } else if (strcmp(mode_tok, "sync_off") == 0) {
+                if (lvl != 0) return -EINVAL;
+                owner = DIJUN_TORCH_OWNER_SYSTEM;
+                flags |= DIJUN_TORCH_FLAG_SYNC_OFF;
+            } else if (strcmp(mode_tok, "probe") == 0) {
+                owner = DIJUN_TORCH_OWNER_AGENT;
+                flags |= DIJUN_TORCH_FLAG_PROBE_ONLY;
+            } else if (strcmp(mode_tok, "force_off") == 0) {
+                if (lvl != 0) return -EINVAL;
+                owner = DIJUN_TORCH_OWNER_AGENT;
+                flags |= DIJUN_TORCH_FLAG_FORCE_POWER_OFF;
+            } else {
+                return -EINVAL;
+            }
+        }
         *out_level = (uint32_t)lvl;
         *out_cct = (uint32_t)cct;
+        if (out_owner) *out_owner = owner;
+        if (out_flags) *out_flags = flags;
         return 0;
     }
 
-    /* Key=value form: level=.. / gear=.. / cct=.. / max_ma=.. / req_ma=.. */
+    /* Key=value form: level=.. / gear=.. / cct=.. / max_ma=.. / req_ma=.. / owner=.. /
+     * sync_off=.. / probe=.. / force_off=.. */
     int has_level = 0, has_gear = 0;
     long lvl = 0, gear = 0, cct = 50, req_ma = 0;
     int has_ma = 0;
@@ -327,6 +589,16 @@ static inline int dijun_torch_parse_request(const char *req,
         char *eq = strchr(line, '=');
         if (!eq || eq == line || eq[1] == '\0') return -EINVAL;
         *eq = '\0';
+        if (strcmp(line, "owner") == 0) {
+            if (strcmp(eq + 1, "agent") == 0) {
+                owner = DIJUN_TORCH_OWNER_AGENT;
+            } else if (strcmp(eq + 1, "system") == 0) {
+                owner = DIJUN_TORCH_OWNER_SYSTEM;
+            } else {
+                return -EINVAL;
+            }
+            continue;
+        }
         char *ep = NULL;
         errno = 0;
         long val = strtol(eq + 1, &ep, 10);
@@ -348,6 +620,15 @@ static inline int dijun_torch_parse_request(const char *req,
             if (val < 0 || val > (long)DIJUN_TORCH_MAX_TOTAL_MA) return -ERANGE;
             req_ma = val;
             has_ma = 1;
+        } else if (strcmp(line, "sync_off") == 0) {
+            if (val == 1) flags |= DIJUN_TORCH_FLAG_SYNC_OFF;
+            else if (val != 0) return -EINVAL;
+        } else if (strcmp(line, "probe") == 0) {
+            if (val == 1) flags |= DIJUN_TORCH_FLAG_PROBE_ONLY;
+            else if (val != 0) return -EINVAL;
+        } else if (strcmp(line, "force_off") == 0) {
+            if (val == 1) flags |= DIJUN_TORCH_FLAG_FORCE_POWER_OFF;
+            else if (val != 0) return -EINVAL;
         } else {
             return -EINVAL;
         }
@@ -361,8 +642,24 @@ static inline int dijun_torch_parse_request(const char *req,
     } else {
         return -EINVAL;
     }
+    /* Reject mutually exclusive special flags */
+    if ((flags & (flags - 1U)) != 0U) {
+        return -EINVAL;
+    }
+    if (((flags & DIJUN_TORCH_FLAG_SYNC_OFF) != 0U ||
+         (flags & DIJUN_TORCH_FLAG_FORCE_POWER_OFF) != 0U) && *out_level != 0U) {
+        return -EINVAL;
+    }
     *out_cct = (uint32_t)cct;
+    if (out_owner) *out_owner = owner;
+    if (out_flags) *out_flags = flags;
     return 0;
+}
+
+static inline int dijun_torch_parse_request(const char *req,
+                                            uint32_t *out_level,
+                                            uint32_t *out_cct) {
+    return dijun_torch_parse_request_ex(req, out_level, out_cct, NULL, NULL);
 }
 
 #ifdef __cplusplus

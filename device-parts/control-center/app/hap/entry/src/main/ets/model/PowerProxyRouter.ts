@@ -3,7 +3,7 @@
  *
  * Contract:
  *   - P0-09 HARD REDLINE: Physical power key ALWAYS uses stock com.ohos.sceneboard/PoweroffAbility.
- *     /chip_prod/etc/systemui/poweroff_config.json MUST NOT point to org.uniohos.device.services.
+ *     /chip_prod/etc/systemui/poweroff_config.json MUST NOT point to org.paeoniaos.device.services.
  *     Advanced Reboot (Recovery / Fastbootd / Bootloader) is launched exclusively inside Settings -> Device Services.
  *   - Reboot hardware contract (P1-20):
  *       recovery / fastbootd -> writes misc+0x1000 DJBC then normal reboot (auto-revokes owned DJBC on reboot error).

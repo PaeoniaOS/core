@@ -281,7 +281,7 @@ export class PowerDialog extends ViewPU {
       Column.width(ROW_ICON_BOX);
       Column.height(ROW_ICON_BOX);
       Column.backgroundColor(spec.getBg(th));
-      Column.borderRadius(10);
+      Column.borderRadius(Math.floor(ROW_ICON_BOX / 2));
       Column.justifyContent(FlexAlign.Center);
       Column.alignItems(HorizontalAlign.Center);
     }, Column);
@@ -532,7 +532,7 @@ export class PowerDialog extends ViewPU {
       Button.layoutWeight(2);
       Button.constraintSize({ minWidth: 0, minHeight: 44 });
       Button.padding({ left: 10, right: 10, top: 8, bottom: 8 });
-      Button.backgroundColor(th.dangerText);
+      Button.backgroundColor(th.dangerSolidBg);
       Button.borderRadius(CARD_RADIUS);
       Button.onClick(() => { this.confirmPending(); });
     }, Button);
@@ -564,7 +564,7 @@ registerNamedRoute((localStorage?: any) => new PowerDialog(
   {},
   (localStorage && typeof localStorage === "object") ? localStorage : readSharedHostLocalStorage()
 ), "", {
-  bundleName: "org.uniohos.device.services",
+  bundleName: "org.paeoniaos.device.services",
   moduleName: "entry",
   pagePath: "pages/PowerDialog",
   pageFullPath: "entry/src/main/ets/pages/PowerDialog",

@@ -4,7 +4,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -13,8 +15,16 @@ extern "C" {
 typedef enum dijun_gpu_engine {
     DIJUN_ENGINE_AUTO = 0,
     DIJUN_ENGINE_MALI_HYBRIS = 1,
-    DIJUN_ENGINE_PANVK_FALLBACK = 2
+    DIJUN_ENGINE_PANVK_FALLBACK = 2,
+    DIJUN_ENGINE_ANGLE_PANVK = 3
 } dijun_gpu_engine_t;
+
+typedef enum dijun_angle_triad_state {
+    DIJUN_ANGLE_TRIAD_UNDECIDED = 0,
+    DIJUN_ANGLE_TRIAD_READY = 1,
+    DIJUN_ANGLE_TRIAD_FALLBACK_MALI = 2,
+    DIJUN_ANGLE_TRIAD_FAIL_CLOSED = 3
+} dijun_angle_triad_state_t;
 
 typedef struct dijun_router_decision {
     dijun_gpu_engine_t configured_mode;
@@ -39,6 +49,18 @@ typedef struct dijun_router_decision {
 #define DIJUN_GLESV2_FALLBACK_DEFAULT        "/data/vendor/dijun/mali_hybris/fallback/libGLESv2_panvk_fallback.so"
 #define DIJUN_GLESV3_FALLBACK_DEFAULT        "/data/vendor/dijun/mali_hybris/fallback/libGLESv3_panvk_fallback.so"
 #define DIJUN_VK_FALLBACK_DEFAULT            "/data/vendor/dijun/mali_hybris/fallback/libvulkan_panfrost_fallback.so"
+#define DIJUN_ANGLE_EGL_VENDOR_DEFAULT       "/vendor/lib64/angle/libEGL_angle.so"
+#define DIJUN_ANGLE_EGL_VENDOR_HYBRIS        "/vendor/lib64/mali_hybris/angle/libEGL_angle.so"
+#define DIJUN_ANGLE_EGL_VENDOR_ROOT          "/vendor/lib64/libEGL_angle.so"
+#define DIJUN_ANGLE_EGL_HOTBIND_DEFAULT      "/data/vendor/dijun/mali_hybris/angle/libEGL_angle.so"
+#define DIJUN_ANGLE_GLESV2_VENDOR_DEFAULT    "/vendor/lib64/angle/libGLESv2_angle.so"
+#define DIJUN_ANGLE_GLESV2_VENDOR_HYBRIS     "/vendor/lib64/mali_hybris/angle/libGLESv2_angle.so"
+#define DIJUN_ANGLE_GLESV2_VENDOR_ROOT       "/vendor/lib64/libGLESv2_angle.so"
+#define DIJUN_ANGLE_GLESV2_HOTBIND_DEFAULT   "/data/vendor/dijun/mali_hybris/angle/libGLESv2_angle.so"
+/* NOTE: /vendor/lib64/libvulkan_panfrost.so is occupied by the dual-engine router
+ * libvulkan_dijun_dual.so and MUST NOT be overwritten or probed as the real PanVK ICD. */
+#define DIJUN_PANVK_ICD_VENDOR_FALLBACK      "/vendor/lib64/mali_hybris/fallback/libvulkan_panfrost_fallback.so"
+#define DIJUN_PANVK_ICD_HOTBIND_DEFAULT      "/data/vendor/dijun/mali_hybris/fallback/libvulkan_panfrost_fallback.so"
 #define DIJUN_MALI_SO_STAGED                 "/data/vendor/dijun/mali_hybris/os4_lib64/libGLES_mali.so"
 #define DIJUN_MALI_SO_STAGED_HYBRIS          "/data/vendor/dijun/mali_hybris/lib64/libGLES_mali.so"
 #define DIJUN_MALI_SO_VENDOR_BIONIC          "/vendor/lib64/mali_hybris/bionic/libGLES_mali.so"
@@ -65,11 +87,185 @@ static inline int dijun_panvk_allow_afbc_enabled(void) {
     return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
 }
 
+/* Wave G2-GPU: PanVK overtake 3-move capability observation & RTUv2 guard.
+ * Applies exclusively to the open-source PanVK / ANGLE-on-PanVK path;
+ * closed-source Mali-Hybris behavior and default=mali baseline stay untouched. */
+#define DIJUN_PANVK_RTUV2_MODE_ENV           "DIJUN_PANVK_RTUV2_MODE"
+
+typedef enum dijun_panvk_rtuv2_mode {
+    DIJUN_PANVK_RTUV2_PASSTHROUGH = 0,
+    DIJUN_PANVK_RTUV2_DENY = 1
+} dijun_panvk_rtuv2_mode_t;
+
+typedef struct dijun_panvk_caps_policy {
+    int                      el0_cache_sync_enabled;
+    int                      monotonic_flush_id_enabled;
+    int                      dvs_enabled;
+    int                      hsr_prepass_enabled;
+    int                      te_crc_enabled;
+    int                      zero_regular_grow_on_gpf;
+    int                      allow_transient_gpf;
+    int                      allow_afbc;
+    dijun_panvk_rtuv2_mode_t rtuv2_mode;
+    int                      rtuv2_opt_in_enabled;
+    int                      rtuv2_soft_rt_requested;
+    uint32_t                 rtuv2_wide_width_hint;
+} dijun_panvk_caps_policy_t;
+
+static inline int dijun_panvk_debug_has_token(const char *debug_str, const char *tok) {
+    if (!debug_str || !debug_str[0] || !tok || !tok[0]) return 0;
+    const size_t tlen = strlen(tok);
+    const char *p = debug_str;
+    while (*p != '\0') {
+        while (*p == ',' || *p == ' ' || *p == '\t' || *p == ':') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != ',' && *p != ' ' && *p != '\t' && *p != ':') p++;
+        size_t len = (size_t)(p - start);
+        if (len == tlen && memcmp(start, tok, tlen) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline void dijun_panvk_eval_caps_policy(dijun_panvk_caps_policy_t *out_policy) {
+    if (!out_policy) return;
+    memset(out_policy, 0, sizeof(*out_policy));
+
+    const char *panvk_dbg = getenv("PANVK_DEBUG");
+    const char *pan_mesa_dbg = getenv("PAN_MESA_DEBUG");
+    const char *enable_rtuv2 = getenv("PANVK_ENABLE_RTUV2");
+    const char *user_sync = getenv("PANVK_KBASE_USER_CACHE_SYNC");
+    const char *transient_gpf = getenv("PANVK_KBASE_ALLOW_TRANSIENT_GPF");
+    const char *rtuv2_mode = getenv(DIJUN_PANVK_RTUV2_MODE_ENV);
+
+    const int no_user_sync_env = (user_sync && strcmp(user_sync, "0") == 0) ? 1 : 0;
+    const int no_user_sync_dbg = dijun_panvk_debug_has_token(panvk_dbg, "no_user_mmap_sync");
+
+    out_policy->el0_cache_sync_enabled = (!no_user_sync_env && !no_user_sync_dbg) ? 1 : 0;
+    out_policy->monotonic_flush_id_enabled = 1;
+    out_policy->dvs_enabled = dijun_panvk_debug_has_token(panvk_dbg, "no_dvs") ? 0 : 1;
+    out_policy->hsr_prepass_enabled = dijun_panvk_debug_has_token(panvk_dbg, "no_hsr_prepass") ? 0 : 1;
+    out_policy->te_crc_enabled = dijun_panvk_debug_has_token(panvk_dbg, "no_crc") ? 0 : 1;
+    /* Regular textures / FBOs / buffers are unconditionally GPF-free on CSF. */
+    out_policy->zero_regular_grow_on_gpf = 1;
+    out_policy->allow_transient_gpf =
+        (transient_gpf && (strcmp(transient_gpf, "1") == 0 || strcmp(transient_gpf, "true") == 0))
+            ? 1
+            : 0;
+    out_policy->allow_afbc = dijun_panvk_allow_afbc_enabled();
+
+    int deny_rt = dijun_panvk_debug_has_token(panvk_dbg, "no_rt");
+    if (rtuv2_mode && rtuv2_mode[0]) {
+        if (strcmp(rtuv2_mode, "deny") == 0 || strcmp(rtuv2_mode, "0") == 0 ||
+            strcmp(rtuv2_mode, "off") == 0 || strcmp(rtuv2_mode, "disable") == 0) {
+            deny_rt = 1;
+        }
+    }
+    out_policy->rtuv2_mode = deny_rt ? DIJUN_PANVK_RTUV2_DENY : DIJUN_PANVK_RTUV2_PASSTHROUGH;
+    out_policy->rtuv2_soft_rt_requested = dijun_panvk_debug_has_token(panvk_dbg, "soft_rt");
+    out_policy->rtuv2_opt_in_enabled =
+        (!deny_rt &&
+         (dijun_panvk_debug_has_token(panvk_dbg, "rtuv2") ||
+          dijun_panvk_debug_has_token(pan_mesa_dbg, "rtuv2") ||
+          (enable_rtuv2 && (strcmp(enable_rtuv2, "1") == 0 || strcmp(enable_rtuv2, "true") == 0)) ||
+          out_policy->rtuv2_soft_rt_requested))
+            ? 1
+            : 0;
+
+    if (dijun_panvk_debug_has_token(panvk_dbg, "rtuv2_wide16")) {
+        out_policy->rtuv2_wide_width_hint = 16U;
+    } else if (dijun_panvk_debug_has_token(panvk_dbg, "rtuv2_wide8")) {
+        out_policy->rtuv2_wide_width_hint = 8U;
+    } else if (out_policy->rtuv2_soft_rt_requested) {
+        out_policy->rtuv2_wide_width_hint = 4U;
+    } else {
+        out_policy->rtuv2_wide_width_hint = 8U;
+    }
+}
+
+static inline int dijun_panvk_is_rtuv2_extension_name(const char *ext_name) {
+    if (!ext_name) return 0;
+    return (strcmp(ext_name, "VK_KHR_acceleration_structure") == 0 ||
+            strcmp(ext_name, "VK_KHR_ray_query") == 0 ||
+            strcmp(ext_name, "VK_KHR_deferred_host_operations") == 0)
+               ? 1
+               : 0;
+}
+
+static inline int dijun_panvk_is_rtuv2_proc_name(const char *proc_name) {
+    if (!proc_name) return 0;
+    static const char *const k_rt_procs[] = {
+        "vkCreateAccelerationStructureKHR",
+        "vkDestroyAccelerationStructureKHR",
+        "vkCmdBuildAccelerationStructuresKHR",
+        "vkCmdBuildAccelerationStructuresIndirectKHR",
+        "vkBuildAccelerationStructuresKHR",
+        "vkCopyAccelerationStructureKHR",
+        "vkCopyAccelerationStructureToMemoryKHR",
+        "vkCopyMemoryToAccelerationStructureKHR",
+        "vkWriteAccelerationStructuresPropertiesKHR",
+        "vkCmdCopyAccelerationStructureKHR",
+        "vkCmdCopyAccelerationStructureToMemoryKHR",
+        "vkCmdCopyMemoryToAccelerationStructureKHR",
+        "vkGetAccelerationStructureDeviceAddressKHR",
+        "vkCmdWriteAccelerationStructuresPropertiesKHR",
+        "vkGetDeviceAccelerationStructureCompatibilityKHR",
+        "vkGetAccelerationStructureBuildSizesKHR",
+        "vkCreateDeferredOperationKHR",
+        "vkDestroyDeferredOperationKHR",
+        "vkGetDeferredOperationMaxConcurrencyKHR",
+        "vkGetDeferredOperationResultKHR",
+        "vkDeferredOperationJoinKHR",
+    };
+    for (size_t i = 0U; i < sizeof(k_rt_procs) / sizeof(k_rt_procs[0]); ++i) {
+        if (strcmp(proc_name, k_rt_procs[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline size_t dijun_panvk_format_caps_summary(const dijun_panvk_caps_policy_t *policy,
+                                                     char *buf, size_t cap) {
+    if (!policy || !buf || cap == 0U) return 0U;
+    int n = snprintf(
+        buf, cap,
+        "el0_sync=%d flush_id=%d dvs=%d hsr=%d te=%d zero_gpf=%d "
+        "afbc=%d rtuv2=%s opt_in=%d wide=%u soft_rt=%d",
+        policy->el0_cache_sync_enabled,
+        policy->monotonic_flush_id_enabled,
+        policy->dvs_enabled,
+        policy->hsr_prepass_enabled,
+        policy->te_crc_enabled,
+        policy->zero_regular_grow_on_gpf,
+        policy->allow_afbc,
+        policy->rtuv2_mode == DIJUN_PANVK_RTUV2_DENY ? "deny" : "passthrough",
+        policy->rtuv2_opt_in_enabled,
+        policy->rtuv2_wide_width_hint,
+        policy->rtuv2_soft_rt_requested);
+    return (n > 0) ? (size_t)n : 0U;
+}
+
 void dijun_router_eval(const char *opt_conf_path,
                        const char *opt_proc_override,
                        dijun_router_decision_t *out_decision);
 
 void dijun_router_mark_fallback(dijun_router_decision_t *decision, const char *why);
+void dijun_router_mark_mali_fallback(dijun_router_decision_t *decision, const char *why);
+
+/* Process-level atomic ANGLE-on-PanVK triad latch (shared across EGL/GLESv2/GLESv3/VK)
+ * so all subsystems agree strictly on READY, FALLBACK_MALI, or FAIL_CLOSED. */
+int dijun_angle_triad_resolve_once(int auto_fallback_allowed,
+                                   const char *self_probe_sym,
+                                   const void *addr_in_self,
+                                   void **out_vk_hdl,
+                                   void **out_gles_hdl,
+                                   void **out_egl_hdl,
+                                   char *out_reason,
+                                   size_t reason_cap);
+void dijun_angle_triad_reset_for_test(void);
 
 const char *dijun_router_engine_name(dijun_gpu_engine_t eng);
 

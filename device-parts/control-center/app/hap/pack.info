@@ -1,11 +1,11 @@
 {
   "summary": {
     "app": {
-      "bundleName": "org.uniohos.device.services",
+      "bundleName": "org.paeoniaos.device.services",
       "bundleType": "app",
       "version": {
-        "code": 3000001,
-        "name": "3.0.1"
+        "code": 3000004,
+        "name": "3.0.4"
       }
     },
     "modules": [
@@ -37,6 +37,30 @@
             "type": "sys/commonUI"
           },
           {
+            "name": "DisplayColorExtAbility",
+            "type": "sys/commonUI"
+          },
+          {
+            "name": "BatteryExtAbility",
+            "type": "sys/commonUI"
+          },
+          {
+            "name": "AudioHapticsExtAbility",
+            "type": "sys/commonUI"
+          },
+          {
+            "name": "PrivacyPurifyExtAbility",
+            "type": "sys/commonUI"
+          },
+          {
+            "name": "AndroidCompatExtAbility",
+            "type": "sys/commonUI"
+          },
+          {
+            "name": "SystemToolsExtAbility",
+            "type": "sys/commonUI"
+          },
+          {
             "name": "PowerDialogExtAbility",
             "type": "sysDialog/common"
           },
@@ -47,6 +71,18 @@
           {
             "name": "GameBridgeExtAbility",
             "type": "service"
+          },
+          {
+            "name": "EuiccManagerUIExtension",
+            "type": "sys/commonUI"
+          },
+          {
+            "name": "SoftwareUpdateUIExtension",
+            "type": "sys/commonUI"
+          },
+          {
+            "name": "LocalBackupExtAbility",
+            "type": "sys/commonUI"
           }
         ],
         "distro": {

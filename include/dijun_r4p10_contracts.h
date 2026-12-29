@@ -13,7 +13,7 @@
  * Contracts covered:
  *   - Contract A: /data/vendor/dijun/game_bridge.state v1 schema, boot_id/TTL/monotonic
  *                 freshness rules, deprecated key rejection, and normal vs game bypass decoupling
- *   - Contract B: SpatialDap Atmos DAX3 profile (UI 0..4 <-> DSP 0..3) bidirectional mapping,
+ *   - Contract B: SpatialDap / spatial audio effect backend profile (UI 0..4 <-> DSP 0..3) bidirectional mapping,
  *                 BT spatial audio, head tracker enable, and recenter sequence keys
  *   - Contract C: perf_daemon monotonic progress watchdog and thermal_scene.state v2
  *                 extension keys (anti-stale-game-refresh invariant + tz_valid_mask)
@@ -324,7 +324,7 @@ static inline bool dijun_r4p10_should_engage_bypass(
 }
 
 /* ============================================================================
- * CONTRACT B: SpatialDap Atmos DAX3 + Spatial Audio + Head Tracker Unified Keys
+ * CONTRACT B: SpatialDap / spatial audio effect backend + Spatial Audio + Head Tracker Unified Keys
  * ============================================================================
  * Unified parameter keys across UI (DeviceServices), Audio VDI, Sidecar, and BT:
  *   - spatial_dap_dax3_profile:
@@ -370,7 +370,7 @@ typedef enum {
     DIJUN_R4P10_DAX3_DSP_COUNT   = 4
 } dijun_r4p10_dax3_dsp_profile_t;
 
-/* Pure C inline bidirectional DAX3 lookup tables (Fail-Closed on out-of-range inputs) */
+/* Pure C inline bidirectional spatial audio effect lookup tables (Fail-Closed on out-of-range inputs) */
 static inline int32_t dijun_r4p10_dax3_ui_to_dsp(uint32_t ui_profile)
 {
     static const int32_t kUiToDsp[DIJUN_R4P10_DAX3_UI_COUNT] = {
@@ -551,7 +551,7 @@ DIJUN_R4P10_STATIC_ASSERT(DIJUN_R4P10_THERMAL_SCENE_SCHEMA_V2 == 2U,
 #endif
 
 /* ============================================================================
- * TypeScript Mirror Reference (for org.uniohos.device.services ArkTS modules)
+ * TypeScript Mirror Reference (for org.paeoniaos.device.services ArkTS modules)
  * ============================================================================
  * export const DIJUN_R4P10_CONTRACTS = {
  *   GAME_BRIDGE_PATH: '/data/vendor/dijun/game_bridge.state',

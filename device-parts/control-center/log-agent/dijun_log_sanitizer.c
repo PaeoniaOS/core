@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0
  * dijun_log_sanitizer.c - Mandatory linear-time local privacy sanitizer.
  *
- * Covers 18 structured & unstructured PII categories:
+ * Covers 22 structured & unstructured PII categories:
  *   IMEI, IMSI, ICCID, SN, UDID, phone, email, Wi-Fi SSID, Wi-Fi BSSID,
  *   Wi-Fi PSK, password KV, MAC address, public IPv4, IPv6, precise GPS
- *   coordinates, Bearer/Basic/API/Auth tokens, Cookie/Set-Cookie headers,
- *   and multi-line PEM private key blocks.
+ *   coordinates, Bearer/Basic/API/Geo/Cloud tokens, Cookie/Set-Cookie headers,
+ *   multi-line PEM private key blocks, factory SNO, CTA license code,
+ *   fingerprint UID, and camera module FuseID.
  *
  * Zero regex backtracking, zero network access, zero bypass switches.
  */
@@ -38,7 +39,11 @@ static const char *const kCatKeys[SAN_CAT_COUNT] = {
     "gpsCoord",
     "token",
     "cookie",
-    "privateKey"
+    "privateKey",
+    "sno",
+    "cta",
+    "fpUid",
+    "camFuseId"
 };
 
 static const char *const kCatLabelsZh[SAN_CAT_COUNT] = {
@@ -59,7 +64,11 @@ static const char *const kCatLabelsZh[SAN_CAT_COUNT] = {
     "精确经纬度",
     "认证令牌 Token",
     "Cookie 会话",
-    "私钥块"
+    "私钥块",
+    "出厂号 SNO",
+    "CTA 入网码",
+    "指纹标识 UID",
+    "相机模组 FuseID"
 };
 
 static const char *const kRedactedTag[SAN_CAT_COUNT] = {
@@ -80,7 +89,11 @@ static const char *const kRedactedTag[SAN_CAT_COUNT] = {
     "[REDACTED:GEO]",
     "[REDACTED:TOKEN]",
     "[REDACTED:COOKIE]",
-    "[REDACTED:PRIVATE_KEY]"
+    "[REDACTED:PRIVATE_KEY]",
+    "[REDACTED:SNO]",
+    "[REDACTED:CTA]",
+    "[REDACTED:FP_UID]",
+    "[REDACTED:CAM_FUSE_ID]"
 };
 
 const char *dijun_san_cat_key(dijun_san_cat_t cat) {
@@ -240,25 +253,48 @@ static int luhn_valid_15(const uint8_t *p) {
     return (sum % 10) == 0;
 }
 
-/* PEM header / footer detection */
+/* PEM header / footer detection: scan ALL occurrences of BEGIN/END on the line
+ * so "-----BEGIN CERTIFICATE----- ... <PEM-PRIV-KEY-BEGIN>" is caught cleanly. */
 static int line_has_pem_begin(const uint8_t *buf, size_t len, size_t *pos_out) {
-    size_t p = 0U;
-    if (!find_ci(buf, len, "-----BEGIN ", &p)) return 0;
-    size_t q = 0U;
-    if (!find_ci(buf + p + 11U, len - (p + 11U), "PRIVATE KEY-----", &q)) return 0;
-    if (q > 40U) return 0;
-    if (pos_out) *pos_out = p;
-    return 1;
+    size_t off = 0U;
+    while (off + 27U <= len) {
+        size_t rel = 0U;
+        if (!find_ci(buf + off, len - off, "-----BEGIN ", &rel)) return 0;
+        size_t p = off + rel;
+        size_t after = p + 11U;
+        size_t rem = len - after;
+        size_t search_len = (rem > 56U) ? 56U : rem;
+        size_t q = 0U;
+        if (find_ci(buf + after, search_len, "PRIVATE KEY-----", &q) && q <= 40U) {
+            if (!find_ci(buf + after, q, "-----", NULL)) {
+                if (pos_out) *pos_out = p;
+                return 1;
+            }
+        }
+        off = after;
+    }
+    return 0;
 }
 
 static int line_has_pem_end(const uint8_t *buf, size_t len, size_t *end_after_out) {
-    size_t p = 0U;
-    if (!find_ci(buf, len, "-----END ", &p)) return 0;
-    size_t q = 0U;
-    if (!find_ci(buf + p + 9U, len - (p + 9U), "PRIVATE KEY-----", &q)) return 0;
-    if (q > 40U) return 0;
-    if (end_after_out) *end_after_out = p + 9U + q + 16U;
-    return 1;
+    size_t off = 0U;
+    while (off + 25U <= len) {
+        size_t rel = 0U;
+        if (!find_ci(buf + off, len - off, "-----END ", &rel)) return 0;
+        size_t p = off + rel;
+        size_t after = p + 9U;
+        size_t rem = len - after;
+        size_t search_len = (rem > 56U) ? 56U : rem;
+        size_t q = 0U;
+        if (find_ci(buf + after, search_len, "PRIVATE KEY-----", &q) && q <= 40U) {
+            if (!find_ci(buf + after, q, "-----", NULL)) {
+                if (end_after_out) *end_after_out = after + q + 16U;
+                return 1;
+            }
+        }
+        off = after;
+    }
+    return 0;
 }
 
 /* Structured Key-Value rules ordered longest/most-specific first */
@@ -286,7 +322,29 @@ static const kv_rule_t kKvRules[] = {
     { "auth_token",             SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
     { "id_token",               SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
     { "client_secret",          SAN_CAT_PASSWORD,   4, 0, 0, 0, 0 },
+    { "secret_access_key",      SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "x-tencent-key",          SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "cloud_api_key",          SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "x-amap-key",             SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "x-baidu-ak",             SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "location_key",           SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "location_ak",            SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "tencent_key",            SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "tencentkey",             SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "tencent_sk",             SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "access_key",             SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
     { "secret_key",             SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "api_secret",             SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "apisecret",              SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "app_secret",             SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "gaode_key",              SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "amap_key",               SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "amapkey",                SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "baidu_ak",               SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "baidu_sk",               SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "lbs_key",                SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "geo_key",                SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
+    { "map_key",                SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
     { "api_key",                SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
     { "apikey",                 SAN_CAT_TOKEN,      4, 0, 0, 0, 0 },
     { "token",                  SAN_CAT_TOKEN,      8, 0, 0, 0, 0 },
@@ -350,6 +408,46 @@ static const kv_rule_t kKvRules[] = {
     { "chip_sn",                SAN_CAT_SN,         4, 0, 0, 0, 0 },
     { "sn",                     SAN_CAT_SN,         6, 0, 0, 0, 1 },
 
+    /* Factory SNO & CTA license code */
+    { "ro.boot.sno",            SAN_CAT_SNO,        4, 0, 0, 0, 1 },
+    { "ro.xiaomi.sno",          SAN_CAT_SNO,        4, 0, 0, 0, 1 },
+    { "persist.sys.sno",        SAN_CAT_SNO,        4, 0, 0, 0, 1 },
+    { "factory_sno",            SAN_CAT_SNO,        4, 0, 0, 0, 0 },
+    { "device_sno",             SAN_CAT_SNO,        4, 0, 0, 0, 0 },
+    { "mi_sno",                 SAN_CAT_SNO,        4, 0, 0, 0, 0 },
+    { "sno",                    SAN_CAT_SNO,        6, 0, 0, 0, 1 },
+
+    { "ro.boot.cta",            SAN_CAT_CTA,        4, 0, 0, 0, 1 },
+    { "cta_license",            SAN_CAT_CTA,        4, 0, 0, 0, 0 },
+    { "cta_number",             SAN_CAT_CTA,        4, 0, 0, 0, 0 },
+    { "cta_code",               SAN_CAT_CTA,        4, 0, 0, 0, 0 },
+    { "cta_id",                 SAN_CAT_CTA,        4, 0, 0, 0, 0 },
+    { "cta_no",                 SAN_CAT_CTA,        4, 0, 0, 0, 0 },
+    { "cta",                    SAN_CAT_CTA,        6, 0, 0, 0, 1 },
+
+    /* Fingerprint UID & Camera module FuseID */
+    { "fingerprint_uid",        SAN_CAT_FP_UID,     4, 0, 0, 0, 0 },
+    { "finger_uid",             SAN_CAT_FP_UID,     4, 0, 0, 0, 0 },
+    { "fp_template_id",         SAN_CAT_FP_UID,     4, 0, 0, 0, 0 },
+    { "fp_enroll_id",           SAN_CAT_FP_UID,     4, 0, 0, 0, 0 },
+    { "goodix_uid",             SAN_CAT_FP_UID,     4, 0, 0, 0, 0 },
+    { "biometric_uid",          SAN_CAT_FP_UID,     4, 0, 0, 0, 0 },
+    { "fp_uid",                 SAN_CAT_FP_UID,     4, 0, 0, 0, 0 },
+    { "fpuid",                  SAN_CAT_FP_UID,     4, 0, 0, 0, 0 },
+    { "fpid",                   SAN_CAT_FP_UID,     4, 0, 0, 0, 1 },
+
+    { "sensor_fuse_id",         SAN_CAT_CAM_FUSE_ID, 4, 0, 0, 0, 0 },
+    { "camera_fuse_id",         SAN_CAT_CAM_FUSE_ID, 4, 0, 0, 0, 0 },
+    { "module_fuse_id",         SAN_CAT_CAM_FUSE_ID, 4, 0, 0, 0, 0 },
+    { "camerafuseid",           SAN_CAT_CAM_FUSE_ID, 4, 0, 0, 0, 0 },
+    { "modulefuseid",           SAN_CAT_CAM_FUSE_ID, 4, 0, 0, 0, 0 },
+    { "sensorfuseid",           SAN_CAT_CAM_FUSE_ID, 4, 0, 0, 0, 0 },
+    { "cam_fuse_id",            SAN_CAT_CAM_FUSE_ID, 4, 0, 0, 0, 0 },
+    { "cam_fuseid",             SAN_CAT_CAM_FUSE_ID, 4, 0, 0, 0, 0 },
+    { "camfuseid",              SAN_CAT_CAM_FUSE_ID, 4, 0, 0, 0, 0 },
+    { "fuse_id",                SAN_CAT_CAM_FUSE_ID, 4, 0, 0, 0, 0 },
+    { "fuseid",                 SAN_CAT_CAM_FUSE_ID, 4, 0, 0, 0, 0 },
+
     { "device_udid",            SAN_CAT_UDID,       8, 0, 0, 0, 0 },
     { "ohos_udid",              SAN_CAT_UDID,       8, 0, 0, 0, 0 },
     { "udid",                   SAN_CAT_UDID,       8, 0, 0, 0, 0 },
@@ -394,9 +492,25 @@ static int looks_like_decimal_coord(const uint8_t *v, size_t vlen, int max_abs) 
     return (i - frac_start) >= 4U;
 }
 
+/* Strictly matches ONLY a single whole-value "[REDACTED:<UPPER_TAG>]" token.
+ * Rejects bypass concatenations such as "[REDACTED:A][REDACTED:B]real" or "[REDACTED:A]; sid=real". */
+static int is_strict_single_redacted_tag(const uint8_t *v, size_t vlen) {
+    static const char kPref[] = "[REDACTED:";
+    const size_t plen = sizeof(kPref) - 1U;
+    if (vlen < plen + 2U || vlen > plen + 24U) return 0;
+    if (memcmp(v, kPref, plen) != 0 || v[vlen - 1U] != ']') return 0;
+    for (size_t k = plen; k + 1U < vlen; ++k) {
+        uint8_t c = v[k];
+        if (!((c >= 'A' && c <= 'Z') || is_ascii_digit(c) || c == '_')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int value_is_placeholder(const uint8_t *v, size_t vlen) {
     if (vlen == 0U) return 1;
-    if (vlen >= 10U && memcmp(v, "[REDACTED:", 10U) == 0) return 1;
+    if (is_strict_single_redacted_tag(v, vlen)) return 1;
     if ((vlen == 4U && match_ci(v, vlen, 0U, "null")) ||
         (vlen == 4U && match_ci(v, vlen, 0U, "none")) ||
         (vlen == 5U && match_ci(v, vlen, 0U, "false")) ||
@@ -411,6 +525,22 @@ static int value_is_placeholder(const uint8_t *v, size_t vlen) {
         if (v[i] == '*' || v[i] == 'x' || v[i] == 'X') mask_chars++;
     }
     if (vlen >= 3U && mask_chars == vlen) return 1;
+    return 0;
+}
+
+static int header_value_already_redacted(const kv_rule_t *kr, const uint8_t *v, size_t vlen) {
+    if (is_strict_single_redacted_tag(v, vlen)) return 1;
+    if (kr->cat == SAN_CAT_TOKEN && kr->allow_spaces_unquoted) {
+        static const char *const kSchemes[] = { "Bearer ", "Basic ", "Token ", "OAuth " };
+        for (size_t s = 0U; s < sizeof(kSchemes) / sizeof(kSchemes[0]); ++s) {
+            size_t sl = strlen(kSchemes[s]);
+            if (vlen > sl && match_ci(v, vlen, 0U, kSchemes[s])) {
+                size_t p = sl;
+                while (p < vlen && (v[p] == ' ' || v[p] == '\t')) p++;
+                if (is_strict_single_redacted_tag(v + p, vlen - p)) return 1;
+            }
+        }
+    }
     return 0;
 }
 
@@ -520,7 +650,7 @@ static int pass_kv_and_headers(const uint8_t *in, size_t len, int is_partial_chu
             (match_ci(in, len, i, "Bearer ") || match_ci(in, len, i, "Basic "))) {
             size_t pref = match_ci(in, len, i, "Bearer ") ? 7U : 6U;
             size_t vstart = i + pref;
-            while (vstart < len && in[vstart] == ' ') vstart++;
+            while (vstart < len && (in[vstart] == ' ' || in[vstart] == '\0')) vstart++;
             size_t vend = vstart;
             while (vend < len) {
                 uint8_t c = in[vend];
@@ -555,10 +685,13 @@ static int pass_kv_and_headers(const uint8_t *in, size_t len, int is_partial_chu
                 size_t after_k = i + klen;
                 if (after_k >= len) continue;
 
-                /* Optional closing quote for JSON key: "password": "secret" */
+                /* Optional closing quote for JSON key: "password": "secret".
+                 * Set json_quoted_key=1 ONLY when BOTH leading and trailing quotes match
+                 * (prevents x="1"Set-Cookie: "s=1"; auth=LEAK from misclassifying as JSON). */
                 size_t sep = after_k;
-                int json_quoted_key = (i > 0U && (in[i - 1U] == '"' || in[i - 1U] == '\''));
-                if (json_quoted_key && in[sep] == in[i - 1U]) {
+                int json_quoted_key = 0;
+                if (i > 0U && (in[i - 1U] == '"' || in[i - 1U] == '\'') && in[sep] == in[i - 1U]) {
+                    json_quoted_key = 1;
                     sep++;
                 } else if (is_ident_char(in[sep]) || in[sep] == '-') {
                     continue;
@@ -568,35 +701,91 @@ static int pass_kv_and_headers(const uint8_t *in, size_t len, int is_partial_chu
                 /* Skip C++ scope "::" */
                 if (in[sep] == ':' && sep + 1U < len && in[sep + 1U] == ':') continue;
                 size_t vpos = sep + 1U;
-                while (vpos < len && (in[vpos] == ' ' || in[vpos] == '\t')) vpos++;
-                if (vpos >= len) continue;
+                /* Skip spaces, tabs, and embedded NUL between separator and value (defeats api_key=\0SECRET) */
+                while (vpos < len && (in[vpos] == ' ' || in[vpos] == '\t' || in[vpos] == '\0')) vpos++;
+                int is_http_hdr_line = (kr->allow_spaces_unquoted && !json_quoted_key);
+                if (vpos >= len) {
+                    if (is_partial_chunk && is_http_hdr_line) {
+                        if (db_append(out, in + i, vpos - i) != 0) return -ENOMEM;
+                        if (db_append_str(out, kRedactedTag[kr->cat]) != 0) return -ENOMEM;
+                        if (out_cont_hdr_cat) *out_cont_hdr_cat = (int)kr->cat;
+                        record_hit(stats, line_mask, kr->cat);
+                        i = len;
+                        matched = 1;
+                        break;
+                    }
+                    continue;
+                }
+                if (in[vpos] == '\r' || in[vpos] == '\n') continue;
 
+                /* Raw HTTP headers (Cookie/Set-Cookie/Authorization/Proxy-Authorization, non-JSON)
+                 * MUST redact the entire line through EOL regardless of quotes, ']', '}', or '\0'. */
                 uint8_t quote = 0U;
-                if (in[vpos] == '"' || in[vpos] == '\'') {
+                if (!is_http_hdr_line && (in[vpos] == '"' || in[vpos] == '\'')) {
                     quote = in[vpos];
                     vpos++;
                 }
                 size_t vend = vpos;
-                if (quote) {
-                    while (vend < len && in[vend] != quote) {
-                        if (in[vend] == '\\' && vend + 1U < len) vend += 2U;
-                        else vend++;
+                if (is_http_hdr_line) {
+                    while (vend < len && in[vend] != '\r' && in[vend] != '\n') {
+                        vend++;
+                    }
+                    if (!is_partial_chunk || vend < len) {
+                        while (vend > vpos && (in[vend - 1U] == ' ' || in[vend - 1U] == '\t')) {
+                            vend--;
+                        }
+                    }
+                } else if (quote) {
+                    /* Strictly stop before CR/LF so single-line unclosed quotes never swallow '\n' */
+                    while (vend < len && in[vend] != quote && in[vend] != '\r' && in[vend] != '\n') {
+                        if (in[vend] == '\\' && vend + 1U < len &&
+                            in[vend + 1U] != '\r' && in[vend + 1U] != '\n') {
+                            vend += 2U;
+                        } else {
+                            vend++;
+                        }
                     }
                 } else if (kr->allow_spaces_unquoted) {
-                    /* For unquoted Cookie/Set-Cookie/Authorization headers, consume to EOL
-                     * (do NOT stop early at commas in Expires=Wed, 21 Oct... or multi-cookie lists;
-                     * only stop at ',' for JSON-quoted keys or closing '}'/']'). */
-                    while (vend < len && in[vend] != '\r' && in[vend] != '\n' &&
-                           in[vend] != '\0' && in[vend] != '}' && in[vend] != ']') {
-                        if (json_quoted_key && in[vend] == ',') break;
+                    /* JSON-quoted header key with unquoted value: track balanced [...]
+                     * so {"Cookie": a[0]; sid=REAL} and {"Cookie": [REDACTED:COOKIE]} never truncate at ']'. */
+                    int bdepth = 0;
+                    while (vend < len) {
+                        uint8_t c = in[vend];
+                        if (c == '[') {
+                            bdepth++;
+                            vend++;
+                            continue;
+                        }
+                        if (c == ']' && bdepth > 0) {
+                            bdepth--;
+                            vend++;
+                            continue;
+                        }
+                        if (c == '\r' || c == '\n' || c == '\0' ||
+                            c == '}' || c == ']' || c == ',') {
+                            break;
+                        }
                         vend++;
                     }
                     while (vend > vpos && (in[vend - 1U] == ' ' || in[vend - 1U] == '\t')) {
                         vend--;
                     }
                 } else {
+                    /* Track balanced [...] so "[REDACTED:A][REDACTED:B]real" is scanned in full,
+                     * while unmatched closing ']' still terminates bracketed wrappers like "[pwd=sec]". */
+                    int bdepth = 0;
                     while (vend < len) {
                         uint8_t c = in[vend];
+                        if (c == '[') {
+                            bdepth++;
+                            vend++;
+                            continue;
+                        }
+                        if (c == ']' && bdepth > 0) {
+                            bdepth--;
+                            vend++;
+                            continue;
+                        }
                         if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
                             c == ',' || c == ';' || c == '&' || c == '|' || c == ')' ||
                             c == ']' || c == '}' || c == '>' || c == '"' ||
@@ -608,8 +797,37 @@ static int pass_kv_and_headers(const uint8_t *in, size_t len, int is_partial_chu
                 }
 
                 size_t vlen = vend - vpos;
-                if (vlen < kr->min_val_len) continue;
-                if (value_is_placeholder(in + vpos, vlen)) continue;
+                int partial_open_hdr = (is_partial_chunk && is_http_hdr_line && vend == len);
+                if (partial_open_hdr) {
+                    /* Chunk 1 ends while raw HTTP header is still open before CR/LF:
+                     * NEVER drop continuation! If prefix is already a strict redacted tag,
+                     * keep prefix verbatim AND arm continuation so Chunk 2 suppresses any trailing
+                     * "; sid=REAL" (while a benign immediate "\n" in Chunk 2 stays 0-hit intact).
+                     * Otherwise fall through to redact & arm continuation regardless of short vlen. */
+                    if (header_value_already_redacted(kr, in + vpos, vlen)) {
+                        if (db_append(out, in + i, vend - i) != 0) return -ENOMEM;
+                        if (out_cont_hdr_cat) *out_cont_hdr_cat = (int)kr->cat;
+                        i = vend;
+                        matched = 1;
+                        break;
+                    }
+                } else if (vlen < kr->min_val_len || value_is_placeholder(in + vpos, vlen) ||
+                           header_value_already_redacted(kr, in + vpos, vlen)) {
+                    if (is_http_hdr_line) {
+                        /* Already scanned to EOL: emit verbatim and jump past vend to keep strict O(N) */
+                        if (db_append(out, in + i, vend - i) != 0) return -ENOMEM;
+                        i = vend;
+                        matched = 1;
+                        break;
+                    }
+                    continue;
+                }
+
+                /* Do not falsely redact Unix shell paths such as pwd=/data/local/tmp */
+                if (kr->cat == SAN_CAT_PASSWORD && strcmp(kr->key, "pwd") == 0 &&
+                    vlen >= 1U && in[vpos] == '/') {
+                    continue;
+                }
 
                 if (kr->digits_or_hex_only) {
                     int ok = 1;
@@ -625,12 +843,19 @@ static int pass_kv_and_headers(const uint8_t *in, size_t len, int is_partial_chu
                 if (kr->cat == SAN_CAT_PHONE && !value_is_phone_like(in + vpos, vlen)) {
                     continue;
                 }
-                if (kr->cat == SAN_CAT_SN) {
+                if (kr->cat == SAN_CAT_SN || kr->cat == SAN_CAT_SNO || kr->cat == SAN_CAT_CTA) {
                     int has_digit = 0;
                     for (size_t k = 0U; k < vlen; ++k) {
                         if (is_ascii_digit(in[vpos + k])) { has_digit = 1; break; }
                     }
                     if (!has_digit) continue;
+                }
+                if (kr->cat == SAN_CAT_FP_UID || kr->cat == SAN_CAT_CAM_FUSE_ID) {
+                    int has_hex = 0;
+                    for (size_t k = 0U; k < vlen; ++k) {
+                        if (is_ascii_hex(in[vpos + k])) { has_hex = 1; break; }
+                    }
+                    if (!has_hex) continue;
                 }
                 if (kr->cat == SAN_CAT_WIFI_BSSID) {
                     int hex_cnt = 0;
@@ -647,8 +872,8 @@ static int pass_kv_and_headers(const uint8_t *in, size_t len, int is_partial_chu
                     if (db_append_byte(out, quote) != 0) return -ENOMEM;
                     i = vend + 1U;
                 } else {
-                    if (is_partial_chunk && kr->allow_spaces_unquoted &&
-                        !quote && !json_quoted_key && vend == len && out_cont_hdr_cat) {
+                    if (is_partial_chunk && is_http_hdr_line &&
+                        vend == len && out_cont_hdr_cat) {
                         *out_cont_hdr_cat = (int)kr->cat;
                     }
                     i = vend;
@@ -994,14 +1219,37 @@ static int try_match_digit_id(const uint8_t *in, size_t len, size_t pos,
     return 0;
 }
 
+/* Match Xiaomi camera EEPROM dump hex FuseID suffix: EEPROM.backup_<10+ hex> */
+static int try_match_eeprom_fuse_suffix(const uint8_t *in, size_t len, size_t pos,
+                                        size_t *prefix_end_out, size_t *end_out) {
+    static const char kLit[] = "EEPROM.backup_";
+    const size_t llen = sizeof(kLit) - 1U;
+    if (pos + llen + 10U > len) return 0;
+    if (!match_ci(in, len, pos, kLit)) return 0;
+    size_t i = pos + llen;
+    while (i < len && is_ascii_hex(in[i])) i++;
+    if (i - (pos + llen) < 10U) return 0;
+    *prefix_end_out = pos + llen;
+    *end_out = i;
+    return 1;
+}
+
 /* Pass 3: unkeyed PII patterns */
 static int pass_unkeyed(const uint8_t *in, size_t len, dyn_buf_t *out,
                         dijun_san_stats_t *stats, uint32_t *line_mask) {
     size_t i = 0U;
     while (i < len) {
         size_t end = 0U;
+        size_t pfx_end = 0U;
         if (is_redacted_marker(in, len, i, &end)) {
             if (db_append(out, in + i, end - i) != 0) return -ENOMEM;
+            i = end;
+            continue;
+        }
+        if (try_match_eeprom_fuse_suffix(in, len, i, &pfx_end, &end)) {
+            if (db_append(out, in + i, pfx_end - i) != 0) return -ENOMEM;
+            if (db_append_str(out, kRedactedTag[SAN_CAT_CAM_FUSE_ID]) != 0) return -ENOMEM;
+            record_hit(stats, line_mask, SAN_CAT_CAM_FUSE_ID);
             i = end;
             continue;
         }
@@ -1131,11 +1379,11 @@ static int sanitize_segment(dijun_san_stream_t *st, const uint8_t *seg, size_t l
     uint32_t line_mask = 0U;
     if (len == 0U) return 0;
 
-    /* Pass 0: continuation of an oversized (>16KiB) unquoted Cookie/Authorization header */
+    /* Pass 0: continuation of an oversized (>16KiB) raw HTTP Cookie/Authorization header.
+     * Consume straight through CR/LF (never break early on '}', ']', quotes, or '\0'). */
     if (st->in_hdr_cat >= 0) {
         size_t end_i = 0U;
-        while (end_i < len && seg[end_i] != '\r' && seg[end_i] != '\n' &&
-               seg[end_i] != '\0' && seg[end_i] != '}' && seg[end_i] != ']') {
+        while (end_i < len && seg[end_i] != '\r' && seg[end_i] != '\n') {
             end_i++;
         }
         if (end_i < len) {
@@ -1210,31 +1458,8 @@ static int sanitize_segment(dijun_san_stream_t *st, const uint8_t *seg, size_t l
         return rc;
     }
 
-    /* Binary-safe: split on embedded NUL bytes so strings after '\0' are also sanitized */
-    const uint8_t *nul = (const uint8_t *)memchr(seg, '\0', len);
-    if (nul != NULL) {
-        size_t off = 0U;
-        while (off < len) {
-            const uint8_t *nz = (const uint8_t *)memchr(seg + off, '\0', len - off);
-            size_t rlen = nz ? (size_t)(nz - (seg + off)) : (len - off);
-            if (rlen > 0U) {
-                int rc = sanitize_segment(st, seg + off, rlen, nz ? 0 : is_partial_chunk, emit, emit_ctx);
-                if (rc != 0) return rc;
-            }
-            if (nz) {
-                uint8_t zero = 0U;
-                st->in_hdr_cat = -1;
-                if (st->stats) st->stats->bytes_out += 1U;
-                int rc = emit(&zero, 1U, emit_ctx);
-                if (rc != 0) return rc;
-                off += rlen + 1U;
-            } else {
-                break;
-            }
-        }
-        return 0;
-    }
-
+    /* Binary-safe direct scan across embedded NUL bytes (no premature split that would
+     * break api_key=\0SECRET or Set-Cookie: a\0sid=SECRET; non-header values still stop at '\0'). */
     dyn_buf_t mid = {0};
     dyn_buf_t fin = {0};
     int cont_hdr = -1;
@@ -1257,10 +1482,14 @@ static int sanitize_segment(dijun_san_stream_t *st, const uint8_t *seg, size_t l
 }
 
 static int split_near_sensitive_prefix(const uint8_t *buf, size_t cut) {
+    size_t p = cut;
+    while (p > 0U && (buf[p - 1U] == ' ' || buf[p - 1U] == '\t' || buf[p - 1U] == '\0')) {
+        p--;
+    }
+    if (p > 0U && (buf[p - 1U] == '=' || buf[p - 1U] == ':')) return 1;
     size_t back = (cut > 48U) ? (cut - 48U) : 0U;
     const uint8_t *w = buf + back;
     size_t wlen = cut - back;
-    if (cut > 0U && (buf[cut - 1U] == '=' || buf[cut - 1U] == ':')) return 1;
     if (find_ci(w, wlen, "bearer", NULL) ||
         find_ci(w, wlen, "basic", NULL) ||
         find_ci(w, wlen, "authorization", NULL) ||
@@ -1277,11 +1506,15 @@ static size_t choose_safe_split(const uint8_t *buf, size_t len) {
     size_t lo = len - DIJUN_SAN_OVERLAP_BYTES;
     size_t hi = (len > 128U) ? (len - 128U) : lo;
 
-    /* Pass A: prefer hard structural boundaries (NUL, '}', ']', '>', ')') */
+    /* Pass A: prefer hard structural boundaries ('}', ']', '>', ')', '\0')
+     * ONLY when NOT right after a sensitive header/keyword prefix. */
     for (size_t i = hi; i > lo; --i) {
         uint8_t c = buf[i];
-        if (c == '\0' || c == '}' || c == ']' || c == '>' || c == ')') {
-            return i + 1U;
+        if (c == '}' || c == ']' || c == '>' || c == ')' || c == '\0') {
+            size_t cand = i + 1U;
+            if (!split_near_sensitive_prefix(buf, cand)) {
+                return cand;
+            }
         }
     }
     /* Pass B: whitespace/comma/semicolon/ampersand NOT right after Bearer/Auth/Cookie/PEM/=/:/ */

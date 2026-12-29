@@ -2,23 +2,35 @@
   "string": [
     {
       "name": "app_name",
-      "value": "设备增强服务"
+      "value": "PaeoniaOS 设备增强"
     },
     {
       "name": "module_desc",
-      "value": "系统设置分类嵌入的设备增强服务、高级重启代理、256 级手电筒调光、游戏事件桥接与双栈隐私净化"
+      "value": "系统设置分类嵌入的 PaeoniaOS 设备增强服务、高级重启代理、256 级手电筒调光、游戏事件桥接与双栈隐私净化"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "设备增强服务分类子页"
+      "value": "PaeoniaOS 设备增强分类子页"
     },
     {
       "name": "EntryAbility_label",
-      "value": "设备增强服务"
+      "value": "PaeoniaOS 设备增强"
     },
     {
       "name": "SearchPathSystem_label",
-      "value": "系统"
+      "value": "系统和更新"
+    },
+    {
+      "name": "SearchPathDisplay_label",
+      "value": "显示和亮度"
+    },
+    {
+      "name": "SearchPathBattery_label",
+      "value": "电池"
+    },
+    {
+      "name": "SearchPathAppService_label",
+      "value": "应用和服务"
     },
     {
       "name": "SearchPathAccessibility_label",
@@ -38,7 +50,15 @@
     },
     {
       "name": "SectionSystemTools_summary",
-      "value": "高级重启电源菜单开关、一键脱敏诊断日志与游戏硬件桥接状态"
+      "value": "高级重启电源菜单与本地脱敏诊断日志"
+    },
+    {
+      "name": "SectionDisplayColor_label",
+      "value": "小米屏幕多屏同色"
+    },
+    {
+      "name": "SectionDisplayColor_summary",
+      "value": "小米屏幕多屏同色 CIE 2015、全链路 DC 调光、均匀性校准与护眼模式"
     },
     {
       "name": "SectionBattery_label",
@@ -46,7 +66,7 @@
     },
     {
       "name": "SectionBattery_summary",
-      "value": "充电上限、旁路供电、功率限制与 10W 无线反充"
+      "value": "充电上限、快充功率与旁路供电"
     },
     {
       "name": "SectionAudioHaptics_label",
@@ -62,7 +82,7 @@
     },
     {
       "name": "SectionTouchAssist_summary",
-      "value": "4 档边缘防误触、湿手触控与手套厚膜高灵敏模式"
+      "value": "4 档边缘防误触与游戏触控状态"
     },
     {
       "name": "SectionPrivacyPurify_label",
@@ -118,7 +138,7 @@
     },
     {
       "name": "QuickTile_desc",
-      "value": "手电筒 256 级无级调光与高级重启快捷面板"
+      "value": "控制中心手电筒 256 级无级调光面板"
     },
     {
       "name": "QuickTile_label",
@@ -139,6 +159,34 @@
     {
       "name": "perm_vibrate_reason",
       "value": "用于在调节手电筒亮度档位时提供线性马达触感反馈"
+    },
+    {
+      "name": "perm_internet_reason",
+      "value": "用于连接用户配置的更新源检查更新并流式下载系统更新包"
+    },
+    {
+      "name": "EuiccManager_label",
+      "value": "eSIM 实体卡管理"
+    },
+    {
+      "name": "EuiccManager_desc",
+      "value": "系统设置移动网络嵌入的实体 eSIM 卡扫码写卡、卡槽状态与号码管理工具"
+    },
+    {
+      "name": "SoftwareUpdate_label",
+      "value": "软件更新"
+    },
+    {
+      "name": "SoftwareUpdate_desc",
+      "value": "系统设置软件更新嵌入的在线检查、断点续传下载、本地安装包校验、后台 A/B 无缝热更与跨钥安全切换工具"
+    },
+    {
+      "name": "LocalBackup_label",
+      "value": "本地加密备份与恢复"
+    },
+    {
+      "name": "LocalBackup_summary",
+      "value": "AES-256-GCM 分块认证加密，支持 HDC、OTG U 盘与局域网飞牛 NAS"
     }
   ]
 }

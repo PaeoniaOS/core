@@ -15,6 +15,7 @@ assert.ok(ETS_DIR && fs.existsSync(ETS_DIR), "Usage: node test_wo_p2_03_anco_pla
 const mockEnv = {
   preparedAt: 0,
   paramVal: "0",
+  cacheReadyParam: "1",
   gmsModeParamVal: "off",
   miteePayParamVal: "0",
   privacyVerParam: "",
@@ -22,6 +23,16 @@ const mockEnv = {
   privacyEnableParam: "",
   privacyStatusParam: "",
   restartDeviceParam: "false",
+  batteryState: {
+    chargeLimit: 100,
+    normalBypassEnable: false,
+    bypass80: false,
+    ppsUnlock: true,
+    powerCapW: 90,
+    gameBypassEnable: false,
+    gameBypassSocMin: 80
+  },
+  batteryCalls: [],
   paramThrows: false,
   fusionEnabled: false,
   fusionCalls: [],
@@ -62,7 +73,8 @@ const mockEnv = {
       vendor_spec_mounted: true, binderfs_mounted: true, ledger_mount_count: 14,
       freezer_kind: "cgroupv1", cgroup_dir: "/sys/fs/cgroup/freezer/anco_hmos",
       thaw_lease_active: true, thaw_lease_rem_ms: 4200, broker_running: true,
-      brokers_declared: 40, param_prestart: "1", param_state: "running"
+      brokers_declared: 40, param_prestart: "1", param_state: "running",
+      p06_runtime_dir_state: "ok", isula_var_link_state: "ok_symlink"
     },
     freezerStatus: {
       version: "1.0.0-wo-p1-04", state: "FROZEN", screen: "OFF",
@@ -111,8 +123,15 @@ globalThis.__mockAnCoNative = {
   getStateJson() {
     return JSON.stringify({
       perfMode: 1, refreshMode: 0, gpuMode: 0, aod5s: true, forceAodOff: false,
-      dt2w: true, gameTouch: false, edgeLevel: 2, chargeLimit: 100, bypass80: false,
-      ppsUnlock: true, powerCapW: 90, nightGuard: true, reverse10w: false,
+      dt2w: true, gameTouch: false, edgeLevel: 2,
+      chargeLimit: mockEnv.batteryState.chargeLimit,
+      normalBypassEnable: mockEnv.batteryState.normalBypassEnable,
+      bypass80: mockEnv.batteryState.bypass80,
+      ppsUnlock: mockEnv.batteryState.ppsUnlock,
+      powerCapW: mockEnv.batteryState.powerCapW,
+      gameBypassEnable: mockEnv.batteryState.gameBypassEnable,
+      gameBypassSocMin: mockEnv.batteryState.gameBypassSocMin,
+      nightGuard: true, reverse10w: false,
       battPct: 80, battTempDeciC: 300, battHealthPct: 99, guardOnline: true,
       bypassArmedLive: false, bypassActiveLive: false, chargeEnableLive: true,
       smartChgHex: "0x00000000", hapPreset: 0, tapPct: 52, kbdPct: 46, ringPct: 58,
@@ -126,6 +145,17 @@ globalThis.__mockAnCoNative = {
   },
   getLastError() { return ""; },
   getRomVersion() { return "HarmonyOS-NEXT-7.0-dijun-r3p3"; },
+  setBattery(limit, normalBypass, ppsUnlock, powerCapW, _ng, _r10, gameBypass, gameSoc) {
+    mockEnv.batteryCalls.push({ limit, normalBypass, ppsUnlock, powerCapW, gameBypass, gameSoc });
+    mockEnv.batteryState.chargeLimit = Number(limit);
+    mockEnv.batteryState.normalBypassEnable = Boolean(normalBypass);
+    mockEnv.batteryState.bypass80 = Boolean(normalBypass);
+    mockEnv.batteryState.ppsUnlock = Boolean(ppsUnlock);
+    mockEnv.batteryState.powerCapW = Number(powerCapW);
+    mockEnv.batteryState.gameBypassEnable = Boolean(gameBypass);
+    mockEnv.batteryState.gameBypassSocMin = Number(gameSoc);
+    return true;
+  },
   async ancoGetStatusAsync() {
     mockEnv.nativeCalls.push({ fn: "ancoGetStatusAsync" });
     mockEnv.eventLog.push("native:ancoGetStatusAsync");
@@ -133,7 +163,10 @@ globalThis.__mockAnCoNative = {
     try {
       const obj = JSON.parse(mockEnv.statusJson);
       if (obj && obj.nativeStatus) {
-        obj.nativeStatusMtimeMs = mockEnv.preparedAt || 1;
+        const baseStamp = mockEnv.preparedAt || 1;
+        obj.nativeStatusMtimeMs = (mockEnv.paramVal === "0" && baseStamp >= Date.now())
+          ? Math.max(1, Date.now() - 5)
+          : baseStamp;
         obj.nativeStatus.running = mockEnv.containerRunning;
         if (!mockEnv.containerRunning) {
           Object.assign(obj.nativeStatus, { action: mockEnv.preparedAt ? "sync_config_cache" : "stop",
@@ -211,6 +244,7 @@ globalThis.__mockSysParam = {
   getSync(key, defVal) {
     if (mockEnv.paramThrows) throw new Error("param_get_err");
     if (key === "persist.dijun.anco_native.enable") return mockEnv.paramVal;
+    if (key === "dijun.anco_native.cache_ready") return mockEnv.cacheReadyParam;
     if (key === "persist.dijun.anco_gms_overlay.mode") return mockEnv.gmsModeParamVal;
     if (key === "persist.dijun.anco_mitee_pay.enable") return mockEnv.miteePayParamVal;
     if (key === "const.app_comp.image.privacy_version") return mockEnv.privacyVerParam;
@@ -225,10 +259,22 @@ globalThis.__mockSysParam = {
     mockEnv.eventLog.push(`param:${key}=${String(val)}`);
     if (key === "persist.dijun.anco_native.enable") {
       mockEnv.paramVal = String(val);
-      if (String(val) === "0" && !mockEnv.stickContainerRunning) {
-        mockEnv.containerRunning = false;
+      if (String(val) === "0") {
+        if (!mockEnv.stickContainerRunning) {
+          mockEnv.containerRunning = false;
+        }
+        if (mockEnv.fusionEnabled && mockEnv.preparedAt >= Date.now()) {
+          mockEnv.preparedAt = Math.max(1, Date.now() - 10);
+        }
       } else if (String(val) === "1") {
-        mockEnv.containerRunning = true;
+        if (mockEnv.fusionEnabled) {
+          /* Realistic init -> dijun-anco-opt1-ctl.sh start receipt on enable=1 */
+          mockEnv.preparedAt = Date.now();
+          mockEnv.cacheReadyParam = "1";
+          mockEnv.containerRunning = false;
+        } else {
+          mockEnv.containerRunning = true;
+        }
       }
     }
     if (key === "persist.dijun.anco_gms_overlay.mode") mockEnv.gmsModeParamVal = String(val);
@@ -359,7 +405,7 @@ registerHooks({
   load(url, _ctx, nextLoad) {
     if (!url.startsWith("mock://")) return nextLoad(url, _ctx);
     const spec = decodeURIComponent(url.slice("mock://".length));
-    if (spec === "@app:org.uniohos.device.services/entry/dijuncontrolnapi") {
+    if (spec === "@app:org.paeoniaos.device.services/entry/dijuncontrolnapi") {
       return { format: "module", shortCircuit: true, source: "export default globalThis.__mockAnCoNative;" };
     }
     if (spec === "@ohos:systemParameterEnhance") {
@@ -378,7 +424,7 @@ registerHooks({
       return { format: "module", shortCircuit: true, source: "export default globalThis.__mockPasteboard;" };
     }
     if (spec === "@ohos:hilog") {
-      return { format: "module", shortCircuit: true, source: "export default { info() {}, error() {} };" };
+      return { format: "module", shortCircuit: true, source: "export default { info() {}, warn() {}, error() {} };" };
     }
     if (spec === "@ohos:app.ability.UIAbility" || spec === "@ohos:app.ability.UIExtensionAbility") {
       return { format: "module", shortCircuit: true, source: "export default class BaseAbility {}" };
@@ -475,13 +521,15 @@ function makeComp(tag, isLeaf = false) {
     }
   };
   for (const prop of [
-    "width", "height", "padding", "margin", "backgroundColor", "borderRadius", "border",
+    "width", "height", "padding", "margin", "backgroundColor", "backgroundBlurStyle", "borderRadius", "border",
     "alignItems", "justifyContent", "flexShrink", "layoutWeight", "constraintSize",
     "fontSize", "maxFontScale", "fontWeight", "fontColor", "textAlign", "maxLines",
     "textOverflow", "wordBreak", "visibility", "onClick", "onChange", "placeholderColor",
-    "align", "clip", "scrollBar", "edgeEffect", "backdropBlur", "strokeWidth", "color",
-    "vertical", "checked", "draggable", "selectedColor", "switchPointColor", "trackColor",
-    "blockColor", "trackThickness", "showSteps", "accessibilityText", "enabled"
+    "align", "clip", "scrollBar", "scrollBarWidth", "onDidScroll", "onScroll", "onScrollEdge",
+    "edgeEffect", "backdropBlur", "backgroundBlurStyle", "strokeWidth", "color",
+    "vertical", "checked", "draggable", "selectedColor", "switchPointColor", "switchStyle", "trackColor",
+    "blockColor", "trackThickness", "showSteps", "accessibilityText", "enabled",
+    "linearGradient", "shadow", "onTouch", "hitTestBehavior", "opacity", "objectFit"
   ]) {
     c[prop] = (val) => {
       const n = curView._reRenderTarget || curView._lastNode || curView._stack[curView._stack.length - 1];
@@ -502,15 +550,20 @@ class MockLocalStorage {
 Object.assign(globalThis, {
   ViewPU, ObservedPropertySimplePU, LocalStorage: MockLocalStorage,
   SubscriberManager: { Get() { return { delete() {} }; } },
+  Stack: makeComp("Stack"),
   Column: makeComp("Column"), Row: makeComp("Row"), Scroll: makeComp("Scroll"),
+  Image: makeComp("Image", true), ImageFit: { Contain: 0, Cover: 1, Auto: 2, Fill: 3 },
   Text: makeComp("Text"), TextInput: makeComp("TextInput", true), Button: makeComp("Button"),
   Toggle: makeComp("Toggle"), Slider: makeComp("Slider", true), Radio: makeComp("Radio", true),
   Divider: makeComp("Divider", true), SymbolGlyph: makeComp("SymbolGlyph", true),
   ButtonType: { Normal: 0 }, ToggleType: { Checkbox: 0, Switch: 1, Button: 2 },
-  SliderStyle: { InSet: 1 }, Axis: { Vertical: 0, Horizontal: 1 },
+  SliderStyle: { OutSet: 0, InSet: 1 }, Axis: { Vertical: 0, Horizontal: 1 },
   HorizontalAlign: { Start: 0, Center: 1 }, VerticalAlign: { Center: 1 },
-  Alignment: { TopStart: 0 }, FlexAlign: { Center: 1, SpaceBetween: 3 },
-  FontWeight: { Normal: 400, Medium: 500, Bold: 700 }, TextAlign: { Center: 1 },
+  Alignment: { TopStart: 0, Center: 4, Bottom: 7 },
+  FlexAlign: { Start: 0, Center: 1, End: 2, SpaceBetween: 3, SpaceEvenly: 5 },
+  GradientDirection: { Left: 0, Top: 1, Right: 2, Bottom: 3 },
+  HitTestMode: { Default: 0, Block: 1, Transparent: 2, None: 3 },
+  FontWeight: { Normal: 400, Medium: 500, Bold: 700 }, TextAlign: { Start: 0, Center: 1, End: 2 },
   TextOverflow: { Ellipsis: 1 }, WordBreak: { NORMAL: 0, BREAK_ALL: 1, BREAK_WORD: 2 },
   Visibility: { Visible: 0, None: 2 }, BarState: { Auto: 1 }, EdgeEffect: { Spring: 0 },
   registerNamedRoute(factory, _name, info) {
@@ -669,7 +722,7 @@ async function main() {
     page.updateDirtyElements();
 
     const texts = allTexts(page._root);
-    assert.ok(texts.some((t) => t.includes("PID 5120")), "Must render live container PID");
+    assert.ok(texts.some((t) => t.includes("运行实例 5120")), "Must render live container instance id");
     assert.ok(texts.some((t) => t.includes("已冻结省电")), "Must render live freezer state");
     assert.ok(texts.some((t) => t.includes("/storage/Users/currentUser/Download")), "Must display xbind_server Download path");
     assert.ok(texts.some((t) => t.includes("绿锁隐身仅屏蔽常规解锁检测，不伪造硬件 TEE 证明")), "Must display honest privacy disclosure");
@@ -826,7 +879,7 @@ async function main() {
       safeBus.updateSafeArea(safeTop, 24, safeLeft, safeRight);
       const p = new ancoPageMod.AnCoPlanBPage(undefined, {});
       renderInitial(p);
-      const header = p._root.children[0];
+      const header = p._root.children.at(-1);
       const hPad = header.props.padding || {};
       const headerH = (hPad.top || 0) + (hPad.bottom || 0) + 34;
       assert.ok(headerH <= 100, `Header too tall (${headerH}vp) at vpW=${vpW} scale=${fontScale}`);
@@ -881,19 +934,21 @@ async function main() {
     page.updateDirtyElements();
 
     const texts = allTexts(page._root);
-    assert.ok(texts.some((t) => t.includes("三、GMS / microG 按需只读覆层")), "Must render Stage 3 overlay card");
+    assert.ok(texts.some((t) => t.includes("GMS / microG 按需只读覆层")), "Must render Stage 3 overlay card");
+    assert.ok(!texts.some((t) => t.includes("一、") || t.includes("三、") || t.includes("硬件与系统")),
+      "b000028 T6: Must remove legacy dual-tab and numbered essay headings");
     assert.ok(texts.some((t) => t.includes("基础分区只读零改动")), "Must display RO base partition protection");
     assert.ok(texts.some((t) => t.includes("STRONG_INTEGRITY") && t.includes("Keybox")), "Must display Fail-Closed compliance note");
 
     /* Switch off -> microg (single execution path: via gms_overlay_ctl, zero duplicate param write!) */
-    findBtns(page._root, /^microG 轻量$/)[0].props.onClick();
+    findBtns(page._root, /^microG$/)[0].props.onClick();
     await new Promise((r) => setTimeout(r, 15));
     page.updateDirtyElements();
     assert.ok(mockEnv.nativeCalls.some((c) => c.fn === "ancoControlAsync" && c.action === "gms_microg"));
 
     /* P1-12: microg -> gms MUST request explicit confirmation BEFORE calling gms_gms */
     const gmsCallsBefore = mockEnv.nativeCalls.filter((c) => c.fn === "ancoControlAsync" && c.action === "gms_gms").length;
-    findBtns(page._root, /^GMS 完整$/)[0].props.onClick();
+    findBtns(page._root, /^GMS$/)[0].props.onClick();
     await new Promise((r) => setTimeout(r, 15));
     page.updateDirtyElements();
     assert.equal(
@@ -926,7 +981,7 @@ async function main() {
         last_action: "apply", last_error: ""
       }
     });
-    findBtns(page._root, /^关闭 \(零常驻\)$/)[0].props.onClick();
+    findBtns(page._root, /^关闭$/)[0].props.onClick();
     await new Promise((r) => setTimeout(r, 15));
     page.updateDirtyElements();
     assert.ok(allTexts(page._root).some((t) => t.includes("卸载旧覆层")), "R2 P2-4 off restart hint must mention unmount");
@@ -940,7 +995,7 @@ async function main() {
 
     /* Fail-Closed: denied overlay switch MUST NOT mutate persist.dijun.anco_gms_overlay.mode */
     mockEnv.denyControl = true;
-    findBtns(page._root, /^GMS 完整$/)[0].props.onClick();
+    findBtns(page._root, /^GMS$/)[0].props.onClick();
     await new Promise((r) => setTimeout(r, 15));
     page.updateDirtyElements();
     assert.equal(mockEnv.gmsModeParamVal, "off", "Fail-Closed must keep mode=off when validation fails");
@@ -1028,6 +1083,8 @@ async function main() {
     assert.equal(setPrivCall.sourceType, 0);
     const prepCall = mockEnv.fusionCalls.find((c) => c.fn === "prepareEnvAsync");
     assert.ok(prepCall && prepCall.hasCb && prepCall.option.envFlags === 0 && prepCall.option.userId === 100);
+    assert.equal(prepCall.option.privacyProtocol, "1402");
+    assert.equal(prepCall.option.userProtocol, "1402");
     assert.ok(mockEnv.fusionCalls.some((c) => c.fn === "startContainer" && c.osType === 0));
 
     /* 5. Runtime status check: ContainerStatus.STARTED === 0 */
@@ -1081,8 +1138,10 @@ async function main() {
 
     const appJson = JSON.parse(fs.readFileSync(path.resolve(ETS_DIR, "../../../../AppScope/app.json5"), "utf8"));
     const packInfo = JSON.parse(fs.readFileSync(path.resolve(ETS_DIR, "../../../../pack.info"), "utf8"));
-    assert.equal(appJson.app.versionCode, 3000001);
-    assert.equal(packInfo.summary.app.version.code, 3000001);
+    assert.equal(appJson.app.versionCode, 3000004);
+    assert.equal(packInfo.summary.app.version.code, 3000004);
+    assert.equal(appJson.app.versionName, "3.0.4");
+    assert.equal(packInfo.summary.app.version.name, "3.0.4");
     assert.equal(fs.existsSync(path.resolve(ETS_DIR, "../types/ohos.hmos_fusion_manager_napi.d.ts")), true);
     mockEnv.fusionEnabled = false;
   });
@@ -1157,10 +1216,10 @@ async function main() {
     );
 
     /* off -> microg -> gms triggers P1-12 pre-confirm, then after confirmation surfaces signature conflict hint */
-    findBtns(page._root, /^microG 轻量$/)[0].props.onClick();
+    findBtns(page._root, /^microG$/)[0].props.onClick();
     await new Promise((r) => setTimeout(r, 15));
     page.updateDirtyElements();
-    findBtns(page._root, /^GMS 完整$/)[0].props.onClick();
+    findBtns(page._root, /^GMS$/)[0].props.onClick();
     await new Promise((r) => setTimeout(r, 20));
     page.updateDirtyElements();
     assert.equal(mockEnv.gmsModeParamVal, "microg", "P1-12 unconfirmed microg -> gms MUST keep param at microg");
@@ -1169,12 +1228,12 @@ async function main() {
     page.updateDirtyElements();
     texts = allTexts(page._root);
     assert.ok(
-      texts.some((t) => t.includes("签名冲突告警 (microg -> gms)") && t.includes("清理冲突应用数据缓存")),
+      texts.some((t) => t.includes("签名冲突告警 (microG 轻量覆层 至 GMS 完整覆层)")),
       "microg -> gms after confirmation must surface prominent signature conflict cache cleanup warning"
     );
 
     /* gms -> microg also triggers P1-12 pre-confirm and after confirmation surfaces signature conflict warning */
-    findBtns(page._root, /^microG 轻量$/)[0].props.onClick();
+    findBtns(page._root, /^microG$/)[0].props.onClick();
     await new Promise((r) => setTimeout(r, 20));
     page.updateDirtyElements();
     assert.equal(mockEnv.gmsModeParamVal, "gms", "P1-12 unconfirmed gms -> microg MUST keep param at gms");
@@ -1183,7 +1242,7 @@ async function main() {
     page.updateDirtyElements();
     texts = allTexts(page._root);
     assert.ok(
-      texts.some((t) => t.includes("签名冲突告警 (gms -> microg)")),
+      texts.some((t) => t.includes("签名冲突告警 (GMS 完整覆层 至 microG 轻量覆层)")),
       "gms -> microg after confirmation must surface prominent signature conflict cache cleanup warning"
     );
 
@@ -1274,7 +1333,7 @@ async function main() {
     /* [P1-3 + P1-12] Fail-Closed reject on microg -> gms after confirm must NOT leak red signature conflict banner */
     mockEnv.denyControl = true;
     page.__gmsSigConflictHint.set("");
-    findBtns(page._root, /^GMS 完整$/)[0].props.onClick();
+    findBtns(page._root, /^GMS$/)[0].props.onClick();
     await new Promise((r) => setTimeout(r, 20));
     page.updateDirtyElements();
     findBtns(page._root, /^确认停服并切换$/)[0].props.onClick();
@@ -1428,7 +1487,7 @@ async function main() {
     assert.equal(rbFailRes.rollbackAttempted, true, "Must record rollbackAttempted=true");
     assert.equal(rbFailRes.rollbackOk, false, "Must propagate rollbackOk=false without swallowing error");
     assert.equal(rbFailRes.rollbackCode, -13, "Must propagate rollback error code -13");
-    assert.ok(rbFailRes.message.includes("回滚 enable=0 失败"), "Must surface rollback failure in message");
+    assert.ok(rbFailRes.message.includes("未能自动恢复关闭状态"), "Must surface rollback failure in message");
 
     /* Codex P0-02 Counterexample 4: Fallback IPC contradictory {ok:true, code:-13} & missing code -> Fail-Closed! */
     const origCtl = globalThis.__mockAnCoNative.ancoControlAsync;
@@ -1503,18 +1562,40 @@ async function main() {
     for (const fields of [{running:true}, {action:"stop"}, {action:"restart"}, {fusion_ctl_ret:-13},
              {fusion_ctl_ret:"0"}, {err:undefined}, {request_id:"stale"}, {timestamp_ms:1}, {quiescing:true},
              {config_cache_synced:false}, {isulad_running:false}, {s3_sync_prepared:false}, {ok:false}, {}]) {
-      const obj = JSON.parse(mockEnv.statusJson);
-      Object.assign(obj.nativeStatus, {running:false, container_alive:false, boot_completed:false,
+      const baseClean = JSON.parse(mockEnv.statusJson);
+      Object.assign(baseClean.nativeStatus, {
+        running: false, container_alive: false, boot_completed: false,
+        container_status: "STOPPED", action: "prepare_env",
+        p06_runtime_dir_state: "ok", isula_var_link_state: "ok_symlink",
+        config_cache_synced: true, isulad_running: true, s3_sync_prepared: true
+      });
+      baseClean.nativeStatusMtimeMs = 1;
+      const poisoned = JSON.parse(mockEnv.statusJson);
+      Object.assign(poisoned.nativeStatus, {running:false, container_alive:false, boot_completed:false,
         container_status:"STOPPED", action:"sync_config_cache"}, fields);
-      obj.nativeStatusMtimeMs = 1;
-      mockEnv.customStatusJson = JSON.stringify(obj);
+      poisoned.nativeStatusMtimeMs = 1;
+      const origSetSyncLoop = globalThis.__mockSysParam.setSync;
+      mockEnv.customStatusJson = JSON.stringify(baseClean);
+      globalThis.__mockSysParam.setSync = (k, v) => {
+        origSetSyncLoop(k, v);
+        if (k === "persist.dijun.anco_native.enable" && String(v) === "1") {
+          /* Phase 1: opt1-ctl start writes clean prepare_env receipt so waitForOpt1StartReady passes */
+          baseClean.nativeStatusMtimeMs = Date.now();
+          mockEnv.customStatusJson = JSON.stringify(baseClean);
+        }
+      };
       mockEnv.fusionOverrides = { prepareEnvAsync: async () => {
-        if (Object.keys(fields).length) obj.nativeStatusMtimeMs = Date.now();
-        mockEnv.customStatusJson = JSON.stringify(obj);
+        /* Phase 2: inject poisoned receipt right before verifyPrepareBarrierReadyAsync */
+        if (Object.keys(fields).length) poisoned.nativeStatusMtimeMs = Date.now();
+        mockEnv.customStatusJson = JSON.stringify(poisoned);
         return 0;
       }};
-      assert.equal((await br.setContainerEnableAsync(true)).ok, false, JSON.stringify(fields));
-      assert.equal(mockEnv.paramVal, "0");
+      try {
+        assert.equal((await br.setContainerEnableAsync(true)).ok, false, JSON.stringify(fields));
+        assert.equal(mockEnv.paramVal, "0");
+      } finally {
+        globalThis.__mockSysParam.setSync = origSetSyncLoop;
+      }
     }
     mockEnv.customStatusJson = null;
     for (const cancel of [true, false]) {
@@ -1833,7 +1914,7 @@ async function main() {
     mockEnv.miteePayParamVal = "0";
     mockEnv.paramThrows = false;
     mockEnv.denyControl = false;
-    mockEnv.fusionEnabled = false;
+    mockEnv.fusionEnabled = true;
     secBus.setActiveSection("android_compat");
 
     const idx = new indexMod.Index(undefined, {});
@@ -1842,9 +1923,9 @@ async function main() {
     idx.updateDirtyElements();
 
     const texts = allTexts(idx._root);
-    assert.ok(texts.some((t) => t.includes("实时运行态:")) && texts.some((t) => t.includes("PID 5120")),
+    assert.ok(texts.some((t) => t.includes("实时运行态:")) && texts.some((t) => t.includes("进程号 5120")),
       "P1-01 Index must render real live container status summary");
-    assert.ok(texts.some((t) => t.includes("覆层档位:")), "P1-01 Index must render live overlay summary");
+    assert.ok(texts.some((t) => t.includes("扩展服务:")), "P1-01 Index must render live overlay summary");
     assert.equal(texts.some((t) => t.includes("Vulkan 与硬解编解码硬件加速直通")), false,
       "P1-01 retired fake hw_accel switch must not exist on Index");
 
@@ -1885,7 +1966,7 @@ async function main() {
     idx.updateDirtyElements();
     assert.equal(toggleIsOn(findAnCoToggle()), false,
       "P1-01 failed toggle MUST rebound to previous real state");
-    assert.ok(allTexts(idx._root).some((t) => t.includes("回弹") || t.includes("Fail-Closed")),
+    assert.ok(allTexts(idx._root).some((t) => t.includes("操作未生效") || t.includes("保持原状态") || t.includes("Fail-Closed")),
       "P1-01 failed toggle MUST show rebound error notice");
     mockEnv.paramThrows = false;
     mockEnv.denyControl = false;
@@ -1947,7 +2028,7 @@ async function main() {
     globalThis.__mockAnCoNative.ancoListApksAsync = () => new Promise((r) => {
       releaseList = (payload) => r(payload);
     });
-    findBtns(page._root, /^GMS 完整$/)[0].props.onClick();
+    findBtns(page._root, /^GMS$/)[0].props.onClick();
     await new Promise((r) => setTimeout(r, 10));
     page.updateDirtyElements();
     const queryingBtn = findBtns(page._root, /^核查中\.\.\.$/)[0];
@@ -1978,22 +2059,22 @@ async function main() {
     const savedApps = mockEnv.installedApps;
     for (const signSha256 of ["x", "", "a".repeat(64), micro + "00", micro.slice(1), google]) {
       mockEnv.installedApps = [{package:"com.google.android.gms",signSha256,signer:"microg_oss"}];
-      findBtns(page._root, /^GMS 完整$/)[0].props.onClick();
+      findBtns(page._root, /^GMS$/)[0].props.onClick();
       await new Promise(r => setTimeout(r, 10));
       page.updateDirtyElements();
       assert.equal(page.__gmsPendingQueryState.get(), "failed");
-      assert.ok(allTexts(page._root).some(t => t.includes("签名待核验/高风险跨签")));
+      assert.ok(allTexts(page._root).some(t => t.includes("签名待核验或存在跨签风险")));
       page.confirmCrossSigGmsSwitchAsync();
       assert.equal(mockEnv.nativeCalls.filter(c => c.action === "gms_gms").length, 0);
       page.cancelCrossSigGmsSwitch();
       page.updateDirtyElements();
     }
     mockEnv.installedApps = [{package:"com.google.android.gms", signSha256:micro}];
-    findBtns(page._root, /^GMS 完整$/)[0].props.onClick();
+    findBtns(page._root, /^GMS$/)[0].props.onClick();
     await new Promise(r => setTimeout(r, 15));
     page.updateDirtyElements();
     assert.equal(page.__gmsPendingQueryState.get(), "ready");
-    assert.ok(allTexts(page._root).some(t => t.includes("签名摘要核验")));
+    assert.ok(allTexts(page._root).some(t => t.includes("签名核验通过")));
     mockEnv.installedApps = savedApps;
 
     /* P1-12 Round 4: EACCES dirReadError, incomplete list, truncated list & identityConflict ALL lock 'failed' (0 gms_gms) */
@@ -2030,7 +2111,7 @@ async function main() {
       try {
         for (const payload of badPayloads) {
           globalThis.__mockAnCoNative.ancoListApksAsync = async () => payload;
-          findBtns(page._root, /^GMS 完整$/)[0].props.onClick();
+          findBtns(page._root, /^GMS$/)[0].props.onClick();
           await new Promise((r) => setTimeout(r, 15));
           page.updateDirtyElements();
           assert.equal(page.__gmsPendingQueryState.get(), "failed",
@@ -2048,7 +2129,7 @@ async function main() {
         mockEnv.containerRunning = savedRun;
       }
       /* Re-open normal confirmation for following cancel test */
-      findBtns(page._root, /^GMS 完整$/)[0].props.onClick();
+      findBtns(page._root, /^GMS$/)[0].props.onClick();
       await new Promise((r) => setTimeout(r, 15));
       page.updateDirtyElements();
     }
@@ -2061,7 +2142,7 @@ async function main() {
     assert.equal(mockEnv.nativeCalls.filter((c) => c.action === "gms_gms").length, 0);
 
     /* Confirm when stop container FAILS -> MUST abort gms_gms switch! */
-    findBtns(page._root, /^GMS 完整$/)[0].props.onClick();
+    findBtns(page._root, /^GMS$/)[0].props.onClick();
     await new Promise((r) => setTimeout(r, 20));
     page.updateDirtyElements();
     mockEnv.paramThrows = true;
@@ -2079,7 +2160,7 @@ async function main() {
     mockEnv.paramVal = "1";
     mockEnv.containerRunning = true;
     mockEnv.stickContainerRunning = true;
-    findBtns(page._root, /^GMS 完整$/)[0].props.onClick();
+    findBtns(page._root, /^GMS$/)[0].props.onClick();
     await new Promise((r) => setTimeout(r, 20));
     page.updateDirtyElements();
     findBtns(page._root, /^确认停服并切换$/)[0].props.onClick();
@@ -2088,7 +2169,7 @@ async function main() {
     assert.equal(mockEnv.gmsModeParamVal, "microg", "P1-12 non-converged stop (running=true) MUST abort GMS mode change");
     assert.equal(mockEnv.nativeCalls.filter((c) => c.action === "gms_gms").length, 0,
       "P1-12 non-converged stop MUST NOT invoke gms_gms");
-    assert.ok(allTexts(page._root).some((t) => t.includes("running=true 未收敛")),
+    assert.ok(allTexts(page._root).some((t) => t.includes("容器仍在运行中")),
       "P1-12 must surface stop convergence failure honestly");
     mockEnv.stickContainerRunning = false;
 
@@ -2107,7 +2188,7 @@ async function main() {
     await new Promise((r) => setTimeout(r, 20));
     page2.updateDirtyElements();
     const gmsBefore = mockEnv.nativeCalls.filter((c) => c.action === "gms_gms").length;
-    findBtns(page2._root, /^GMS 完整$/)[0].props.onClick();
+    findBtns(page2._root, /^GMS$/)[0].props.onClick();
     await new Promise((r) => setTimeout(r, 20));
     page2.updateDirtyElements();
     assert.equal(mockEnv.nativeCalls.filter((c) => c.action === "gms_gms").length, gmsBefore,
@@ -2431,10 +2512,12 @@ async function main() {
     assert.equal(honestRes.installDetail.installedRecordWritten, false);
     assert.equal(honestRes.installDetail.stagingCleaned, false);
     assert.equal(honestRes.installDetail.cleanupError, "rmdir_enotempty");
-    assert.ok(honestRes.message.includes("pending_bms_sync"), "Must report pending_bms_sync honestly");
+    assert.ok(honestRes.message.includes("桌面图标正在同步") && !honestRes.message.includes("pending_bms_sync"),
+      "Must report pending icon sync honestly without raw pending_bms_sync token");
     assert.ok(!honestRes.message.includes("已同步 SA 66816"), "Must NOT fabricate SA 66816 sync");
-    assert.ok(honestRes.message.includes("本地安装记录未落盘") && honestRes.message.includes("rmdir_enotempty"),
-      "Must surface record write & cleanup error details");
+    assert.ok(honestRes.message.includes("本地安装记录未落盘") && honestRes.message.includes("暂存文件清理未完成") &&
+      !honestRes.message.includes("rmdir_enotempty"),
+      "Must surface record write & clean user-facing cleanup warning without raw errno");
 
     /* 2B. Codex P1-22 Counterexample: missing installDetail -> Fail-Closed ok=false! */
     globalThis.__mockAnCoNative.ancoInstallApkAsync = async () => JSON.stringify({
@@ -2473,7 +2556,9 @@ async function main() {
     assert.equal(failCleanRes.ok, false);
     assert.ok(failCleanRes.installDetail && failCleanRes.installDetail.stagingCleaned === false);
     assert.equal(failCleanRes.installDetail.cleanupError, "stage_unlink_eacces");
-    assert.ok(failCleanRes.message.includes("stage_unlink_eacces"), "Failure message must include cleanup failure detail");
+    assert.ok(failCleanRes.message.includes("临时文件尚未完全清理") &&
+      !failCleanRes.message.includes("stage_unlink_eacces"),
+      "Failure message must surface clean user-facing cleanup warning without raw errno");
     globalThis.__mockAnCoNative.ancoInstallApkAsync = origInst;
 
     /* 3. Native TransferApk isolated probe (.d.ts & isolated method; default route stays streaming) */
@@ -2528,6 +2613,993 @@ async function main() {
     assert.equal(badCbRes.ok, false);
     assert.equal(badCbRes.code, -74);
     mockEnv.fusionOverrides = null;
+  });
+
+  await test("TS15_T5_ANCO_PRESTART_BARRIER_CONVERGENCE", async () => {
+    const br = new ancoBridgeMod.AnCoBridge();
+    const origGetSync = globalThis.__mockSysParam.getSync;
+    const origGetStatus = globalThis.__mockAnCoNative.ancoGetStatusAsync;
+    let pollIdx = 0;
+    mockEnv.paramVal = "0";
+    mockEnv.fusionEnabled = true;
+    mockEnv.containerRunning = false;
+    mockEnv.preparedAt = 1;
+    mockEnv.customStatusJson = null;
+    mockEnv.fusionRunningStatus = 1;
+    mockEnv.fusionCalls.length = 0;
+    globalThis.__mockSysParam.getSync = (k, defVal) => {
+      if (k === "dijun.anco_native.active") return "1";
+      if (k === "hmos_fusion_mgr.ctl.prestart") return "true";
+      if (k === "virt_service.rgm_state.rgm_hmos") return pollIdx < 2 ? "starting" : "stopped";
+      return origGetSync(k, defVal);
+    };
+    globalThis.__mockAnCoNative.ancoGetStatusAsync = async () => {
+      pollIdx += 1;
+      const base = JSON.parse(mockEnv.statusJson);
+      if (pollIdx === 1) {
+        /* Initial baseline read before enable=1 */
+        base.nativeStatusMtimeMs = 1;
+        base.nativeStatus.action = "stop";
+        base.nativeStatus.running = false;
+        return JSON.stringify(base);
+      }
+      if (pollIdx === 2) {
+        /* ctl_start still initializing isulad.sock */
+        base.nativeStatusMtimeMs = Date.now();
+        base.nativeStatus.action = "sync_config_cache";
+        base.nativeStatus.running = false;
+        base.nativeStatus.container_alive = false;
+        base.nativeStatus.boot_completed = false;
+        base.nativeStatus.container_status = "STOPPED";
+        base.nativeStatus.config_cache_synced = true;
+        base.nativeStatus.isulad_running = false;
+        return JSON.stringify(base);
+      }
+      /* Poll 3: isulad & config_cache converged */
+      base.nativeStatusMtimeMs = Date.now();
+      base.nativeStatus.action = "sync_config_cache";
+      base.nativeStatus.running = false;
+      base.nativeStatus.container_alive = false;
+      base.nativeStatus.boot_completed = false;
+      base.nativeStatus.container_status = "STOPPED";
+      base.nativeStatus.config_cache_synced = true;
+      base.nativeStatus.isulad_running = true;
+      base.nativeStatus.s3_sync_prepared = true;
+      return JSON.stringify(base);
+    };
+    try {
+      const res = await br.setContainerEnableAsync(true);
+      assert.equal(res.ok, true, `Expected bounded prestart convergence to succeed, got: ${JSON.stringify(res)}`);
+      assert.ok(pollIdx >= 3, `Expected >=3 status reads (baseline + transitional + converged), got ${pollIdx}`);
+      assert.equal(mockEnv.paramVal, "1", "Enable param must remain 1 (no snapback)");
+      assert.equal(mockEnv.fusionCalls.filter((c) => c.fn === "startContainer").length, 1,
+        "Must call startContainer once after prestart/isulad converges");
+    } finally {
+      globalThis.__mockSysParam.getSync = origGetSync;
+      globalThis.__mockAnCoNative.ancoGetStatusAsync = origGetStatus;
+    }
+  });
+
+  await test("TS15b_T5_ANCO_STALE_FAILED_RECEIPT_CONVERGENCE", async () => {
+    const br = new ancoBridgeMod.AnCoBridge();
+    const origGetSync = globalThis.__mockSysParam.getSync;
+    const origGetStatus = globalThis.__mockAnCoNative.ancoGetStatusAsync;
+    let pollIdx = 0;
+    const staleMtime = Date.now() - 5000;
+    mockEnv.paramVal = "0";
+    mockEnv.fusionEnabled = true;
+    mockEnv.containerRunning = false;
+    mockEnv.preparedAt = staleMtime;
+    mockEnv.customStatusJson = null;
+    mockEnv.fusionRunningStatus = 1;
+    mockEnv.fusionCalls.length = 0;
+    globalThis.__mockSysParam.getSync = (k, defVal) => {
+      if (k === "dijun.anco_native.active") return "1";
+      if (k === "hmos_fusion_mgr.ctl.prestart") return "true";
+      if (k === "virt_service.rgm_state.rgm_hmos") return pollIdx < 3 ? "starting" : "stopped";
+      return origGetSync(k, defVal);
+    };
+    globalThis.__mockAnCoNative.ancoGetStatusAsync = async () => {
+      pollIdx += 1;
+      const base = JSON.parse(mockEnv.statusJson);
+      if (pollIdx <= 2) {
+        /* Poll 1 (baseline before enable) & Poll 2 (before prestart overwrote receipt):
+         * stale failed receipt (ok=false, err='prev_stop_err', action='stop_sa_idle') MUST be retried,
+         * never prematurely snap back before prestart writes fresh receipt! */
+        base.nativeStatusMtimeMs = staleMtime;
+        base.nativeStatus.ok = false;
+        base.nativeStatus.err = "prev_stop_err";
+        base.nativeStatus.action = "stop_sa_idle";
+        base.nativeStatus.running = false;
+        return JSON.stringify(base);
+      }
+      /* Poll 3: prestart overwrote receipt with fresh converged status */
+      base.nativeStatusMtimeMs = Date.now();
+      base.nativeStatus.ok = true;
+      base.nativeStatus.err = "";
+      base.nativeStatus.action = "sync_config_cache";
+      base.nativeStatus.running = false;
+      base.nativeStatus.container_alive = false;
+      base.nativeStatus.boot_completed = false;
+      base.nativeStatus.container_status = "STOPPED";
+      base.nativeStatus.config_cache_synced = true;
+      base.nativeStatus.isulad_running = true;
+      base.nativeStatus.s3_sync_prepared = true;
+      return JSON.stringify(base);
+    };
+    try {
+      const res = await br.setContainerEnableAsync(true);
+      assert.equal(res.ok, true, `Stale failed receipt should converge once prestart refreshes, got: ${JSON.stringify(res)}`);
+      assert.ok(pollIdx >= 3, `Expected >=3 reads across stale failed receipt, got ${pollIdx}`);
+      assert.equal(mockEnv.paramVal, "1", "Enable param must remain 1 (no premature snapback)");
+    } finally {
+      globalThis.__mockSysParam.getSync = origGetSync;
+      globalThis.__mockAnCoNative.ancoGetStatusAsync = origGetStatus;
+    }
+  });
+
+  await test("TS15c_T5_ANCO_FRESH_FAILED_RECEIPT_FAIL_CLOSED", async () => {
+    const br = new ancoBridgeMod.AnCoBridge();
+    const origGetSync = globalThis.__mockSysParam.getSync;
+    const origGetStatus = globalThis.__mockAnCoNative.ancoGetStatusAsync;
+    let pollIdx = 0;
+    const baseMtime = Date.now() - 5000;
+    mockEnv.paramVal = "0";
+    mockEnv.fusionEnabled = true;
+    mockEnv.containerRunning = false;
+    mockEnv.preparedAt = baseMtime;
+    mockEnv.customStatusJson = null;
+    mockEnv.fusionRunningStatus = 1;
+    mockEnv.fusionCalls.length = 0;
+    globalThis.__mockSysParam.getSync = (k, defVal) => {
+      if (k === "dijun.anco_native.active") return "1";
+      if (k === "hmos_fusion_mgr.ctl.prestart") return "true";
+      return origGetSync(k, defVal);
+    };
+    globalThis.__mockAnCoNative.ancoGetStatusAsync = async () => {
+      pollIdx += 1;
+      const base = JSON.parse(mockEnv.statusJson);
+      if (pollIdx === 1) {
+        base.nativeStatusMtimeMs = baseMtime;
+        base.nativeStatus.action = "stop";
+        base.nativeStatus.running = false;
+        return JSON.stringify(base);
+      }
+      /* Fresh receipt from THIS transaction reporting explicit failure -> immediate Fail-Closed */
+      base.nativeStatusMtimeMs = Date.now() + 5;
+      base.nativeStatus.ok = false;
+      base.nativeStatus.err = "isulad_fatal_err";
+      base.nativeStatus.action = "sync_config_cache";
+      return JSON.stringify(base);
+    };
+    try {
+      const res = await br.setContainerEnableAsync(true);
+      assert.equal(res.ok, false, "Fresh failed receipt must fail-closed immediately");
+      assert.equal(res.code, -5, `Expected -5 for fresh ok=false receipt, got ${res.code}`);
+      assert.equal(pollIdx, 2, `Fresh failure must NOT retry needlessly, got pollIdx=${pollIdx}`);
+    } finally {
+      globalThis.__mockSysParam.getSync = origGetSync;
+      globalThis.__mockAnCoNative.ancoGetStatusAsync = origGetStatus;
+    }
+  });
+
+  await test("TS16_B000045_R2_P05A_1013_RECOVERY_AND_P05B_UI_ISOLATION", async () => {
+    const br = new ancoBridgeMod.AnCoBridge();
+    const origGetSync = globalThis.__mockSysParam.getSync;
+    const origGetStatus = globalThis.__mockAnCoNative.ancoGetStatusAsync;
+    const origSetSync = globalThis.__mockSysParam.setSync;
+
+    /* 0. P1-1 Negative: Genuine restart_device=true WITHOUT image_damaged on Gate E cold boot
+     *    (isulad_running=false, p06_runtime_dir_state=missing_dirs_or_link) MUST stay Fail-Closed 1013
+     *    and NEVER write persist.dijun.anco_native.enable=1 (zero dirty write to support_hmos)! */
+    let rdVal = "true";
+    let imgDmgVal = "";
+    let cacheReadyVal = "0";
+    let rpVal = "0";
+    let ctlStateVal = "false";
+    let ctlPrestartVal = "false";
+    let nativeActiveVal = "0";
+    let stopFailedVal = "0";
+    let rgmStateVal = "stopped";
+    let enableWriteCount = 0;
+    const baseMtime = Date.now() - 4000;
+
+    mockEnv.paramVal = "0";
+    mockEnv.fusionEnabled = true;
+    mockEnv.containerRunning = false;
+    mockEnv.fusionRunningStatus = 1;
+    mockEnv.fusionEnvState = 2;
+    mockEnv.fusionPrepareRc = 0;
+    mockEnv.fusionStartRc = 0;
+    mockEnv.fusionCalls.length = 0;
+    mockEnv.customStatusJson = null;
+
+    globalThis.__mockSysParam.getSync = (k, defVal) => {
+      if (k === "hmos_fusion_mgr.ctl.restart_device") return rdVal;
+      if (k === "persist.hmos_fusion_mgr.image_damaged") return imgDmgVal;
+      if (k === "dijun.anco_native.cache_ready") return cacheReadyVal;
+      if (k === "dijun.anco_native.restart_phase") return rpVal;
+      if (k === "hmos_fusion_mgr.ctl.state") return ctlStateVal;
+      if (k === "hmos_fusion_mgr.ctl.prestart") return ctlPrestartVal;
+      if (k === "dijun.anco_native.active") return nativeActiveVal;
+      if (k === "dijun.anco_native.stop_failed") return stopFailedVal;
+      if (k === "virt_service.rgm_state.rgm_hmos") return rgmStateVal;
+      return origGetSync(k, defVal);
+    };
+    globalThis.__mockSysParam.setSync = (k, v) => {
+      if (k === "persist.dijun.anco_native.enable") enableWriteCount += 1;
+      origSetSync(k, v);
+    };
+    globalThis.__mockAnCoNative.ancoGetStatusAsync = async () => {
+      const base = JSON.parse(mockEnv.statusJson);
+      base.nativeStatusMtimeMs = baseMtime;
+      base.nativeStatus.ok = true;
+      base.nativeStatus.err = "";
+      base.nativeStatus.action = "stop";
+      base.nativeStatus.running = false;
+      base.nativeStatus.container_alive = false;
+      base.nativeStatus.boot_completed = false;
+      base.nativeStatus.container_pid = 0;
+      base.nativeStatus.container_status = "stopped";
+      base.nativeStatus.param_state = "stopped";
+      base.nativeStatus.lifecycle_state = "stopped";
+      base.nativeStatus.isulad_running = false;
+      base.nativeStatus.broker_running = false;
+      base.nativeStatus.p06_runtime_dir_state = "missing_dirs_or_link";
+      base.nativeStatus.isula_var_link_state = "missing";
+      return JSON.stringify(base);
+    };
+
+    try {
+      for (const noDmg of ["", "false", "0"]) {
+        imgDmgVal = noDmg;
+        enableWriteCount = 0;
+        mockEnv.paramVal = "0";
+        mockEnv.fusionCalls.length = 0;
+        const resNoDmg = await br.setContainerEnableAsync(true);
+        assert.equal(resNoDmg.ok, false, `P1-1: restart_device=true with image_damaged=${JSON.stringify(noDmg)} MUST fail-closed`);
+        assert.equal(resNoDmg.code, 1013, `P1-1: expected 1013 without image_damaged, got ${resNoDmg.code}`);
+        assert.equal(enableWriteCount, 0, `P1-1: MUST NOT write enable=1 when image_damaged=${JSON.stringify(noDmg)}`);
+        assert.equal(mockEnv.paramVal, "0");
+      }
+
+      /* 1. P0-5a + P0-2 Real-Timing Race Adversarial Test:
+       *    Simulates exact dijun-anco-opt1-ctl.sh --start sequence:
+       *      - Phase 1 (t=0..180ms after enable=1): clear_stale_unready clears restart_device=false
+       *        & image_damaged=false, while sync_config_cache emits rp=6 (quiescing hfm), cache_ready=0,
+       *        p06 still unhealed, isulad_running=false!
+       *      - Phase 2 (t=180..360ms): p06 healed, rp=3, cache_ready=1, config_cache_synced=true,
+       *        BUT isulad_running is still false!
+       *      - Phase 3 (t>=360ms): wait_isulad_ready completes -> isulad_running=true + fresh prepare_env receipt!
+       *    prepareEnvAsync MUST NOT be invoked during Phase 1 or Phase 2 (zero ENOENT / rp=6 race)! */
+      rdVal = "true";
+      imgDmgVal = "true";
+      cacheReadyVal = "0";
+      rpVal = "0";
+      ctlStateVal = "false";
+      ctlPrestartVal = "false";
+      nativeActiveVal = "0";
+      stopFailedVal = "0";
+      rgmStateVal = "stopped";
+      let phase = 0;
+      let enableWritten = false;
+      let prepareObservedPhase = -1;
+      let prepareObservedCacheReady = "";
+      let prepareObservedRp = "";
+      let phase1Polls = 0;
+      let phase2Polls = 0;
+      mockEnv.paramVal = "0";
+      mockEnv.fusionCalls.length = 0;
+
+      mockEnv.fusionOverrides = {
+        prepareEnvAsync: async () => {
+          prepareObservedPhase = phase;
+          prepareObservedCacheReady = cacheReadyVal;
+          prepareObservedRp = rpVal;
+          mockEnv.preparedAt = Date.now();
+          return 0;
+        }
+      };
+      globalThis.__mockSysParam.setSync = (k, v) => {
+        origSetSync(k, v);
+        if (k === "persist.dijun.anco_native.enable" && v === "1") {
+          enableWritten = true;
+          nativeActiveVal = "1";
+          ctlPrestartVal = "true";
+          /* Phase 1: restart_device cleared early, rp=6 quiescing, cache_ready=0, isulad still down */
+          phase = 1;
+          rdVal = "false";
+          imgDmgVal = "false";
+          rpVal = "6";
+          cacheReadyVal = "0";
+          setTimeout(() => {
+            /* Phase 2: p06 healed & cache_ready=1, rp=3, but isulad not yet ready */
+            phase = 2;
+            rpVal = "3";
+            cacheReadyVal = "1";
+          }, 180);
+          setTimeout(() => {
+            /* Phase 3: isulad_running=true + fresh prepare_env receipt */
+            phase = 3;
+            rpVal = "0";
+          }, 360);
+        }
+      };
+      globalThis.__mockAnCoNative.ancoGetStatusAsync = async () => {
+        const base = JSON.parse(mockEnv.statusJson);
+        if (!enableWritten) {
+          base.nativeStatusMtimeMs = baseMtime;
+          base.nativeStatus.ok = true;
+          base.nativeStatus.err = "";
+          base.nativeStatus.action = "stop";
+          base.nativeStatus.running = false;
+          base.nativeStatus.container_alive = false;
+          base.nativeStatus.boot_completed = false;
+          base.nativeStatus.container_pid = 0;
+          base.nativeStatus.container_status = "stopped";
+          base.nativeStatus.param_state = "stopped";
+          base.nativeStatus.lifecycle_state = "stopped";
+          base.nativeStatus.isulad_running = false;
+          base.nativeStatus.broker_running = false;
+          base.nativeStatus.p06_runtime_dir_state = "missing_dirs_or_link";
+          base.nativeStatus.isula_var_link_state = "missing";
+          return JSON.stringify(base);
+        }
+        base.nativeStatusMtimeMs = Date.now();
+        base.nativeStatus.ok = true;
+        base.nativeStatus.err = "";
+        base.nativeStatus.running = false;
+        base.nativeStatus.container_alive = false;
+        base.nativeStatus.boot_completed = false;
+        base.nativeStatus.container_status = "STOPPED";
+        base.nativeStatus.s3_sync_prepared = true;
+        if (phase === 1) {
+          phase1Polls += 1;
+          base.nativeStatus.action = "sync_config_cache";
+          base.nativeStatus.config_cache_synced = false;
+          base.nativeStatus.isulad_running = false;
+          base.nativeStatus.p06_runtime_dir_state = "missing_dirs_or_link";
+          base.nativeStatus.isula_var_link_state = "missing";
+        } else if (phase === 2) {
+          phase2Polls += 1;
+          base.nativeStatus.action = "sync_config_cache";
+          base.nativeStatus.config_cache_synced = true;
+          base.nativeStatus.isulad_running = false;
+          base.nativeStatus.p06_runtime_dir_state = "healed";
+          base.nativeStatus.isula_var_link_state = "relinked";
+        } else {
+          base.nativeStatus.action = "prepare_env";
+          base.nativeStatus.config_cache_synced = true;
+          base.nativeStatus.isulad_running = true;
+          base.nativeStatus.p06_runtime_dir_state = "healed";
+          base.nativeStatus.isula_var_link_state = "relinked";
+        }
+        return JSON.stringify(base);
+      };
+
+      const resRec = await br.setContainerEnableAsync(true);
+      assert.equal(resRec.ok, true, `P0-5a/P0-2 staged recovery should succeed, got: ${JSON.stringify(resRec)}`);
+      assert.equal(enableWritten, true, "P0-5a must trigger enable=1 into opt1 ctl start");
+      assert.ok(phase1Polls >= 1, `P0-2 test must observe Phase 1 (rp=6/cache_ready=0), got ${phase1Polls}`);
+      assert.ok(phase2Polls >= 1, `P0-2 test must observe Phase 2 (isulad=false), got ${phase2Polls}`);
+      assert.equal(prepareObservedPhase, 3,
+        `P0-2 RACE: prepareEnvAsync fired early at phase=${prepareObservedPhase} instead of phase=3!`);
+      assert.equal(prepareObservedCacheReady, "1", "P0-2: cache_ready must be 1 before prepareEnvAsync");
+      assert.notEqual(prepareObservedRp, "6", "P0-2: must never invoke prepareEnvAsync during rp=6 quiesce");
+      assert.equal(mockEnv.fusionCalls.filter((c) => c.fn === "startContainer").length, 1);
+      mockEnv.fusionOverrides = null;
+
+      /* 2. P0-5a Fail-Closed: if ctl_start emits fresh precondition_restart_device_not_false,
+       *    must abort with 1013 and roll back enable=0 with 0 prepareEnvAsync calls! */
+      rdVal = "true";
+      imgDmgVal = "true";
+      cacheReadyVal = "0";
+      rpVal = "0";
+      ctlPrestartVal = "false";
+      nativeActiveVal = "0";
+      enableWritten = false;
+      mockEnv.paramVal = "0";
+      mockEnv.fusionCalls.length = 0;
+      globalThis.__mockSysParam.setSync = (k, v) => {
+        origSetSync(k, v);
+        if (k === "persist.dijun.anco_native.enable" && v === "1") {
+          enableWritten = true;
+        }
+      };
+      globalThis.__mockAnCoNative.ancoGetStatusAsync = async () => {
+        const base = JSON.parse(mockEnv.statusJson);
+        if (!enableWritten) {
+          base.nativeStatusMtimeMs = baseMtime;
+          base.nativeStatus.ok = true;
+          base.nativeStatus.err = "";
+          base.nativeStatus.action = "stop";
+          base.nativeStatus.running = false;
+          base.nativeStatus.container_alive = false;
+          base.nativeStatus.isulad_running = false;
+          base.nativeStatus.p06_runtime_dir_state = "missing_dirs_or_link";
+          return JSON.stringify(base);
+        }
+        base.nativeStatusMtimeMs = Date.now() + 10;
+        base.nativeStatus.ok = false;
+        base.nativeStatus.err = "precondition_restart_device_not_false";
+        base.nativeStatus.action = "start";
+        base.nativeStatus.running = false;
+        base.nativeStatus.isulad_running = false;
+        return JSON.stringify(base);
+      };
+      const resAbort = await br.setContainerEnableAsync(true);
+      assert.equal(resAbort.ok, false, "P0-5a genuine ctl restart_device rejection must fail-closed");
+      assert.equal(resAbort.code, 1013, `Expected 1013 on precondition_restart_device_not_false, got ${resAbort.code}`);
+      assert.equal(mockEnv.paramVal, "0", "P0-5a aborted start must roll back enable=0");
+      assert.equal(mockEnv.fusionCalls.filter((c) => c.fn === "prepareEnvAsync").length, 0,
+        "Must NOT call prepareEnvAsync while restart_device remains true");
+
+      /* 3. P0-5b Positive: 0-instance idle standby (enable=0, running=false, isulad_running=false,
+       *    all 6 init/lifecycle params strictly idle) with restart_device=true MUST confirm stopped
+       *    with ZERO SA 66854 getRunningStatus wake-up and allow gms_microg switch without false -16! */
+      rdVal = "true";
+      imgDmgVal = "true";
+      cacheReadyVal = "0";
+      rpVal = "0";
+      ctlStateVal = "false";
+      ctlPrestartVal = "false";
+      nativeActiveVal = "0";
+      stopFailedVal = "0";
+      rgmStateVal = "stopped";
+      enableWritten = false;
+      mockEnv.paramVal = "0";
+      mockEnv.gmsModeParamVal = "off";
+      mockEnv.fusionCalls.length = 0;
+      mockEnv.nativeCalls.length = 0;
+      mockEnv.fusionOverrides = {
+        getRunningStatus: async () => {
+          throw new Error("SA 66854 must not be woken on restart_device=true 0-instance standby");
+        }
+      };
+      globalThis.__mockAnCoNative.ancoGetStatusAsync = async () => {
+        const base = JSON.parse(mockEnv.statusJson);
+        base.nativeStatusMtimeMs = Date.now();
+        base.nativeStatus.ok = true;
+        base.nativeStatus.err = "";
+        base.nativeStatus.action = "stop";
+        base.nativeStatus.running = false;
+        base.nativeStatus.container_alive = false;
+        base.nativeStatus.boot_completed = false;
+        base.nativeStatus.container_pid = 0;
+        base.nativeStatus.container_status = "stopped";
+        base.nativeStatus.param_state = "stopped";
+        base.nativeStatus.lifecycle_state = "stopped";
+        base.nativeStatus.fusion_ctl_ret = 0;
+        base.nativeStatus.isulad_running = false;
+        base.nativeStatus.broker_running = false;
+        base.nativeStatus.ondemand_sa_quiescing = false;
+        base.nativeStatus.bms_oh_caller_list_present = true;
+        base.nativeStatus.hmos_fusion_droi_tong_whitelisted = true;
+        if (base.freezerStatus) {
+          base.freezerStatus.container_enabled = false;
+        }
+        return JSON.stringify(base);
+      };
+      const stCheck = await br.confirmContainerStoppedAsync(1, 0);
+      assert.equal(stCheck.stopped, true, `P0-5b standby should confirm stopped without -16, got: ${JSON.stringify(stCheck)}`);
+      assert.equal(mockEnv.fusionCalls.filter((c) => c.fn === "getRunningStatus").length, 0,
+        "P0-5b restart_device=true standby MUST NOT wake SA 66854 getRunningStatus");
+      const swRes = await br.runControlActionAsync("gms_microg");
+      assert.equal(swRes.ok, true, `P0-5b gms_microg switch on standby should succeed, got: ${JSON.stringify(swRes)}`);
+      assert.equal(mockEnv.gmsModeParamVal, "microg");
+
+      /* 3b. P0-5b mid-probe ENOENT error: restart_device starts false, SA 66854 probe hits isulad ENOENT
+       *     and flips restart_device=true while throwing/returning error (NOT containerStarted=0) ->
+       *     recognizes 0-instance standby without false -16! */
+      rdVal = "false";
+      mockEnv.gmsModeParamVal = "off";
+      mockEnv.fusionOverrides = {
+        getRunningStatus: async () => {
+          rdVal = "true";
+          throw new Error("rgm_isulad_enoent_ret7");
+        }
+      };
+      const stMid = await br.confirmContainerStoppedAsync(1, 0);
+      assert.equal(stMid.stopped, true, `P0-5b mid-probe ENOENT standby should not emit false -16, got: ${JSON.stringify(stMid)}`);
+
+      /* 3c. P0-3 Negative Matrix (5 strict stop-gate interceptions under restart_device=true):
+       *     stop_failed=1, ctl.prestart=true, native.active=1, restart_phase=6/7, and f.containerStarted=true
+       *     MUST ALL be blocked (stopped=false, gms_microg rejected with 0 overlay switch)! */
+      const p03NegCases = [
+        { name: "stop_failed=1", setup: () => { stopFailedVal = "1"; }, reset: () => { stopFailedVal = "0"; } },
+        { name: "ctl.prestart=true", setup: () => { ctlPrestartVal = "true"; }, reset: () => { ctlPrestartVal = "false"; } },
+        { name: "native.active=1", setup: () => { nativeActiveVal = "1"; }, reset: () => { nativeActiveVal = "0"; } },
+        { name: "restart_phase=6", setup: () => { rpVal = "6"; }, reset: () => { rpVal = "0"; } },
+        { name: "restart_phase=7", setup: () => { rpVal = "7"; }, reset: () => { rpVal = "0"; } },
+      ];
+      for (const tc of p03NegCases) {
+        rdVal = "true";
+        mockEnv.paramVal = "0";
+        mockEnv.gmsModeParamVal = "off";
+        mockEnv.fusionOverrides = { getRunningStatus: async () => { throw new Error("sa_err_during_transition"); } };
+        tc.setup();
+        try {
+          const negStop = await br.confirmContainerStoppedAsync(1, 0);
+          assert.equal(negStop.stopped, false, `P0-3 NEG FAIL (${tc.name}): MUST block standby bypass`);
+          const negSw = await br.runControlActionAsync("gms_microg");
+          assert.equal(negSw.ok, false, `P0-3 NEG FAIL (${tc.name}): MUST block gms_microg switch`);
+          assert.equal(mockEnv.gmsModeParamVal, "off", `P0-3 NEG FAIL (${tc.name}): gms param must stay off`);
+        } finally {
+          tc.reset();
+        }
+      }
+
+      /* 3d. P0-3 f.containerStarted=true MUST NEVER be bypassed even when restart_device=true! */
+      rdVal = "true";
+      mockEnv.paramVal = "0";
+      mockEnv.gmsModeParamVal = "off";
+      mockEnv.fusionRunningStatus = 0; /* FUSION_CONTAINER_STARTED */
+      mockEnv.fusionOverrides = { getRunningStatus: async () => 0 };
+      /* Force probe path via ctl.state=false, rd=false -> flips rd=true while returning 0 (STARTED) */
+      rdVal = "false";
+      mockEnv.fusionOverrides = {
+        getRunningStatus: async () => {
+          rdVal = "true";
+          return 0; /* FUSION_CONTAINER_STARTED */
+        }
+      };
+      const negStarted = await br.confirmContainerStoppedAsync(1, 0);
+      assert.equal(negStarted.stopped, false, "P0-3 NEG FAIL (f.containerStarted=true): MUST NOT bypass as stopped");
+      assert.equal(negStarted.code, -16, `P0-3 f.containerStarted=true must report -16, got ${negStarted.code}`);
+      rdVal = "false";
+      const negStartedSw = await br.runControlActionAsync("gms_microg");
+      assert.equal(negStartedSw.ok, false, "P0-3 f.containerStarted=true must block gms_microg");
+
+      /* Real running=true MUST still be rejected with -16 */
+      rdVal = "false";
+      mockEnv.fusionOverrides = null;
+      globalThis.__mockAnCoNative.ancoGetStatusAsync = async () => {
+        const base = JSON.parse(mockEnv.statusJson);
+        base.nativeStatus.ok = true;
+        base.nativeStatus.err = "";
+        base.nativeStatus.running = true;
+        base.nativeStatus.container_alive = true;
+        base.nativeStatus.isulad_running = true;
+        base.nativeStatus.container_pid = 5120;
+        base.nativeStatus.container_status = "running";
+        return JSON.stringify(base);
+      };
+      mockEnv.fusionRunningStatus = 0;
+      const runCheck = await br.confirmContainerStoppedAsync(1, 0);
+      assert.equal(runCheck.stopped, false);
+      assert.equal(runCheck.code, -16, `Genuine running=true must still return -16, got ${runCheck.code}`);
+    } finally {
+      globalThis.__mockSysParam.getSync = origGetSync;
+      globalThis.__mockSysParam.setSync = origSetSync;
+      globalThis.__mockAnCoNative.ancoGetStatusAsync = origGetStatus;
+      mockEnv.fusionOverrides = null;
+      mockEnv.fusionEnabled = false;
+      mockEnv.restartDeviceParam = "false";
+    }
+
+    /* 4. P0-5b UI cross-card isolation: switching microG/GMS (even while pending or failing)
+     *    MUST NOT turn APK install button into "正在校验与安装..." or color __apkResultMsg red! */
+    mockEnv.paramVal = "0";
+    mockEnv.gmsModeParamVal = "off";
+    mockEnv.containerRunning = false;
+    mockEnv.customStatusJson = null;
+    mockEnv.denyControl = false;
+    const origCtlAsync = globalThis.__mockAnCoNative.ancoControlAsync;
+    let releaseGms = null;
+    globalThis.__mockAnCoNative.ancoControlAsync = (action, ...rest) => {
+      if (action === "gms_microg") {
+        return new Promise((resolve) => {
+          releaseGms = () => resolve(JSON.stringify({ ok: false, code: -16, error: "busy_test" }));
+        });
+      }
+      return origCtlAsync(action, ...rest);
+    };
+    const page = new ancoPageMod.AnCoPlanBPage(undefined, {});
+    renderInitial(page);
+    await new Promise((r) => setTimeout(r, 20));
+    page.updateDirtyElements();
+    try {
+      findBtns(page._root, /^microG$/)[0].props.onClick();
+      await new Promise((r) => setTimeout(r, 20));
+      page.updateDirtyElements();
+      assert.equal(Boolean(page.__busy.get()), true, "GMS switch should be busy while pending");
+      assert.equal(Boolean(page.__apkBusy.get()), false, "P0-5b: GMS switch MUST NOT set __apkBusy");
+      assert.equal(Boolean(page.__apkError.get()), false, "P0-5b: GMS switch MUST NOT set __apkError");
+      const midTexts = allTexts(page._root);
+      assert.equal(midTexts.includes("正在校验与安装..."), false,
+        "P0-5b: GMS switch MUST NOT mutate APK button text to '正在校验与安装...'");
+      assert.equal(midTexts.includes("校验并安装 APK"), true,
+        "P0-5b: APK button must remain '校验并安装 APK' during GMS switch");
+
+      assert.equal(typeof releaseGms, "function", "Expected pending gms_microg promise");
+      releaseGms();
+      await new Promise((r) => setTimeout(r, 20));
+      page.updateDirtyElements();
+      assert.equal(Boolean(page.__isError.get()), true, "Failed GMS switch sets global toast error");
+      assert.equal(Boolean(page.__apkError.get()), false, "P0-5b: Failed GMS switch MUST NOT contaminate __apkError");
+
+      /* Conversely, invalid APK path validation sets __apkError=true directly on the APK card */
+      page.__apkInputPath.set("../evil.apk");
+      findBtns(page._root, /^校验并安装 APK$/)[0].props.onClick();
+      await new Promise((r) => setTimeout(r, 15));
+      page.updateDirtyElements();
+      assert.equal(Boolean(page.__apkError.get()), true, "Invalid APK path must set __apkError=true");
+    } finally {
+      globalThis.__mockAnCoNative.ancoControlAsync = origCtlAsync;
+      page.aboutToBeDeleted();
+    }
+  });
+
+  await test("TS17_B000046_W0_UNCONDITIONAL_WAIT_ENV30_PRIVACY_AND_UI_POLISH", async () => {
+    const br = new ancoBridgeMod.AnCoBridge();
+    const safeBus = await import(pathToFileURL(path.join(ETS_DIR, "model/SafeAreaBus.ts")).href);
+    const secBus = await import(pathToFileURL(path.join(ETS_DIR, "model/SectionBus.ts")).href);
+    const origGetSync = globalThis.__mockSysParam.getSync;
+    const origSetSync = globalThis.__mockSysParam.setSync;
+    const origGetStatus = globalThis.__mockAnCoNative.ancoGetStatusAsync;
+
+    /* Helper sanity checks for new transitional env_state=30 exports */
+    assert.equal(ancoBridgeMod.FUSION_ENV_STATE_EXTRACTING, 30);
+    assert.equal(ancoBridgeMod.isTransitionalFusionEnvState(0), true);
+    assert.equal(ancoBridgeMod.isTransitionalFusionEnvState(30), true);
+    assert.equal(ancoBridgeMod.isTransitionalFusionEnvState(1), false);
+    assert.equal(ancoBridgeMod.isTransitionalFusionEnvState(2), false);
+    assert.equal(ancoBridgeMod.isTransitionalFusionEnvState(999), false);
+
+    /* 1. Regular cold start (prevEnableVal="0", restart_device="false", image_damaged="",
+     *    enteredViaStaleRestartRecovery===false) + delayed opt1-ctl start + initial env_state=30:
+     *    MUST unconditionally wait for ctl.sh start receipt (p06 + config_cache_synced + isulad_running),
+     *    pass privacyProtocol + userProtocol to prepareEnvAsync, and poll env_state 30 -> 1 (and 30 -> 2)
+     *    with ZERO 15ms rollback! Also verify concurrent ctl.sh action="start" (container_alive=true). */
+    for (const scenario of [
+      { name: "env30_to_1_prepare_env", finalEnv: 1, finalAction: "prepare_env", finalAlive: false, finalStatus: "STOPPED" },
+      { name: "env30_to_2_prepare_env", finalEnv: 2, finalAction: "prepare_env", finalAlive: false, finalStatus: "STOPPED" },
+      { name: "env30_to_1_concurrent_start", finalEnv: 1, finalAction: "start", finalAlive: true, finalStatus: "running" },
+    ]) {
+      let ctlPhase = 0;
+      let cacheReady = "0";
+      let nativeActive = "0";
+      let enableWritten = false;
+      let prepObservedCtlPhase = -1;
+      let prepObservedOpt = null;
+      let envPolls = 0;
+      const baseMtime = Date.now() - 4000;
+
+      mockEnv.paramVal = "0";
+      mockEnv.restartDeviceParam = "false";
+      mockEnv.privacyVerParam = "1402";
+      mockEnv.presetVerParam = "PHGSI-LGRP1-CHN 104.5.5.130DH(SP10)";
+      mockEnv.fusionEnabled = true;
+      mockEnv.fusionPrivacyRecord = { protocolVersion: "1402", operation: 0 };
+      mockEnv.privacyEnableParam = "true";
+      mockEnv.privacyStatusParam = "1";
+      mockEnv.fusionRunningStatus = 1;
+      mockEnv.fusionEnvState = 30;
+      mockEnv.fusionPrepareRc = 0;
+      mockEnv.fusionStartRc = 0;
+      mockEnv.fusionCalls.length = 0;
+      mockEnv.customStatusJson = null;
+
+      globalThis.__mockSysParam.getSync = (k, defVal) => {
+        if (k === "hmos_fusion_mgr.ctl.restart_device") return "false";
+        if (k === "persist.hmos_fusion_mgr.image_damaged") return "";
+        if (k === "dijun.anco_native.cache_ready") return cacheReady;
+        if (k === "dijun.anco_native.restart_phase") return ctlPhase === 1 ? "6" : "0";
+        if (k === "dijun.anco_native.active") return nativeActive;
+        if (k === "hmos_fusion_mgr.ctl.prestart") return enableWritten ? "true" : "false";
+        return origGetSync(k, defVal);
+      };
+      globalThis.__mockSysParam.setSync = (k, v) => {
+        if (k === "persist.dijun.anco_native.enable") {
+          mockEnv.paramVal = String(v);
+          if (String(v) === "1") {
+            enableWritten = true;
+            nativeActive = "1";
+            ctlPhase = 1; /* ctl.sh still healing p06 / syncing cache / waiting isulad */
+            cacheReady = "0";
+            setTimeout(() => {
+              ctlPhase = 2; /* ctl.sh emitted prepare_env receipt */
+              cacheReady = "1";
+            }, 170);
+          }
+          return;
+        }
+        origSetSync(k, v);
+      };
+      globalThis.__mockAnCoNative.ancoGetStatusAsync = async () => {
+        const base = JSON.parse(mockEnv.statusJson);
+        if (!enableWritten) {
+          base.nativeStatusMtimeMs = baseMtime;
+          base.nativeStatus.ok = true;
+          base.nativeStatus.err = "";
+          base.nativeStatus.action = "stop";
+          base.nativeStatus.running = false;
+          base.nativeStatus.container_alive = false;
+          base.nativeStatus.boot_completed = false;
+          base.nativeStatus.container_status = "stopped";
+          base.nativeStatus.isulad_running = false;
+          base.nativeStatus.config_cache_synced = false;
+          base.nativeStatus.p06_runtime_dir_state = "missing_dirs_or_link";
+          base.nativeStatus.isula_var_link_state = "missing";
+          return JSON.stringify(base);
+        }
+        base.nativeStatusMtimeMs = Date.now();
+        base.nativeStatus.ok = true;
+        base.nativeStatus.err = "";
+        base.nativeStatus.fusion_ctl_ret = 0;
+        base.nativeStatus.running = false;
+        base.nativeStatus.boot_completed = false;
+        base.nativeStatus.s3_sync_prepared = true;
+        if (ctlPhase < 2) {
+          base.nativeStatus.action = "sync_config_cache";
+          base.nativeStatus.container_alive = false;
+          base.nativeStatus.container_status = "STOPPED";
+          base.nativeStatus.config_cache_synced = false;
+          base.nativeStatus.isulad_running = false;
+          base.nativeStatus.p06_runtime_dir_state = "missing_dirs_or_link";
+          base.nativeStatus.isula_var_link_state = "missing";
+        } else {
+          base.nativeStatus.action = envPolls >= 3 ? scenario.finalAction : "prepare_env";
+          base.nativeStatus.container_alive = envPolls >= 3 ? scenario.finalAlive : false;
+          base.nativeStatus.container_status = envPolls >= 3 ? scenario.finalStatus : "STOPPED";
+          base.nativeStatus.config_cache_synced = true;
+          base.nativeStatus.isulad_running = true;
+          base.nativeStatus.p06_runtime_dir_state = "healed";
+          base.nativeStatus.isula_var_link_state = "relinked";
+        }
+        return JSON.stringify(base);
+      };
+      mockEnv.fusionOverrides = {
+        prepareEnvAsync: async (_osType, cb, opt) => {
+          prepObservedCtlPhase = ctlPhase;
+          prepObservedOpt = { ...opt };
+          if (typeof cb?.notifyFusionEnvStateChange === "function") cb.notifyFusionEnvStateChange(30);
+          return 0;
+        },
+        getEnvState: async () => {
+          envPolls += 1;
+          return envPolls <= 3 ? 30 : scenario.finalEnv;
+        },
+        startContainer: async () => {
+          mockEnv.fusionCalls.push({ fn: "startContainer", osType: 0 });
+          mockEnv.fusionRunningStatus = 0;
+          return 0;
+        }
+      };
+
+      try {
+        const res = await br.setContainerEnableAsync(true);
+        assert.equal(res.ok, true, `TS17 (${scenario.name}) must succeed without 15ms rollback: ${JSON.stringify(res)}`);
+        assert.equal(mockEnv.paramVal, "1", `TS17 (${scenario.name}) enable must remain 1`);
+        assert.equal(prepObservedCtlPhase, 2,
+          `TS17 (${scenario.name}) MUST wait for ctl.sh start receipt even when restart_device=false (got phase=${prepObservedCtlPhase})`);
+        assert.ok(prepObservedOpt && prepObservedOpt.privacyProtocol === "1402" && prepObservedOpt.userProtocol === "1402",
+          `TS17 (${scenario.name}) prepareEnvAsync must pass privacyProtocol+userProtocol, got ${JSON.stringify(prepObservedOpt)}`);
+        assert.ok(envPolls >= 4, `TS17 (${scenario.name}) must poll across env_state=30 -> ${scenario.finalEnv}, got polls=${envPolls}`);
+        assert.equal(mockEnv.fusionCalls.filter((c) => c.fn === "startContainer").length, 1,
+          `TS17 (${scenario.name}) must invoke startContainer once after ready state`);
+      } finally {
+        globalThis.__mockSysParam.getSync = origGetSync;
+        globalThis.__mockSysParam.setSync = origSetSync;
+        globalThis.__mockAnCoNative.ancoGetStatusAsync = origGetStatus;
+        mockEnv.fusionOverrides = null;
+      }
+    }
+
+    /* 2. Negative: Persistent env_state=30 timeout -> honestly fails (-110), rolls back enable=0, 0 startContainer! */
+    {
+      const realSetTimeout = globalThis.setTimeout;
+      const realDateNow = Date.now;
+      let fakeNow = realDateNow();
+      let env30Polls = 0;
+      const baseMtime = fakeNow - 5000;
+      let enableWritten = false;
+      mockEnv.paramVal = "0";
+      mockEnv.restartDeviceParam = "false";
+      mockEnv.fusionEnabled = true;
+      mockEnv.fusionPrivacyRecord = { protocolVersion: "1402", operation: 0 };
+      mockEnv.privacyEnableParam = "true";
+      mockEnv.privacyStatusParam = "1";
+      mockEnv.fusionCalls.length = 0;
+      mockEnv.customStatusJson = null;
+
+      Date.now = () => fakeNow;
+      globalThis.setTimeout = (fn, ms) => {
+        const delay = Number(ms) || 0;
+        if (delay >= 10000) {
+          /* Let verifyPrepareBarrierReadyAsync hit its own bounded env_state=30 deadline before outer race */
+          return realSetTimeout(fn, 2000);
+        }
+        return realSetTimeout(() => {
+          fakeNow += Math.max(delay, 500);
+          fn();
+        }, 1);
+      };
+      globalThis.__mockSysParam.getSync = (k, defVal) => {
+        if (k === "hmos_fusion_mgr.ctl.restart_device") return "false";
+        if (k === "persist.hmos_fusion_mgr.image_damaged") return "";
+        if (k === "dijun.anco_native.cache_ready") return enableWritten ? "1" : "0";
+        if (k === "dijun.anco_native.restart_phase") return "0";
+        if (k === "dijun.anco_native.active") return enableWritten ? "1" : "0";
+        if (k === "hmos_fusion_mgr.ctl.prestart") return enableWritten ? "true" : "false";
+        return origGetSync(k, defVal);
+      };
+      globalThis.__mockSysParam.setSync = (k, v) => {
+        if (k === "persist.dijun.anco_native.enable") {
+          mockEnv.paramVal = String(v);
+          if (String(v) === "1") enableWritten = true;
+          return;
+        }
+        origSetSync(k, v);
+      };
+      globalThis.__mockAnCoNative.ancoGetStatusAsync = async () => {
+        const base = JSON.parse(mockEnv.statusJson);
+        base.nativeStatusMtimeMs = enableWritten ? fakeNow : baseMtime;
+        base.nativeStatus.ok = true;
+        base.nativeStatus.err = "";
+        base.nativeStatus.action = enableWritten ? "prepare_env" : "stop";
+        base.nativeStatus.running = false;
+        base.nativeStatus.container_alive = false;
+        base.nativeStatus.boot_completed = false;
+        base.nativeStatus.container_status = "STOPPED";
+        base.nativeStatus.fusion_ctl_ret = 0;
+        base.nativeStatus.config_cache_synced = enableWritten;
+        base.nativeStatus.isulad_running = enableWritten;
+        base.nativeStatus.p06_runtime_dir_state = "healed";
+        base.nativeStatus.isula_var_link_state = "relinked";
+        base.nativeStatus.s3_sync_prepared = true;
+        return JSON.stringify(base);
+      };
+      mockEnv.fusionOverrides = {
+        prepareEnvAsync: async () => 0,
+        getEnvState: async () => {
+          env30Polls += 1;
+          return 30;
+        },
+        startContainer: async () => {
+          mockEnv.fusionCalls.push({ fn: "startContainer", osType: 0 });
+          return 0;
+        }
+      };
+      try {
+        const resTimeout = await br.setContainerEnableAsync(true);
+        assert.equal(resTimeout.ok, false, "Persistent env_state=30 must fail on bounded timeout");
+        assert.equal(resTimeout.code, -110, `Expected -110 on env_state=30 timeout, got ${resTimeout.code}`);
+        assert.equal(resTimeout.rollbackAttempted, true);
+        assert.equal(resTimeout.rollbackOk, true);
+        assert.equal(mockEnv.paramVal, "0", "Persistent env_state=30 timeout must roll back enable=0");
+        assert.ok(env30Polls >= 5, `Expected multiple bounded backoff polls on env_state=30, got ${env30Polls}`);
+        assert.ok(resTimeout.message.includes("超时"), `Expected clear timeout message, got: ${resTimeout.message}`);
+        assert.equal(mockEnv.fusionCalls.filter((c) => c.fn === "startContainer").length, 0,
+          "Persistent env_state=30 timeout must NEVER invoke startContainer");
+      } finally {
+        Date.now = realDateNow;
+        globalThis.setTimeout = realSetTimeout;
+        globalThis.__mockSysParam.getSync = origGetSync;
+        globalThis.__mockSysParam.setSync = origSetSync;
+        globalThis.__mockAnCoNative.ancoGetStatusAsync = origGetStatus;
+        mockEnv.fusionOverrides = null;
+      }
+    }
+
+    /* 3. Negative + Positive: syncPrivacyAndPrepareAsync NEVER claims "已准备就绪" while env_state=30 or isulad stopped! */
+    for (const tc of [
+      { name: "env30_isulad_off", envState: 30, isulad: false, expectReady: false },
+      { name: "env2_isulad_off", envState: 2, isulad: false, expectReady: false },
+      { name: "env1_isulad_on", envState: 1, isulad: true, expectReady: true },
+    ]) {
+      mockEnv.paramVal = "0";
+      mockEnv.privacyVerParam = "1402";
+      mockEnv.fusionEnabled = true;
+      mockEnv.fusionPersistPrivacy = true;
+      mockEnv.fusionPrivacyRecord = null;
+      mockEnv.fusionRunningStatus = 1;
+      mockEnv.fusionEnvState = tc.envState;
+      mockEnv.customStatusJson = null;
+      globalThis.__mockAnCoNative.ancoGetStatusAsync = async () => {
+        const base = JSON.parse(mockEnv.statusJson);
+        base.nativeStatusMtimeMs = Date.now();
+        base.nativeStatus.ok = true;
+        base.nativeStatus.err = "";
+        base.nativeStatus.action = "stop";
+        base.nativeStatus.running = false;
+        base.nativeStatus.container_alive = false;
+        base.nativeStatus.boot_completed = false;
+        base.nativeStatus.isulad_running = tc.isulad;
+        return JSON.stringify(base);
+      };
+      mockEnv.fusionOverrides = {
+        prepareEnvAsync: async () => 0,
+        getEnvState: async () => tc.envState,
+        getRunningStatus: async () => 1,
+      };
+      const page = new ancoPageMod.AnCoPlanBPage(undefined, {});
+      renderInitial(page);
+      await new Promise((r) => setTimeout(r, 20));
+      page.updateDirtyElements();
+      try {
+        const syncBtn = findBtns(page._root, "同步隐私协议并准备融合环境")[0];
+        assert.ok(syncBtn, `TS17 (${tc.name}) sync button missing`);
+        syncBtn.props.onClick();
+        await new Promise((r) => setTimeout(r, 30));
+        page.updateDirtyElements();
+        const notice = String(page.__noticeMsg.get() || "");
+        if (tc.expectReady) {
+          assert.equal(notice, "隐私协议 1402 已保存，安卓运行环境已准备就绪",
+            `TS17 (${tc.name}) expected ready notice, got: ${notice}`);
+        } else {
+          assert.equal(notice, "隐私协议 1402 已保存，请打开上方总开关启动容器环境",
+            `TS17 (${tc.name}) MUST NOT claim ready; got: ${notice}`);
+          assert.equal(notice.includes("已准备就绪"), false,
+            `TS17 (${tc.name}) fake-ready Toast leaked: ${notice}`);
+        }
+      } finally {
+        page.aboutToBeDeleted();
+        globalThis.__mockAnCoNative.ancoGetStatusAsync = origGetStatus;
+        mockEnv.fusionOverrides = null;
+      }
+    }
+    mockEnv.fusionEnabled = false;
+
+    /* 4. P2 UI Polish: (a) Light/Dark Switch explicit switchStyle unselectedColor;
+     *    (b) Battery daily bypass toggle OFF resets daily chargeLimit slider to 100% (not stuck at 80%)! */
+    {
+      safeBus.setDarkMode(false);
+      const lightPage = new ancoPageMod.AnCoPlanBPage(undefined, {});
+      renderInitial(lightPage);
+      const lightToggles = [];
+      walk(lightPage._root, (n) => { if (n.tag === "Toggle") lightToggles.push(n); });
+      assert.ok(lightToggles.length >= 1, "AnCoPlanBPage must render native Switch toggles");
+      assert.ok(
+        lightToggles.every((t) => t.props.switchStyle && t.props.switchStyle.unselectedColor === "#73000000" && t.props.switchStyle.pointColor === "#FFFFFF"),
+        `Light-mode Toggle.switchStyle must enforce #73000000 unselectedColor: ${JSON.stringify(lightToggles.map((t) => t.props.switchStyle))}`
+      );
+      safeBus.setDarkMode(true);
+      lightPage.updateDirtyElements();
+      assert.ok(
+        lightToggles.every((t) => t.props.switchStyle && t.props.switchStyle.unselectedColor === "#66FFFFFF"),
+        `Dark-mode Toggle.switchStyle must enforce #66FFFFFF unselectedColor`
+      );
+      safeBus.setDarkMode(false);
+      lightPage.aboutToBeDeleted();
+
+      mockEnv.batteryCalls.length = 0;
+      mockEnv.batteryState.chargeLimit = 80;
+      mockEnv.batteryState.normalBypassEnable = true;
+      mockEnv.batteryState.bypass80 = true;
+      secBus.initSectionEntry("battery");
+      const batIdx = new indexMod.Index(undefined, {});
+      renderInitial(batIdx);
+      const batRows = [];
+      walk(batIdx._root, (n) => { if (n.tag === "Row") batRows.push(n); });
+      const dailyBypassRow = batRows.find((r) => {
+        const txts = [];
+        const tgs = [];
+        walk(r, (c) => {
+          if (c.tag === "Text") txts.push(String(c.initArgs[0] ?? ""));
+          if (c.tag === "Toggle") tgs.push(c);
+        });
+        return txts.includes("日常电量上限旁路供电") && tgs.length === 1;
+      });
+      assert.ok(dailyBypassRow, "Battery section must render 日常电量上限旁路供电 toggle row");
+      const dailyToggle = [];
+      walk(dailyBypassRow, (c) => { if (c.tag === "Toggle") dailyToggle.push(c); });
+      const sliders = [];
+      walk(batIdx._root, (c) => { if (c.tag === "Slider") sliders.push(c); });
+      assert.ok(sliders.length >= 1 && sliders[0].initArgs[0].value === 80, "Charge limit slider starts at 80%");
+      dailyToggle[0].props.onChange(false);
+      batIdx.updateDirtyElements();
+      assert.equal(mockEnv.batteryCalls.length, 1, "Turning OFF daily bypass must call setBattery once");
+      assert.equal(mockEnv.batteryCalls[0].limit, 100, "Turning OFF daily bypass must reset chargeLimit to 100");
+      assert.equal(mockEnv.batteryCalls[0].normalBypass, 0, "Turning OFF daily bypass must persist normalBypass=0");
+      assert.equal(Number(batIdx.__chargeLimit.get()), 100, "__chargeLimit observable must update to 100");
+      assert.equal(sliders[0].initArgs[0].value, 100,
+        `Charge limit slider visual value must return to 100 (not stuck at 80%), got ${sliders[0].initArgs[0].value}`);
+      batIdx.aboutToBeDeleted();
+      mockEnv.batteryState.chargeLimit = 100;
+      mockEnv.batteryState.normalBypassEnable = false;
+      mockEnv.batteryState.bypass80 = false;
+    }
   });
 
   console.log(`WO_P2_03_TS_SUITE PASS=${pass} FAIL=${fail}`);

@@ -115,8 +115,12 @@ struct egl_dispatch {
 static pthread_once_t g_egl_once = PTHREAD_ONCE_INIT;
 static dijun_router_decision_t g_egl_dec;
 static int g_use_mali = 0;
+static int g_use_angle = 0;
+static int g_egl_triad_owned_by_hybris = 0;
 static int g_egl_test_mock_mode = 0;
 static void *g_fb_egl_hdl = NULL;
+static void *g_angle_gles_hdl = NULL;
+static void *g_angle_vk_hdl = NULL;
 static struct egl_dispatch g_d;
 
 #ifdef DIJUN_LAZY_HYBRIS_DLOPEN
@@ -126,6 +130,12 @@ static dijun_hybris_api_t g_egl_hybris;
 #define EGL_HYB_ROUTER_ENGINE_NAME(a)           g_egl_hybris.router_engine_name((a))
 #define EGL_HYB_ROUTER_BEGIN_MALI(a)            g_egl_hybris.router_begin_mali_init((a))
 #define EGL_HYB_ROUTER_END_MALI(a, b, c)        g_egl_hybris.router_end_mali_init((a), (b), (c))
+#define EGL_HYB_ANGLE_TRIAD_RESOLVE(a, b, c, d, e, f, g, h) \
+    (g_egl_hybris.angle_triad_resolve_once \
+        ? g_egl_hybris.angle_triad_resolve_once((a), (b), (c), (d), (e), (f), (g), (h)) \
+        : ((dijun_angle_open_triad((b), (c), (d), (e), (f), (g), (h)) == 0) \
+            ? DIJUN_ANGLE_TRIAD_READY \
+            : ((a) ? DIJUN_ANGLE_TRIAD_FALLBACK_MALI : DIJUN_ANGLE_TRIAD_FAIL_CLOSED)))
 #define EGL_HYB_RUNTIME_ACQUIRE(a, b)           g_egl_hybris.mali_runtime_acquire((a), (b))
 #define EGL_HYB_DLSYM_WRAPPED(a, b, c)          g_egl_hybris.bionic_ns_dlsym_wrapped((a), (b), (c))
 #define EGL_HYB_TRAMP_WRAP(a)                   (g_egl_hybris.tramp_wrap_bionic_fn ? g_egl_hybris.tramp_wrap_bionic_fn((a)) : NULL)
@@ -141,6 +151,8 @@ static dijun_hybris_api_t g_egl_hybris;
 #define EGL_HYB_ROUTER_ENGINE_NAME(a)           dijun_router_engine_name((a))
 #define EGL_HYB_ROUTER_BEGIN_MALI(a)            dijun_router_begin_mali_init((a))
 #define EGL_HYB_ROUTER_END_MALI(a, b, c)        dijun_router_end_mali_init((a), (b), (c))
+#define EGL_HYB_ANGLE_TRIAD_RESOLVE(a, b, c, d, e, f, g, h) \
+    dijun_angle_triad_resolve_once((a), (b), (c), (d), (e), (f), (g), (h))
 #define EGL_HYB_RUNTIME_ACQUIRE(a, b)           dijun_mali_runtime_acquire((a), (b))
 #define EGL_HYB_DLSYM_WRAPPED(a, b, c)          dijun_bionic_ns_dlsym_wrapped((a), (b), (c))
 #define EGL_HYB_TRAMP_WRAP(a)                   dijun_tramp_wrap_bionic_fn((a))
@@ -201,26 +213,7 @@ static bionic_ANativeWindow_t *pop_win_surf(EGLSurface s) {
     return anw;
 }
 
-static void load_fallback_egl(const char *why) {
-    __atomic_store_n(&g_mali_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_fb_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
-    if (why && why[0]) {
-        EGL_HYB_ROUTER_MARK_FB(&g_egl_dec, why);
-    }
-    void *h = dijun_open_panvk_fallback_so(
-        "DIJUN_EGL_FALLBACK_PATH",
-        DIJUN_EGL_FALLBACK_DEFAULT,
-        "libEGL_panvk_fallback.so",
-        "/vendor/lib64/passthrough/libEGL_impl.so",
-        "eglGetDisplay",
-        (const void *)eglGetDisplay);
-    if (!h) {
-        EGL_HYB_TRACE("EGL_FB", -1, "dlopen fallback EGL failed: %s", dlerror());
-        return;
-    }
-    g_fb_egl_hdl = h;
-    g_use_mali = 0;
-
+static void populate_egl_dispatch_from_handle(void *h, int load_mesa_interop) {
 #define FB_SYM(field, sym) *(void **)(&g_d.field) = dlsym(h, sym)
     FB_SYM(BindAPI, "eglBindAPI");
     FB_SYM(BindTexImage, "eglBindTexImage");
@@ -268,9 +261,11 @@ static void load_fallback_egl(const char *why) {
     FB_SYM(WaitGL, "eglWaitGL");
     FB_SYM(WaitNative, "eglWaitNative");
     FB_SYM(WaitSync, "eglWaitSync");
-    FB_SYM(MesaExport, "MesaGLInteropEGLExportObject");
-    FB_SYM(MesaFlush, "MesaGLInteropEGLFlushObjects");
-    FB_SYM(MesaQuery, "MesaGLInteropEGLQueryDeviceInfo");
+    if (load_mesa_interop) {
+        FB_SYM(MesaExport, "MesaGLInteropEGLExportObject");
+        FB_SYM(MesaFlush, "MesaGLInteropEGLFlushObjects");
+        FB_SYM(MesaQuery, "MesaGLInteropEGLQueryDeviceInfo");
+    }
 #undef FB_SYM
     void *fb_gpde = dlsym(h, "eglGetPlatformDisplayEXT");
     if (fb_gpde && fb_gpde != (void *)eglGetPlatformDisplayEXT) {
@@ -280,28 +275,134 @@ static void load_fallback_egl(const char *why) {
     }
 }
 
-static void init_egl_dual_once(void) {
+static void load_fallback_egl(const char *why) {
+    __atomic_store_n(&g_mali_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fb_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    if (why && why[0]) {
+        EGL_HYB_ROUTER_MARK_FB(&g_egl_dec, why);
+    }
+    void *h = dijun_open_panvk_fallback_so(
+        "DIJUN_EGL_FALLBACK_PATH",
+        DIJUN_EGL_FALLBACK_DEFAULT,
+        "libEGL_panvk_fallback.so",
+        "/vendor/lib64/passthrough/libEGL_impl.so",
+        "eglGetDisplay",
+        (const void *)eglGetDisplay);
+    if (!h) {
+        EGL_HYB_TRACE("EGL_FB", -1, "dlopen fallback EGL unavailable");
+        return;
+    }
+    g_fb_egl_hdl = h;
+    g_use_mali = 0;
+    g_use_angle = 0;
+    populate_egl_dispatch_from_handle(h, 1);
+}
+
+static void populate_egl_dispatch_from_angle_gles(void *gles_h) {
+#define ANG_SYM(field, sym) *(void **)(&g_d.field) = dlsym(gles_h, sym)
+    ANG_SYM(BindAPI, "EGL_BindAPI");
+    ANG_SYM(BindTexImage, "EGL_BindTexImage");
+    ANG_SYM(ChooseConfig, "EGL_ChooseConfig");
+    ANG_SYM(ClientWaitSync, "EGL_ClientWaitSync");
+    ANG_SYM(CopyBuffers, "EGL_CopyBuffers");
+    ANG_SYM(CreateContext, "EGL_CreateContext");
+    ANG_SYM(CreateImage, "EGL_CreateImage");
+    if (!g_d.CreateImage) ANG_SYM(CreateImage, "EGL_CreateImageKHR");
+    ANG_SYM(CreatePbufferFromClientBuffer, "EGL_CreatePbufferFromClientBuffer");
+    ANG_SYM(CreatePbufferSurface, "EGL_CreatePbufferSurface");
+    ANG_SYM(CreatePixmapSurface, "EGL_CreatePixmapSurface");
+    ANG_SYM(CreatePlatformPixmapSurface, "EGL_CreatePlatformPixmapSurface");
+    ANG_SYM(CreatePlatformWindowSurface, "EGL_CreatePlatformWindowSurface");
+    ANG_SYM(CreateSync, "EGL_CreateSync");
+    ANG_SYM(CreateWindowSurface, "EGL_CreateWindowSurface");
+    ANG_SYM(DestroyContext, "EGL_DestroyContext");
+    ANG_SYM(DestroyImage, "EGL_DestroyImage");
+    if (!g_d.DestroyImage) ANG_SYM(DestroyImage, "EGL_DestroyImageKHR");
+    ANG_SYM(DestroySurface, "EGL_DestroySurface");
+    ANG_SYM(DestroySync, "EGL_DestroySync");
+    ANG_SYM(GetConfigAttrib, "EGL_GetConfigAttrib");
+    ANG_SYM(GetConfigs, "EGL_GetConfigs");
+    ANG_SYM(GetCurrentContext, "EGL_GetCurrentContext");
+    ANG_SYM(GetCurrentDisplay, "EGL_GetCurrentDisplay");
+    ANG_SYM(GetCurrentSurface, "EGL_GetCurrentSurface");
+    ANG_SYM(GetDisplay, "EGL_GetDisplay");
+    ANG_SYM(GetError, "EGL_GetError");
+    ANG_SYM(GetPlatformDisplay, "EGL_GetPlatformDisplay");
+    ANG_SYM(GetProcAddress, "EGL_GetProcAddress");
+    ANG_SYM(GetSyncAttrib, "EGL_GetSyncAttrib");
+    ANG_SYM(Initialize, "EGL_Initialize");
+    ANG_SYM(MakeCurrent, "EGL_MakeCurrent");
+    ANG_SYM(QueryAPI, "EGL_QueryAPI");
+    ANG_SYM(QueryContext, "EGL_QueryContext");
+    ANG_SYM(QueryString, "EGL_QueryString");
+    ANG_SYM(QuerySurface, "EGL_QuerySurface");
+    ANG_SYM(ReleaseTexImage, "EGL_ReleaseTexImage");
+    ANG_SYM(ReleaseThread, "EGL_ReleaseThread");
+    ANG_SYM(SurfaceAttrib, "EGL_SurfaceAttrib");
+    ANG_SYM(SwapBuffers, "EGL_SwapBuffers");
+    ANG_SYM(SwapInterval, "EGL_SwapInterval");
+    ANG_SYM(Terminate, "EGL_Terminate");
+    ANG_SYM(WaitClient, "EGL_WaitClient");
+    ANG_SYM(WaitGL, "EGL_WaitGL");
+    ANG_SYM(WaitNative, "EGL_WaitNative");
+    ANG_SYM(WaitSync, "EGL_WaitSync");
+#undef ANG_SYM
+    void *gpde = dlsym(gles_h, "EGL_GetPlatformDisplayEXT");
+    if (gpde && gpde != (void *)eglGetPlatformDisplayEXT) {
+        __atomic_store_n(&g_fb_egl_get_plat_dpy_ext,
+                         (pfn_egl_get_platform_display_ext_t)gpde,
+                         __ATOMIC_RELEASE);
+    }
+}
+
+static int load_angle_egl(int auto_fallback_allowed, char *reason_out, size_t reason_cap) {
+    __atomic_store_n(&g_mali_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fb_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+
+    void *vk_h = NULL;
+    void *gles_h = NULL;
+    void *egl_h = NULL;
+    int st = EGL_HYB_ANGLE_TRIAD_RESOLVE(auto_fallback_allowed,
+                                         "eglGetDisplay", (const void *)eglGetDisplay,
+                                         &vk_h, &gles_h, &egl_h,
+                                         reason_out, reason_cap);
+    if (st != DIJUN_ANGLE_TRIAD_READY || !vk_h || !gles_h || !egl_h) {
+        return st;
+    }
+
     memset(&g_d, 0, sizeof(g_d));
+    /* P0-3: Prefer direct single-instance EGL_* dispatch from libGLESv2_angle.so so
+     * libEGL_angle.so's EnsureEGLLoaded() never splits TLS or gets hijacked by legacy env. */
+    if (dijun_angle_gles_has_core_egl_exports(gles_h)) {
+        populate_egl_dispatch_from_angle_gles(gles_h);
+    } else {
+        populate_egl_dispatch_from_handle(egl_h, 0);
+    }
+    if (!g_d.GetDisplay || !g_d.Initialize || !g_d.GetProcAddress ||
+        !g_d.QueryString || !g_d.CreateWindowSurface) {
+        memset(&g_d, 0, sizeof(g_d));
+        __atomic_store_n(&g_fb_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+        if (reason_out && reason_cap) {
+            snprintf(reason_out, reason_cap, "angle_egl_syms_incomplete");
+        }
+        return auto_fallback_allowed
+            ? DIJUN_ANGLE_TRIAD_FALLBACK_MALI
+            : DIJUN_ANGLE_TRIAD_FAIL_CLOSED;
+    }
 #ifdef DIJUN_LAZY_HYBRIS_DLOPEN
-    void *hybris_h = dijun_hybris_lazy_dlopen();
-    if (!hybris_h || dijun_hybris_api_bind(hybris_h, &g_egl_hybris, 1, 0) != 0) {
-        /* isolated_gpu / /data/vendor absent: silent lossless PanVK passthrough */
-        load_fallback_egl(NULL);
-        return;
-    }
+    g_egl_triad_owned_by_hybris = (g_egl_hybris.angle_triad_resolve_once != NULL) ? 1 : 0;
+#else
+    g_egl_triad_owned_by_hybris = 1;
 #endif
-    EGL_HYB_ROUTER_EVAL(NULL, NULL, &g_egl_dec);
-    EGL_HYB_TRACE("EGL_INIT", (int32_t)g_egl_dec.selected_engine,
-                  "proc=%s engine=%s reason=%s",
-                  g_egl_dec.proc_name,
-                  EGL_HYB_ROUTER_ENGINE_NAME(g_egl_dec.selected_engine),
-                  g_egl_dec.reason);
+    g_fb_egl_hdl = egl_h;
+    g_angle_gles_hdl = gles_h;
+    g_angle_vk_hdl = vk_h;
+    g_use_mali = 0;
+    g_use_angle = 1;
+    return DIJUN_ANGLE_TRIAD_READY;
+}
 
-    if (g_egl_dec.selected_engine == DIJUN_ENGINE_PANVK_FALLBACK) {
-        load_fallback_egl(NULL);
-        return;
-    }
-
+static void init_mali_egl_unlocked(void) {
     if (EGL_HYB_ROUTER_BEGIN_MALI(&g_egl_dec) != 0) {
         load_fallback_egl(NULL);
         return;
@@ -310,6 +411,12 @@ static void init_egl_dual_once(void) {
     char err[256] = {};
     dijun_mali_runtime_t *rt = EGL_HYB_RUNTIME_ACQUIRE(err, sizeof(err));
     if (!rt) {
+        EGL_HYB_TRACE("EGL_INIT", -1, "mali_runtime_acquire failed: %s",
+                      err[0] ? err : "mali_runtime_acquire_failed");
+        if (g_egl_dec.fallback_triggered) {
+            EGL_HYB_TRACE("EGL_ANGLE_FB", -1, "mali_fallback_acquire_failed action=fail_closed");
+            return;
+        }
         if (g_egl_dec.auto_fallback_allowed) {
             EGL_HYB_ROUTER_END_MALI(&g_egl_dec, 0, err[0] ? err : "mali_runtime_acquire_failed");
             load_fallback_egl(NULL);
@@ -378,6 +485,57 @@ static void init_egl_dual_once(void) {
         return;
     }
     g_use_mali = 1;
+    g_use_angle = 0;
+}
+
+static void init_egl_dual_once(void) {
+    memset(&g_d, 0, sizeof(g_d));
+    g_use_mali = 0;
+    g_use_angle = 0;
+#ifdef DIJUN_LAZY_HYBRIS_DLOPEN
+    void *hybris_h = dijun_hybris_lazy_dlopen();
+    if (!hybris_h || dijun_hybris_api_bind(hybris_h, &g_egl_hybris, 1, 0) != 0) {
+        /* isolated_gpu / /data/vendor absent: silent lossless PanVK passthrough */
+        load_fallback_egl(NULL);
+        return;
+    }
+#endif
+    EGL_HYB_ROUTER_EVAL(NULL, NULL, &g_egl_dec);
+    EGL_HYB_TRACE("EGL_INIT", (int32_t)g_egl_dec.selected_engine,
+                  "proc=%s engine=%s reason=%s",
+                  g_egl_dec.proc_name,
+                  EGL_HYB_ROUTER_ENGINE_NAME(g_egl_dec.selected_engine),
+                  g_egl_dec.reason);
+
+    if (g_egl_dec.selected_engine == DIJUN_ENGINE_PANVK_FALLBACK) {
+        load_fallback_egl(NULL);
+        return;
+    }
+
+    if (g_egl_dec.selected_engine == DIJUN_ENGINE_ANGLE_PANVK) {
+        char areason[64] = {0};
+        int ast = load_angle_egl(g_egl_dec.auto_fallback_allowed, areason, sizeof(areason));
+        if (ast == DIJUN_ANGLE_TRIAD_READY) {
+            EGL_HYB_TRACE("EGL_INIT", (int32_t)DIJUN_ENGINE_ANGLE_PANVK, "angle_panvk_ready");
+            return;
+        }
+        if (ast == DIJUN_ANGLE_TRIAD_FALLBACK_MALI || g_egl_dec.auto_fallback_allowed) {
+            g_egl_dec.selected_engine = DIJUN_ENGINE_MALI_HYBRIS;
+            g_egl_dec.fallback_triggered = 1;
+            g_egl_dec.auto_fallback_allowed = 0; /* single-hop angle -> mali only */
+            snprintf(g_egl_dec.reason, sizeof(g_egl_dec.reason), "fallback_mali:%s",
+                     areason[0] ? areason : "angle_load_failed");
+            EGL_HYB_TRACE("EGL_ANGLE_FB", 0, "reason=%s action=fallback_mali",
+                          areason[0] ? areason : "angle_load_failed");
+            init_mali_egl_unlocked();
+            return;
+        }
+        EGL_HYB_TRACE("EGL_ANGLE_FAIL", -1, "reason=%s action=fail_closed",
+                      areason[0] ? areason : "angle_load_failed");
+        return;
+    }
+
+    init_mali_egl_unlocked();
 }
 
 static void ensure_init(void) {
@@ -840,8 +998,12 @@ EGLDisplay eglGetPlatformDisplay(EGLenum plat, void *nd, const EGLAttrib *al) {
     if (!g_egl_test_mock_mode) ensure_init();
     if (!g_use_mali) {
         const int is_default_plat = is_panvk_default_display_platform(plat);
-        const EGLenum fplat = translate_panvk_egl_platform(plat);
-        void *const fnd = normalize_panvk_native_display(plat, nd);
+        /* ANGLE-on-PanVK natively handles EGL_PLATFORM_OHOS_KHR (0x34E0) via DisplayVkOhos;
+         * preserve it intact instead of downgrading to EGL_PLATFORM_SURFACELESS_MESA. */
+        const EGLenum fplat = g_use_angle
+            ? ((plat == 0U) ? EGL_PLATFORM_OHOS_KHR : plat)
+            : translate_panvk_egl_platform(plat);
+        void *const fnd = g_use_angle ? nd : normalize_panvk_native_display(plat, nd);
         if (fplat == EGL_PLATFORM_DEVICE_EXT && !fnd) {
             return EGL_NO_DISPLAY;
         }
@@ -890,8 +1052,10 @@ EGLDisplay eglGetPlatformDisplayEXT(EGLenum plat, void *nd, const EGLint *al) {
         return g_d.GetDisplay ? g_d.GetDisplay(EGL_DEFAULT_DISPLAY) : EGL_NO_DISPLAY;
     }
     const int is_default_plat = is_panvk_default_display_platform(plat);
-    const EGLenum fplat = translate_panvk_egl_platform(plat);
-    void *const fnd = normalize_panvk_native_display(plat, nd);
+    const EGLenum fplat = g_use_angle
+        ? ((plat == 0U) ? EGL_PLATFORM_OHOS_KHR : plat)
+        : translate_panvk_egl_platform(plat);
+    void *const fnd = g_use_angle ? nd : normalize_panvk_native_display(plat, nd);
     if (fplat == EGL_PLATFORM_DEVICE_EXT && !fnd) {
         return EGL_NO_DISPLAY;
     }
@@ -1170,6 +1334,34 @@ void dijun_egl_test_bind_mali_mock(
 }
 
 #if !defined(__aarch64__)
+const dijun_router_decision_t *dijun_egl_test_get_decision(void) {
+    return &g_egl_dec;
+}
+
+int dijun_egl_test_is_angle_active(void) {
+    return g_use_angle;
+}
+
+void dijun_egl_test_reset_state(void) {
+    if (!g_egl_triad_owned_by_hybris) {
+        if (g_fb_egl_hdl) dlclose(g_fb_egl_hdl);
+        if (g_angle_gles_hdl) dlclose(g_angle_gles_hdl);
+        if (g_angle_vk_hdl) dlclose(g_angle_vk_hdl);
+    }
+    g_fb_egl_hdl = NULL;
+    g_angle_gles_hdl = NULL;
+    g_angle_vk_hdl = NULL;
+    g_egl_triad_owned_by_hybris = 0;
+    memset(&g_d, 0, sizeof(g_d));
+    memset(&g_egl_dec, 0, sizeof(g_egl_dec));
+    g_use_mali = 0;
+    g_use_angle = 0;
+    g_egl_test_mock_mode = 0;
+    g_egl_once = PTHREAD_ONCE_INIT;
+    __atomic_store_n(&g_mali_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fb_egl_get_plat_dpy_ext, NULL, __ATOMIC_RELEASE);
+}
+
 void dijun_egl_test_bind_platform_mock(
     int enable_mock,
     int use_mali,

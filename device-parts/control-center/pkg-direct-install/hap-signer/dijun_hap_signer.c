@@ -398,6 +398,15 @@ int main(int argc, char **argv) {
     size_t cs_der_len = 0;
     size_t cs_libs = 0;
     if (emit_codesign) {
+        if (lay.sb_start > 0xFFFFFFFFULL - 48ULL) {
+            zeroize_priv_bytes(app_priv, sizeof(app_priv));
+            zeroize_priv_bytes(prof_priv, sizeof(prof_priv));
+            fprintf(stderr, "signer_err: archive offset exceeds 32-bit ZIP/HAP CodeSign bound\n");
+            free(p7b_der);
+            x509_cert_info_free(&sub_cert); x509_cert_info_free(&app_cert); x509_cert_info_free(&prof_cert);
+            close(in_fd);
+            return 1;
+        }
         uint32_t csb_off_hint = (uint32_t)(lay.sb_start + 3U * 12U + 12U);
         if (codesign_build_block_reader(&r, &lay, csb_off_hint,
                                         &app_cert, &sub_cert, app_priv, signing_time,

@@ -23,18 +23,23 @@ typedef struct {
 } dijun_peer_cred_t;
 
 typedef int (*dijun_get_peer_cred_fn)(int client_fd, dijun_peer_cred_t *out, void *ctx);
+typedef int (*dijun_get_peer_sec_fn)(int client_fd, char *sec_out, size_t sec_cap, void *ctx);
 
 typedef struct {
     char     proc_root[256];              /* Default "/proc" */
-    char     allowed_cmdline[128];        /* Default "org.uniohos.device.services" */
+    char     allowed_cmdline[128];        /* Default "org.paeoniaos.device.services" */
     int      allow_root_uid;              /* Default 1 (uid 0 local diagnostics) */
     int      require_cmdline_for_root;    /* Default 0 */
     int      allow_ohos_app_uid_range;    /* Default 1 (user*200000 + 10000..65535) */
     int      has_explicit_uid;            /* Optional exact UID allow (host tests) */
     uid_t    explicit_uid;
     int      require_cmdline_for_explicit;/* Default 1 */
+    int      require_peersec;             /* Fail-Closed SO_PEERSEC check (1 on OHOS/Android) */
+    int      require_peersec_for_root;    /* Enforce SO_PEERSEC for uid 0 on device */
     dijun_get_peer_cred_fn peer_cred_fn;  /* Optional hook for unit testing */
     void    *peer_cred_ctx;
+    dijun_get_peer_sec_fn  peer_sec_fn;   /* Optional SO_PEERSEC hook for unit testing */
+    void    *peer_sec_ctx;
 } dijun_peer_policy_t;
 
 typedef struct {

@@ -21,6 +21,11 @@
 #define DIJUN_OPTIONAL_ANCO_ROOTFS_EROFS_PATH "/data/dijun-ext/anco_os4_gms_rootfs.erofs"
 #define DIJUN_HOST_LHDCV5_LIB_PATH "/vendor/etc/sidecar/bt-codecs/liblhdcv5.so"
 #define DIJUN_PERSIST_SELINUX_CONTEXT_OPT "context=u:object_r:dijun_sidecar_file:s0"
+#define DIJUN_SIDECAR_MITEE_SFS_DATA_HOST_DIR     "/data/dijun-sidecar/data_vendor/mitee/sfs_data"
+#define DIJUN_SIDECAR_MITEE_PERSIST_DATA_HOST_DIR "/data/dijun-sidecar/data_vendor/mitee/persist_data"
+#define DIJUN_SIDECAR_PERSIST_SFS_SEED_MARKER     ".seeded_from_ro_persist"
+#define DIJUN_SIDECAR_PERSIST_SFS_MAX_TOTAL_BYTES (32u * 1024u * 1024u)
+#define DIJUN_SIDECAR_PERSIST_SFS_MAX_FILE_BYTES  (16u * 1024u * 1024u)
 #define DIJUN_HOST_MALI_HYBRIS_DIR "/vendor/lib64/mali_hybris"
 #define DIJUN_HOST_MALI_CL_DAEMON_BIN "/vendor/bin/dijun_mali_cl_daemon"
 #define DIJUN_HOST_BIONIC_DNSPROXYD_SOCK "/dev/unix/socket/dijun/bionic_dnsproxyd"
@@ -138,6 +143,18 @@ int dijun_mount_readonly_overlay_or_bind(const char *const *candidate_dirs, size
  * (preventing Android xattrs from becoming unlabeled under Enforcing=1), with automatic EINVAL fallback. */
 int dijun_mount_persist_ro_labeled(const char *src_dev, const char *target_dir,
                                    const char *fstype, dijun_mount_fn_t mount_fn);
+
+/* Exposes a persistent RW MiTEE SFS backing directory (under /data/dijun-sidecar/data_vendor/mitee/persist_data,
+ * labeled dijun_sidecar_data_file:s0) at <ro_persist_dir>/data via MS_BIND while keeping raw UFS persist
+ * strictly MS_RDONLY. On first boot (when backing_dir has no seed marker and is empty), performs a bounded
+ * one-time copy from <ro_persist_dir>/data so factory MiTEE SFS / Widevine files are preserved and subsequent
+ * reboots never clobber enrolled biometric templates. If factory RO persist lacks a data/ subdir, falls back
+ * cleanly to MS_MOVE -> .ro_persist + 4M tmpfs overlay with RO symlinks for sibling entries + RW bind on data/. */
+int dijun_setup_persist_sfs_data_rw_bind(const char *ro_persist_dir,
+                                         const char *backing_dir,
+                                         size_t max_total_bytes,
+                                         size_t max_file_bytes,
+                                         dijun_mount_fn_t mount_fn);
 
 /* Bind-mounts host /vendor/lib64/mali_hybris strictly read-only (MS_BIND + MS_REMOUNT|MS_RDONLY|MS_NOSUID|MS_NODEV)
  * into Sidecar /vendor/lib64/mali_hybris and /mnt/mali_drv/lib64/egl so OpenCL runs with zero /data/dijun-ext dependency. */

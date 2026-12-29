@@ -353,6 +353,10 @@ static const char PAEONIA_UOBP_FS[] =
 PAEONIA_GLSL_COLOR_HELPERS
 "void main() {\n"
 "  vec3 srgb = clamp(texture(u_tex, v_uv).rgb * u_gain, 0.0, 1.0);\n"
+"  if (max(srgb.r, max(srgb.g, srgb.b)) < (0.45 / 255.0)) {\n"
+"    fragColor = vec4(0.0, 0.0, 0.0, 1.0);\n"
+"    return;\n"
+"  }\n"
 "  vec3 lin = srgbToLinear(srgb);\n"
 "  fragColor = vec4(applyColorMode(lin, u_colorMode, gl_FragCoord.xy), 1.0);\n"
 "}\n";

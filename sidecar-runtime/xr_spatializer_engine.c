@@ -49,7 +49,7 @@ static uint32_t spat_block_frames_for_sr(uint32_t sr)
 static bool spat_path_is_forbidden_dax3(const char *path)
 {
     if (!path) return true;
-    /* Hard structural isolation guard: NEVER allow DAX3 libswdapaidl.so in spatializer process */
+    /* Hard structural isolation guard: NEVER allow spatial audio effect libswdapaidl.so in spatializer process */
     if (strstr(path, "libswdapaidl") != NULL) return true;
     if (strstr(path, "libswdap.so") != NULL) return true;
     return false;

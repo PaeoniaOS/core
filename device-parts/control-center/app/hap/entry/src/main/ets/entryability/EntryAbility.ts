@@ -6,7 +6,8 @@ import {
   applyWindowThemeColors,
   syncColorModeFromConfig,
   getDarkMode,
-  setHostEmbedded
+  setHostEmbedded,
+  setAppAbilityContext
 } from "../model/SafeAreaBus";
 import { resolveSectionFromWant, initSectionEntry } from "../model/SectionBus";
 import UIAbility from "@ohos:app.ability.UIAbility";
@@ -41,6 +42,7 @@ export default class EntryAbility extends UIAbility {
 
   onCreate(want: any, _launchParam: any): void {
     setHostEmbedded(false);
+    setAppAbilityContext((this as any).context);
     syncColorModeFromConfig((this as any).context ? (this as any).context.config : undefined);
     if (typeof AppStorage !== "undefined" && typeof AppStorage.setOrCreate === "function") {
       AppStorage.setOrCreate("safeTopVp", 48);
@@ -50,7 +52,7 @@ export default class EntryAbility extends UIAbility {
     const route = resolveSectionFromWant(want);
     initSectionEntry(route.section);
     this.initialPage = route.page;
-    hilog.info(0xD148, "DeviceServices", "EntryAbility v3.0.1 section=%{public}s", route.section);
+    hilog.info(0xD148, "DeviceServices", "EntryAbility v3.0.3 section=%{public}s", route.section);
   }
 
   onConfigurationUpdate(newConfig: any): void {
@@ -124,5 +126,6 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     this.detachAvoidListener();
+    setAppAbilityContext(undefined);
   }
 }

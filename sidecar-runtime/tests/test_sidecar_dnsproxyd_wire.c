@@ -389,7 +389,7 @@ int main(int argc, char **argv)
         CHECK(total_err == 0, "T7: 8-thread x 64 concurrent calls returned 0 errors");
     }
 
-    /* T8: Optional dual-copy byte parity & static source gate when repo root passed as argv[1] */
+    /* T8: Single-source canonical check (stale .c forks removed) & header parity when repo root passed as argv[1] */
     if (argc >= 2 && argv[1][0] != '\0') {
         static const char *const pairs[][2] = {
             { "bsp/sidecar-init/dijun_sidecar_init.c", "bsp/vpu-bridge/src/sidecar_init/dijun_sidecar_init.c" },
@@ -401,11 +401,16 @@ int main(int argc, char **argv)
             snprintf(pa, sizeof(pa), "%s/%s", argv[1], pairs[i][0]);
             snprintf(pb, sizeof(pb), "%s/%s", argv[1], pairs[i][1]);
             char *ba = NULL, *bb = NULL;
-            size_t la = 0, lb = 0;
+            size_t la = 0;
             CHECK(read_file_all(pa, &ba, &la) == 0, "T8: read primary sidecar-init file");
-            CHECK(read_file_all(pb, &bb, &lb) == 0, "T8: read vpu-bridge twin file");
-            if (ba && bb) {
-                CHECK(la == lb && memcmp(ba, bb, la) == 0, "T8: dual-copy byte-for-byte parity");
+            if (i < 2) {
+                CHECK(access(pb, F_OK) != 0 && errno == ENOENT,
+                      "T8: stale vpu-bridge .c fork removed (single-source)");
+            } else {
+                CHECK(ba != NULL && strstr(ba, "dijun_wire_sidecar_dnsproxyd_symlink") != NULL,
+                      "T8: canonical sidecar-init/include/dijun_sidecar_mounts.h declares dnsproxyd helper");
+            }
+            if (ba) {
                 if (i == 0) {
                     CHECK(strstr(ba, "dijun_wire_sidecar_dnsproxyd_symlink(R, NULL)") != NULL,
                           "T8: step4 wires dnsproxyd symlink");

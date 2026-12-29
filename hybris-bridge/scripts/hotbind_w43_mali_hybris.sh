@@ -21,6 +21,7 @@ PKG_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 DEV_STAGE="/data/vendor/dijun/mali_hybris"
 DEV_LIB="$DEV_STAGE/lib64"
 DEV_OS4_LIB="$DEV_STAGE/os4_lib64"
+DEV_ANGLE_DIR="$DEV_STAGE/angle"
 DEV_FB_DIR="$DEV_STAGE/fallback"
 DEV_SANDBOX_FB_DIR="/dev/dijun_gpu_fb"
 DEV_SENTINEL_DIR="$DEV_STAGE/sentinels"
@@ -107,12 +108,12 @@ clean_pending_sentinels() {
 
 fix_stage_dac_perms() {
     if [ "$DRY_RUN" = "1" ]; then
-        log "DRY-RUN: chmod 0755 /data/vendor/dijun $DEV_STAGE $DEV_LIB $DEV_OS4_LIB $DEV_FB_DIR $DEV_SENTINEL_DIR $DEV_STAGE/configs $DEV_STAGE/scripts $DEV_SANDBOX_FB_DIR"
-        log "DRY-RUN: chmod 0755 $DEV_LIB/*.so, chmod 0644 $DEV_OS4_LIB/*.so $DEV_STAGE/configs/* $DEV_CONF, non-fatal chcon u:object_r:vendor_lib_file:s0"
+        log "DRY-RUN: chmod 0755 /data/vendor/dijun $DEV_STAGE $DEV_LIB $DEV_OS4_LIB $DEV_ANGLE_DIR $DEV_FB_DIR $DEV_SENTINEL_DIR $DEV_STAGE/configs $DEV_STAGE/scripts $DEV_SANDBOX_FB_DIR"
+        log "DRY-RUN: chmod 0755 $DEV_LIB/*.so $DEV_ANGLE_DIR/*.so, chmod 0644 $DEV_OS4_LIB/*.so $DEV_STAGE/configs/* $DEV_CONF, non-fatal chcon u:object_r:vendor_lib_file:s0"
         return 0
     fi
     chmod 0755 /data/vendor/dijun "$DEV_STAGE" "$DEV_LIB" "$DEV_OS4_LIB" "$DEV_FB_DIR" "$DEV_SENTINEL_DIR" 2>/dev/null || true
-    for d in "$DEV_STAGE/configs" "$DEV_STAGE/scripts" "$DEV_SANDBOX_FB_DIR"; do
+    for d in "$DEV_ANGLE_DIR" "$DEV_STAGE/configs" "$DEV_STAGE/scripts" "$DEV_SANDBOX_FB_DIR"; do
         if [ -d "$d" ]; then
             chmod 0755 "$d" 2>/dev/null || true
         fi
@@ -123,6 +124,14 @@ fix_stage_dac_perms() {
             chcon u:object_r:vendor_lib_file:s0 "$f" 2>/dev/null || true
         fi
     done
+    if [ -d "$DEV_ANGLE_DIR" ]; then
+        for f in "$DEV_ANGLE_DIR"/*.so; do
+            if [ -f "$f" ]; then
+                chmod 0755 "$f" 2>/dev/null || true
+                chcon u:object_r:vendor_lib_file:s0 "$f" 2>/dev/null || true
+            fi
+        done
+    fi
     for f in "$DEV_OS4_LIB"/*.so; do
         if [ -f "$f" ]; then
             chmod 0755 "$f" 2>/dev/null || true
@@ -197,7 +206,10 @@ do_status() {
     printf 'probe_p2c_bin=%s\n' "$(ls -l "$DEV_STAGE/dijun_mali_p2c_probe" 2>/dev/null || echo missing)"
     printf 'probe_p3_bin=%s\n' "$(ls -l "$DEV_P3_PROBE" 2>/dev/null || echo missing)"
     printf 'mali_staged=%s\n' "$(ls -l "$DEV_OS4_LIB/libGLES_mali.so" 2>/dev/null || echo missing)"
-    printf 'conf=%s\n' "$(cat "$DEV_CONF" 2>/dev/null | grep -qaE '^(default|auto_fallback|trace|fallback_proc|primary_proc)=' && grep -E '^(default|auto_fallback|trace|fallback_proc|primary_proc)=' "$DEV_CONF" || echo missing)"
+    printf 'angle_egl=%s\n' "$(ls -l /vendor/lib64/angle/libEGL_angle.so "$DEV_ANGLE_DIR/libEGL_angle.so" 2>/dev/null || echo missing)"
+    printf 'angle_gles=%s\n' "$(ls -l /vendor/lib64/angle/libGLESv2_angle.so "$DEV_ANGLE_DIR/libGLESv2_angle.so" 2>/dev/null || echo missing)"
+    printf 'panvk_fb=%s\n' "$(ls -l /vendor/lib64/mali_hybris/fallback/libvulkan_panfrost_fallback.so "$DEV_FB_DIR/libvulkan_panfrost_fallback.so" 2>/dev/null || echo missing)"
+    printf 'conf=%s\n' "$(cat "$DEV_CONF" 2>/dev/null | grep -qaE '^(default|auto_fallback|trace|fallback_proc|primary_proc|angle_proc|panvk_proc|mali_proc|proc)=' && grep -E '^(default|auto_fallback|trace|fallback_proc|primary_proc|angle_proc|panvk_proc|mali_proc|proc)=' "$DEV_CONF" || echo missing)"
     printf 'autofb_list=%s\n' "$(cat "$DEV_AUTOFB_LIST" 2>/dev/null || echo empty)"
     mount | grep -E 'libEGL_impl|libGLESv2_impl|libGLESv3_impl|libvulkan|mali_hybris|dijun_gpu_fb|mali_drv' || true
 }

@@ -361,16 +361,16 @@ static int resolve_ohos_runtime(ohos_rt_t *rt, char *err_buf, size_t err_cap)
     static const char *const k_beget[] = { "libbegetutil.z.so", "/system/lib64/chipset-pub-sdk/libbegetutil.z.so" };
     static const char *const k_rsc[]   = { "librender_service_client.z.so", "/system/lib64/librender_service_client.z.so" };
     static const char *const k_rsb[]   = { "librender_service_base.z.so", "/system/lib64/librender_service_base.z.so" };
-    static const char *const k_surf[]  = { "libsurface.z.so", "/system/lib64/platformsdk/libsurface.z.so", "libnative_window.so" };
-    static const char *const k_dml[]   = { "libdm_lite.z.so", "/system/lib64/libdm_lite.z.so" };
+    static const char *const k_surf[]  = { "libsurface.z.so", "/system/lib64/platformsdk/libsurface.z.so", "libnative_window.so", "/system/lib64/chipset-pub-sdk/libsurface.z.so" };
+    static const char *const k_dml[]   = { "libdm_lite.z.so", "/system/lib64/libdm_lite.z.so", "/system/lib64/platformsdk/libdm_lite.z.so" };
     static const char *const k_egl[]   = { "libEGL.so", "/system/lib64/platformsdk/libEGL.so", "/system/lib64/libEGL.so" };
     static const char *const k_gles[]  = { "libGLESv3.so", "/system/lib64/platformsdk/libGLESv3.so", "/system/lib64/libGLESv3.so" };
 
     rt->h_beget     = try_dlopen_any(k_beget, 2);
     rt->h_rs_client = try_dlopen_any(k_rsc, 2);
     rt->h_rs_base   = try_dlopen_any(k_rsb, 2);
-    rt->h_surface   = try_dlopen_any(k_surf, 3);
-    rt->h_dm_lite   = try_dlopen_any(k_dml, 2);
+    rt->h_surface   = try_dlopen_any(k_surf, 4);
+    rt->h_dm_lite   = try_dlopen_any(k_dml, 3);
     rt->h_egl       = try_dlopen_any(k_egl, 3);
     rt->h_gles      = try_dlopen_any(k_gles, 3);
 
@@ -781,12 +781,13 @@ static const char *resolve_theme_wav_path(int theme_id,
     } else {
         return NULL; /* paeonia is muted by default */
     }
-    const char *dirs[3] = {
+    const char *dirs[4] = {
         asset_dir ? asset_dir : "/sys_prod/etc/bootanimation",
         "/sys_prod/etc/bootanimation_themes",
         "/sys_prod/etc/bootanimation",
+        "/system/etc/bootanimation",
     };
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         snprintf(out_buf, 320, "%s/%s", dirs[i], wav_name);
         if (access(out_buf, R_OK) == 0) {
             return out_buf;
@@ -1033,7 +1034,10 @@ static int run_self_test(const cli_opts_t *opt)
     int eb_ok = (d.auth_ready && d.unlock_finished_barrier && d.enter_exit);
 
     int fps_ok = (resolve_bootanim_target_fps(0, 0) == 120) &&
-                 (resolve_bootanim_target_fps(0, 60) == 60);
+                 (resolve_bootanim_target_fps(0, 60) == 60) &&
+                 (resolve_bootanim_target_fps(0, 90) == 90) &&
+                 (resolve_bootanim_target_fps(0, 120) == 120) &&
+                 (resolve_bootanim_target_fps(0, 144) == 144);
 
     bootanim_timeline_state_t tl;
     bootanim_timeline_init(&tl, 10.0);
@@ -1253,6 +1257,8 @@ int main(int argc, char **argv)
                 active_theme = tid;
             } else if (read_theme_conf_file("/sys_prod/etc/bootanimation/bootanim_theme.conf", &tid) == 0) {
                 active_theme = tid;
+            } else if (read_theme_conf_file("/system/etc/bootanimation/bootanim_theme.conf", &tid) == 0) {
+                active_theme = tid;
             }
         }
     }
@@ -1264,12 +1270,13 @@ int main(int argc, char **argv)
     int fell_back_paeonia = 0;
     const char *uobp_name = resolve_theme_uobp_name(active_theme);
     if (uobp_name != NULL) {
-        const char *search_dirs[3] = {
+        const char *search_dirs[4] = {
             opt.asset_dir,
             "/sys_prod/etc/bootanimation_themes",
             "/sys_prod/etc/bootanimation",
+            "/system/etc/bootanimation",
         };
-        for (int di = 0; di < 3 && !has_main; ++di) {
+        for (int di = 0; di < 4 && !has_main; ++di) {
             if (!search_dirs[di] || !search_dirs[di][0]) continue;
             char upath[320];
             snprintf(upath, sizeof(upath), "%s/%s", search_dirs[di], uobp_name);

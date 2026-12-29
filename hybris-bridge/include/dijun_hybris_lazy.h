@@ -22,6 +22,7 @@
 #include "dijun_ohos_wsi_bridge.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -36,11 +37,79 @@
 #define DIJUN_HYBRIS_SO_VENDOR_ROOT  "/vendor/lib64/libdijun_mali_hybris.so"
 #define DIJUN_SANDBOX_FB_DIR_DEFAULT "/dev/dijun_gpu_fb"
 
+/* Validate strict UTF-8 encoding (rejects overlong sequences, UTF-16 surrogates,
+ * codepoints > U+10FFFF, truncated sequences, and stray continuation bytes). */
+static inline int dijun_dso_utf8_valid(const char *s, size_t len) {
+    if (!s) return 0;
+    const unsigned char *p = (const unsigned char *)s;
+    size_t i = 0U;
+    while (i < len) {
+        unsigned char c = p[i];
+        if (c < 0x80U) {
+            i++;
+        } else if (c >= 0xC2U && c <= 0xDFU) {
+            if (i + 1U >= len || (p[i + 1U] & 0xC0U) != 0x80U) return 0;
+            i += 2U;
+        } else if (c >= 0xE0U && c <= 0xEFU) {
+            if (i + 2U >= len) return 0;
+            unsigned char c1 = p[i + 1U];
+            unsigned char c2 = p[i + 2U];
+            if ((c1 & 0xC0U) != 0x80U || (c2 & 0xC0U) != 0x80U) return 0;
+            if (c == 0xE0U && c1 < 0xA0U) return 0; /* overlong */
+            if (c == 0xEDU && c1 >= 0xA0U) return 0; /* surrogate U+D800..U+DFFF */
+            i += 3U;
+        } else if (c >= 0xF0U && c <= 0xF4U) {
+            if (i + 3U >= len) return 0;
+            unsigned char c1 = p[i + 1U];
+            unsigned char c2 = p[i + 2U];
+            unsigned char c3 = p[i + 3U];
+            if ((c1 & 0xC0U) != 0x80U || (c2 & 0xC0U) != 0x80U || (c3 & 0xC0U) != 0x80U) return 0;
+            if (c == 0xF0U && c1 < 0x90U) return 0; /* overlong */
+            if (c == 0xF4U && c1 > 0x8FU) return 0; /* > U+10FFFF */
+            i += 4U;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Reject path traversal ("..", "."), double slashes, trailing slash, control chars,
+ * and invalid UTF-8 in DSO paths. Accepts bare sonames without '/' or clean abs paths. */
+static inline int dijun_is_safe_dso_path(const char *path) {
+    if (!path || !path[0]) return 0;
+    size_t len = strlen(path);
+    if (len >= 512U) return 0;
+    for (size_t i = 0U; i < len; ++i) {
+        unsigned char c = (unsigned char)path[i];
+        if (c < 0x20U || c == 0x7fU) return 0;
+    }
+    if (!dijun_dso_utf8_valid(path, len)) return 0;
+    if (strchr(path, '/') == NULL) {
+        if (strcmp(path, ".") == 0 || strcmp(path, "..") == 0) return 0;
+        return 1;
+    }
+    if (path[0] != '/' || len < 2U || path[len - 1U] == '/') return 0;
+    const char *p = path + 1;
+    while (*p != '\0') {
+        const char *slash = strchr(p, '/');
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        if (clen == 0U || clen > 255U) return 0;
+        if ((clen == 1U && p[0] == '.') ||
+            (clen == 2U && p[0] == '.' && p[1] == '.')) {
+            return 0;
+        }
+        if (!slash) break;
+        p = slash + 1;
+    }
+    return 1;
+}
+
 /* BH#13 Guard: Reject 0-byte / truncated (< 4096B) / non-ELF shadow files in writable
  * Tier-1 (/data/vendor/dijun/mali_hybris/...) so stale empty files never mask real
  * /vendor/lib64/mali_hybris/fallback/ libraries! */
 static inline int dijun_is_usable_dso_file(const char *path) {
-    if (!path || !path[0]) return 0;
+    if (!dijun_is_safe_dso_path(path)) return 0;
     if (strchr(path, '/') == NULL) {
         return 1; /* Bare library name searched via DT_RUNPATH */
     }
@@ -108,7 +177,37 @@ typedef struct dijun_hybris_api {
                                          void *,
                                          int *,
                                          int *);
+    /* Optional process-level atomic ANGLE triad latch (P3-2C R2) */
+    int (*angle_triad_resolve_once)(int, const char *, const void *,
+                                    void **, void **, void **, char *, size_t);
+    /* Optional Mali /dev/mali0..9 character-device Fail-Closed preflight (b000044) */
+    int (*mali_devnode_preflight)(char *, size_t);
 } dijun_hybris_api_t;
+
+static inline int dijun_inline_mali_devnode_preflight(char *err_buf, size_t err_cap) {
+    int last_err = ENOENT;
+    for (unsigned i = 0U; i < 10U; ++i) {
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/mali%u", i);
+        struct stat st;
+        if (lstat(path, &st) != 0) {
+            if (errno && errno != ENOENT) last_err = errno;
+            continue;
+        }
+        if (!S_ISCHR(st.st_mode)) {
+            last_err = ENODEV;
+            continue;
+        }
+        if (access(path, R_OK | W_OK) == 0) {
+            return 0;
+        }
+        last_err = errno ? errno : EACCES;
+    }
+    if (err_buf && err_cap) {
+        snprintf(err_buf, err_cap, "mali_devnode_unavailable:/dev/mali0..9 errno=%d", last_err);
+    }
+    return -1;
+}
 
 static inline void *dijun_hybris_lazy_dlopen(void) {
     const char *env_p = getenv("DIJUN_MALI_HYBRIS_SO_PATH");
@@ -179,6 +278,8 @@ static inline int dijun_hybris_api_bind(void *h, dijun_hybris_api_t *api, int ne
     DJ_BIND(router_engine_name, "dijun_router_engine_name");
     DJ_BIND(router_begin_mali_init, "dijun_router_begin_mali_init");
     DJ_BIND(router_end_mali_init, "dijun_router_end_mali_init");
+    DJ_BIND(angle_triad_resolve_once, "dijun_angle_triad_resolve_once");
+    DJ_BIND(mali_devnode_preflight, "dijun_mali_devnode_preflight");
     DJ_BIND(mali_runtime_acquire, "dijun_mali_runtime_acquire");
     DJ_BIND(bionic_ns_dlsym_wrapped, "dijun_bionic_ns_dlsym_wrapped");
     DJ_BIND(bionic_ns_dlsym_raw, "dijun_bionic_ns_dlsym_raw");
@@ -349,6 +450,437 @@ static inline void *dijun_open_panvk_fallback_so(const char *env_key,
         return h;
     }
     return NULL;
+}
+
+/* =========================================================================
+ * P3-2C Open-Source GPU Triad (ANGLE-on-PanVK + Mesa 27.0 PanVK ICD) loader
+ * Strictly isolates native musl libraries via RTLD_NOW | RTLD_LOCAL, rejects
+ * Bionic ELFs (Android/LIBC/HMI), path traversal, symlinks, and self handles.
+ * Any partial open failure cleans up every opened handle (zero leak).
+ * ========================================================================= */
+
+/* Detect any of our 4 dual-engine router shells (even stripped or -fvisibility=hidden
+ * ARM64 builds) by scanning <= 8 MiB ELF files for unique hybris lazy-loader markers. */
+static inline int dijun_is_router_shell_file(const char *path, size_t file_size) {
+    if (!path || file_size == 0U || file_size > 8U * 1024U * 1024U) return 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    static const char k_m1[] = "libdijun_mali_hybris.so";
+    static const char k_m2[] = "DIJUN_MALI_HYBRIS_SO_PATH";
+    const size_t k_m1_len = sizeof(k_m1); /* includes NUL */
+    const size_t k_m2_len = sizeof(k_m2); /* includes NUL */
+    unsigned char buf[16384 + 64];
+    size_t carry = 0U;
+    int hit = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf + carry, 16384U);
+        if (n <= 0) break;
+        size_t total = carry + (size_t)n;
+        if (dijun_buf_contains_bytes(buf, total, k_m1, k_m1_len) ||
+            dijun_buf_contains_bytes(buf, total, k_m2, k_m2_len)) {
+            hit = 1;
+            break;
+        }
+        carry = (total > 64U) ? 64U : total;
+        memmove(buf, buf + (total - carry), carry);
+    }
+    close(fd);
+    return hit;
+}
+
+static inline int dijun_is_non_bionic_oss_dso(const char *path, int *out_is_bionic, int *out_is_router) {
+    if (out_is_bionic) *out_is_bionic = 0;
+    if (out_is_router) *out_is_router = 0;
+    if (!dijun_is_safe_dso_path(path)) return 0;
+    if (strchr(path, '/') == NULL) return 0; /* OSS triad requires explicit absolute paths */
+
+    struct stat pre_st;
+    if (lstat(path, &pre_st) != 0) return 0;
+    if (!S_ISREG(pre_st.st_mode) || pre_st.st_size <= 4096) return 0;
+
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 4096) {
+        close(fd);
+        return 0;
+    }
+    unsigned char buf[8192];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n < 64) return 0;
+    if (buf[0] != 0x7fU || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F') return 0;
+    if (dijun_buf_contains_bytes(buf, (size_t)n, "Android\0", 8U) ||
+        dijun_buf_contains_bytes(buf, (size_t)n, "LIBC\0", 5U)) {
+        if (out_is_bionic) *out_is_bionic = 1;
+        return 0;
+    }
+    if (dijun_is_router_shell_file(path, (size_t)st.st_size)) {
+        if (out_is_router) *out_is_router = 1;
+        return 0;
+    }
+    return 1;
+}
+
+static inline void *dijun_open_single_oss_dso(const char *const *cands,
+                                              size_t count,
+                                              int authoritative_first,
+                                              const char *self_probe_sym,
+                                              const void *addr_in_self,
+                                              const char *tag,
+                                              char *out_path,
+                                              size_t out_path_cap,
+                                              char *err_reason,
+                                              size_t err_cap) {
+    dijun_prepin_ohos_libcxx_once();
+    if (out_path && out_path_cap) out_path[0] = '\0';
+    int saw_bionic = 0;
+    int saw_router = 0;
+    int saw_bad_path = 0;
+    for (size_t i = 0U; i < count; ++i) {
+        const char *p = cands[i];
+        if (!p || !p[0]) continue;
+        if (authoritative_first && i == 0U && strcmp(p, "none") == 0) {
+            if (err_reason && err_cap) snprintf(err_reason, err_cap, "%s_disabled", tag);
+            return NULL;
+        }
+        if (!dijun_is_safe_dso_path(p)) {
+            saw_bad_path = 1;
+            if (authoritative_first && i == 0U) {
+                if (err_reason && err_cap) snprintf(err_reason, err_cap, "%s_bad_path", tag);
+                return NULL;
+            }
+            continue;
+        }
+        int is_bionic = 0;
+        int is_router = 0;
+        if (!dijun_is_non_bionic_oss_dso(p, &is_bionic, &is_router)) {
+            if (is_bionic) saw_bionic = 1;
+            if (is_router) saw_router = 1;
+            if (authoritative_first && i == 0U) {
+                if (err_reason && err_cap) {
+                    const char *why = is_bionic ? "bionic_rejected" : (is_router ? "self_rejected" : "missing");
+                    snprintf(err_reason, err_cap, "%s_%s", tag, why);
+                }
+                return NULL;
+            }
+            continue;
+        }
+        void *h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+        if (!h) {
+            if (authoritative_first && i == 0U) {
+                if (err_reason && err_cap) snprintf(err_reason, err_cap, "%s_dlopen_failed", tag);
+                return NULL;
+            }
+            continue;
+        }
+        if (dijun_handle_is_self(h, self_probe_sym, addr_in_self) ||
+            dlsym(h, "dijun_gles_ensure_slot") != NULL ||
+            dlsym(h, "dijun_router_eval") != NULL ||
+            dlsym(h, "dijun_egl_test_get_decision") != NULL) {
+            dlclose(h);
+            saw_router = 1;
+            if (authoritative_first && i == 0U) {
+                if (err_reason && err_cap) snprintf(err_reason, err_cap, "%s_self_rejected", tag);
+                return NULL;
+            }
+            continue;
+        }
+        /* Reject closed-source Android hwvulkan modules (libGLES_mali.so exports HMI). */
+        if (dlsym(h, "HMI") != NULL) {
+            dlclose(h);
+            saw_bionic = 1;
+            if (authoritative_first && i == 0U) {
+                if (err_reason && err_cap) snprintf(err_reason, err_cap, "%s_bionic_rejected", tag);
+                return NULL;
+            }
+            continue;
+        }
+        if (out_path && out_path_cap) snprintf(out_path, out_path_cap, "%s", p);
+        return h;
+    }
+    if (err_reason && err_cap) {
+        if (saw_bionic) {
+            snprintf(err_reason, err_cap, "%s_bionic_rejected", tag);
+        } else if (saw_router) {
+            snprintf(err_reason, err_cap, "%s_self_rejected", tag);
+        } else if (saw_bad_path) {
+            snprintf(err_reason, err_cap, "%s_bad_path", tag);
+        } else {
+            snprintf(err_reason, err_cap, "%s_missing", tag);
+        }
+    }
+    return NULL;
+}
+
+static inline int dijun_same_file_inode(const char *path_a, const char *path_b) {
+    if (!path_a || !path_b || !dijun_is_safe_dso_path(path_a) || !dijun_is_safe_dso_path(path_b)) {
+        return 0;
+    }
+    struct stat sa, sb;
+    if (stat(path_a, &sa) != 0 || stat(path_b, &sb) != 0) return 0;
+    return (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) ? 1 : 0;
+}
+
+/* Legacy fallback check when libGLESv2_angle.so does NOT directly export EGL_*.
+ * Guarantees libEGL_angle.so's EnsureEGLLoaded() resolves the exact same file instance. */
+static inline int dijun_angle_check_legacy_egl_pairing(const char *egl_path,
+                                                       const char *gles_path,
+                                                       char *err_reason,
+                                                       size_t err_cap) {
+    const char *egl_sl = strrchr(egl_path, '/');
+    const char *gles_sl = strrchr(gles_path, '/');
+    if (!egl_sl || !gles_sl) {
+        if (err_reason && err_cap) snprintf(err_reason, err_cap, "angle_dir_mismatch");
+        return -1;
+    }
+    size_t egl_dir_len = (size_t)(egl_sl - egl_path);
+    size_t gles_dir_len = (size_t)(gles_sl - gles_path);
+    if (egl_dir_len != gles_dir_len || memcmp(egl_path, gles_path, egl_dir_len) != 0 ||
+        strcmp(gles_sl + 1, "libGLESv2_angle.so") != 0) {
+        if (err_reason && err_cap) snprintf(err_reason, err_cap, "angle_dir_mismatch");
+        return -1;
+    }
+    const char *ev_ang = getenv("ANGLE_GLESV2_LIB");
+    if (ev_ang && ev_ang[0] && !dijun_same_file_inode(ev_ang, gles_path)) {
+        if (err_reason && err_cap) snprintf(err_reason, err_cap, "angle_gles_env_conflict");
+        return -1;
+    }
+    const char *ev_fb = getenv("DIJUN_GLESV2_FALLBACK_PATH");
+    if ((!ev_ang || !ev_ang[0]) && ev_fb && ev_fb[0] && !dijun_same_file_inode(ev_fb, gles_path)) {
+        if (err_reason && err_cap) snprintf(err_reason, err_cap, "angle_gles_env_conflict");
+        return -1;
+    }
+    return 0;
+}
+
+static inline int dijun_angle_gles_has_core_egl_exports(void *gles_h) {
+    if (!gles_h) return 0;
+    return (dlsym(gles_h, "EGL_GetDisplay") != NULL &&
+            dlsym(gles_h, "EGL_Initialize") != NULL &&
+            dlsym(gles_h, "EGL_GetProcAddress") != NULL &&
+            dlsym(gles_h, "EGL_QueryString") != NULL &&
+            dlsym(gles_h, "EGL_CreateWindowSurface") != NULL) ? 1 : 0;
+}
+
+static inline void *dijun_open_panvk_icd_for_angle(const char *self_probe_sym,
+                                                   const void *addr_in_self,
+                                                   char *err_reason,
+                                                   size_t err_cap) {
+    char vfb[512], sb_p[512];
+    const char *cands[5];
+    size_t n = 0U;
+    int auth = 0;
+
+    const char *ev_ang = getenv("DIJUN_ANGLE_VULKAN_LIB");
+    const char *ev_vk = getenv("DIJUN_VK_FALLBACK_PATH");
+    if (ev_ang && ev_ang[0]) {
+        cands[n++] = ev_ang;
+        auth = 1;
+    } else if (ev_vk && ev_vk[0]) {
+        cands[n++] = ev_vk;
+        auth = 1;
+    } else {
+        if (dijun_hotbind_debug_enabled()) {
+            cands[n++] = DIJUN_PANVK_ICD_HOTBIND_DEFAULT;
+        }
+        const char *vdir = getenv("DIJUN_MALI_VENDOR_DIR");
+        if (!vdir || !vdir[0]) vdir = "/vendor/lib64";
+        if (strcmp(vdir, "none") != 0) {
+            /* NEVER probe <vdir>/libvulkan_panfrost.so (occupied by libvulkan_dijun_dual.so router shell!) */
+            snprintf(vfb, sizeof(vfb), "%s/mali_hybris/fallback/libvulkan_panfrost_fallback.so", vdir);
+            cands[n++] = vfb;
+        }
+        const char *sb_dir = getenv("DIJUN_SANDBOX_FALLBACK_DIR");
+        if (!sb_dir || !sb_dir[0]) sb_dir = DIJUN_SANDBOX_FB_DIR_DEFAULT;
+        snprintf(sb_p, sizeof(sb_p), "%s/libvulkan_panfrost_fallback.so", sb_dir);
+        cands[n++] = sb_p;
+    }
+
+    void *h = dijun_open_single_oss_dso(cands, n, auth, self_probe_sym, addr_in_self,
+                                        "angle_vk", NULL, 0U, err_reason, err_cap);
+    if (!h) return NULL;
+    if (!dlsym(h, "vk_icdGetInstanceProcAddr") && !dlsym(h, "vkGetInstanceProcAddr")) {
+        dlclose(h);
+        if (err_reason && err_cap) snprintf(err_reason, err_cap, "angle_vk_syms_missing");
+        return NULL;
+    }
+    return h;
+}
+
+static inline int dijun_angle_open_gles_with_icd_path(const char *self_probe_sym,
+                                                      const void *addr_in_self,
+                                                      void **out_vk_hdl,
+                                                      void **out_gles_hdl,
+                                                      char *out_gles_path,
+                                                      size_t out_gles_cap,
+                                                      char *err_reason,
+                                                      size_t err_cap) {
+    if (!out_vk_hdl || !out_gles_hdl) return -1;
+    *out_vk_hdl = NULL;
+    *out_gles_hdl = NULL;
+    if (out_gles_path && out_gles_cap) out_gles_path[0] = '\0';
+
+    void *vk_h = dijun_open_panvk_icd_for_angle(self_probe_sym, addr_in_self, err_reason, err_cap);
+    if (!vk_h) return -1;
+
+    char v1[512], v2[512], v3[512], sb_p[512];
+    const char *cands[6];
+    size_t n = 0U;
+    int auth = 0;
+
+    const char *ev_gl = getenv("DIJUN_ANGLE_GLESV2_PATH");
+    if (ev_gl && ev_gl[0]) {
+        cands[n++] = ev_gl;
+        auth = 1;
+    } else {
+        if (dijun_hotbind_debug_enabled()) {
+            cands[n++] = DIJUN_ANGLE_GLESV2_HOTBIND_DEFAULT;
+        }
+        const char *vdir = getenv("DIJUN_MALI_VENDOR_DIR");
+        if (!vdir || !vdir[0]) vdir = "/vendor/lib64";
+        if (strcmp(vdir, "none") != 0) {
+            snprintf(v1, sizeof(v1), "%s/angle/libGLESv2_angle.so", vdir);
+            snprintf(v2, sizeof(v2), "%s/mali_hybris/angle/libGLESv2_angle.so", vdir);
+            snprintf(v3, sizeof(v3), "%s/libGLESv2_angle.so", vdir);
+            cands[n++] = v1;
+            cands[n++] = v2;
+            cands[n++] = v3;
+        }
+        const char *sb_dir = getenv("DIJUN_SANDBOX_FALLBACK_DIR");
+        if (!sb_dir || !sb_dir[0]) sb_dir = DIJUN_SANDBOX_FB_DIR_DEFAULT;
+        snprintf(sb_p, sizeof(sb_p), "%s/libGLESv2_angle.so", sb_dir);
+        cands[n++] = sb_p;
+    }
+
+    char gles_path[512] = {0};
+    void *gles_h = dijun_open_single_oss_dso(cands, n, auth, self_probe_sym, addr_in_self,
+                                             "angle_gles", gles_path, sizeof(gles_path),
+                                             err_reason, err_cap);
+    if (!gles_h) {
+        dlclose(vk_h);
+        return -1;
+    }
+    void *gs_sym = dlsym(gles_h, "glGetString");
+    if (!gs_sym) {
+        dlclose(gles_h);
+        dlclose(vk_h);
+        if (err_reason && err_cap) snprintf(err_reason, err_cap, "angle_gles_syms_missing");
+        return -1;
+    }
+    /* P0-4 extra guard: ensure glGetString never lands inside caller's own mapping */
+    if (addr_in_self) {
+        Dl_info self_di, gs_di;
+        memset(&self_di, 0, sizeof(self_di));
+        memset(&gs_di, 0, sizeof(gs_di));
+        if (dladdr(addr_in_self, &self_di) != 0 && self_di.dli_fbase != NULL &&
+            dladdr(gs_sym, &gs_di) != 0 && gs_di.dli_fbase == self_di.dli_fbase) {
+            dlclose(gles_h);
+            dlclose(vk_h);
+            if (err_reason && err_cap) snprintf(err_reason, err_cap, "angle_gles_self_rejected");
+            return -1;
+        }
+    }
+    *out_vk_hdl = vk_h;
+    *out_gles_hdl = gles_h;
+    if (out_gles_path && out_gles_cap) snprintf(out_gles_path, out_gles_cap, "%s", gles_path);
+    return 0;
+}
+
+static inline int dijun_angle_open_gles_with_icd(const char *self_probe_sym,
+                                                 const void *addr_in_self,
+                                                 void **out_vk_hdl,
+                                                 void **out_gles_hdl,
+                                                 char *err_reason,
+                                                 size_t err_cap) {
+    return dijun_angle_open_gles_with_icd_path(self_probe_sym, addr_in_self,
+                                               out_vk_hdl, out_gles_hdl,
+                                               NULL, 0U, err_reason, err_cap);
+}
+
+static inline int dijun_angle_open_triad(const char *self_probe_sym,
+                                         const void *addr_in_self,
+                                         void **out_vk_hdl,
+                                         void **out_gles_hdl,
+                                         void **out_egl_hdl,
+                                         char *err_reason,
+                                         size_t err_cap) {
+    if (!out_vk_hdl || !out_gles_hdl || !out_egl_hdl) return -1;
+    *out_vk_hdl = NULL;
+    *out_gles_hdl = NULL;
+    *out_egl_hdl = NULL;
+
+    void *vk_h = NULL;
+    void *gles_h = NULL;
+    char gles_path[512] = {0};
+    if (dijun_angle_open_gles_with_icd_path(self_probe_sym, addr_in_self,
+                                            &vk_h, &gles_h,
+                                            gles_path, sizeof(gles_path),
+                                            err_reason, err_cap) != 0) {
+        return -1;
+    }
+
+    char v1[512], v2[512], v3[512], sb_p[512];
+    const char *cands[6];
+    size_t n = 0U;
+    int auth = 0;
+
+    const char *ev_egl = getenv("DIJUN_ANGLE_EGL_PATH");
+    if (ev_egl && ev_egl[0]) {
+        cands[n++] = ev_egl;
+        auth = 1;
+    } else {
+        if (dijun_hotbind_debug_enabled()) {
+            cands[n++] = DIJUN_ANGLE_EGL_HOTBIND_DEFAULT;
+        }
+        const char *vdir = getenv("DIJUN_MALI_VENDOR_DIR");
+        if (!vdir || !vdir[0]) vdir = "/vendor/lib64";
+        if (strcmp(vdir, "none") != 0) {
+            snprintf(v1, sizeof(v1), "%s/angle/libEGL_angle.so", vdir);
+            snprintf(v2, sizeof(v2), "%s/mali_hybris/angle/libEGL_angle.so", vdir);
+            snprintf(v3, sizeof(v3), "%s/libEGL_angle.so", vdir);
+            cands[n++] = v1;
+            cands[n++] = v2;
+            cands[n++] = v3;
+        }
+        const char *sb_dir = getenv("DIJUN_SANDBOX_FALLBACK_DIR");
+        if (!sb_dir || !sb_dir[0]) sb_dir = DIJUN_SANDBOX_FB_DIR_DEFAULT;
+        snprintf(sb_p, sizeof(sb_p), "%s/libEGL_angle.so", sb_dir);
+        cands[n++] = sb_p;
+    }
+
+    char egl_path[512] = {0};
+    void *egl_h = dijun_open_single_oss_dso(cands, n, auth, self_probe_sym, addr_in_self,
+                                            "angle_egl", egl_path, sizeof(egl_path),
+                                            err_reason, err_cap);
+    if (!egl_h) {
+        dlclose(gles_h);
+        dlclose(vk_h);
+        return -1;
+    }
+    /* Validate core EGL entrypoints exist on libEGL_angle.so AND either gles_h exports
+     * EGL_* directly (single-instance zero-TLS-split bind) or legacy same-dir/env checks pass. */
+    if (!dlsym(egl_h, "eglGetDisplay") || !dlsym(egl_h, "eglInitialize") ||
+        !dlsym(egl_h, "eglGetProcAddress") || !dlsym(egl_h, "eglQueryString") ||
+        !dlsym(egl_h, "eglCreateWindowSurface")) {
+        dlclose(egl_h);
+        dlclose(gles_h);
+        dlclose(vk_h);
+        if (err_reason && err_cap) snprintf(err_reason, err_cap, "angle_egl_syms_incomplete");
+        return -1;
+    }
+    if (!dijun_angle_gles_has_core_egl_exports(gles_h)) {
+        if (dijun_angle_check_legacy_egl_pairing(egl_path, gles_path, err_reason, err_cap) != 0) {
+            dlclose(egl_h);
+            dlclose(gles_h);
+            dlclose(vk_h);
+            return -1;
+        }
+    }
+    *out_vk_hdl = vk_h;
+    *out_gles_hdl = gles_h;
+    *out_egl_hdl = egl_h;
+    return 0;
 }
 
 #endif /* DIJUN_HYBRIS_LAZY_H */

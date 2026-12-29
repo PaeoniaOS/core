@@ -112,6 +112,17 @@ dijun_mali_runtime_t *dijun_mali_runtime_acquire(char *err_buf, size_t err_cap);
 void dijun_mali_runtime_release(void);
 void dijun_bionic_set_noexec_prefix_for_test(const char *prefix);
 
+/* Preflight check matching OS4 libGLES_mali.so::0x1e94b0c (MALI_DEVICE_INFO):
+ * verifies at least one character device /dev/mali0..9 exists and is R/W accessible
+ * so absent /dev/mali0 fails closed instead of triggering SIGSEGV@0x0 at 0xf38a5c. */
+int dijun_mali_devnode_preflight(char *err_buf, size_t err_cap);
+#if !defined(__aarch64__)
+typedef int (*dijun_mali_dev_probe_fn)(const char *path, uint32_t *out_mode, int *out_rw_errno);
+void dijun_mali_test_set_devnode_policy(int enforce,
+                                        const char *opt_dev_dir,
+                                        dijun_mali_dev_probe_fn opt_probe);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

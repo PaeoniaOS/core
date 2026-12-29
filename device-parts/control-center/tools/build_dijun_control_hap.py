@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic offline builder, v3.2 signer, and raw Panda .abc slash-descriptor
-gate for UniOHOSDeviceServices.hap (org.uniohos.device.services).
+gate for PaeoniaOSDeviceServices.hap (org.paeoniaos.device.services).
 
 Hard gates enforced:
-  1. bundleName MUST be "org.uniohos.device.services" (zero legacy bundleName leak).
+  1. bundleName MUST be "org.paeoniaos.device.services" (zero legacy bundleName leak).
   2. ZERO desktop launcher icon (entity.system.home & ohos.want.action.home forbidden).
-  3. Slash-separated Ark12 module descriptors (Lorg.uniohos.device.services/entry/ets/...;)
+  3. Slash-separated Ark12 module descriptors (Lorg.paeoniaos.device.services/entry/ets/...;)
      verified directly on raw ets/modules.abc bytes (0 dot descriptors).
   4. Zero U+00B7 / U+30FB / forbidden legacy aliases in ets/modules.abc & resources.index.
   5. 4 KiB ZIP alignment (ABC, SO, resources.index and PNG), R1==R2 bit-identical
-     determinism, v3.2 signing (owner_id=1709834500321156967), and 3/3 + sigblock tamper reject.
+     determinism, v3.2 signing (owner_id=5978396612949849338), and 3/3 + sigblock tamper reject.
 """
 from __future__ import annotations
 
@@ -31,8 +31,8 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-EXPECTED_BUNDLE_NAME = "org.uniohos.device.services"
-EXPECTED_OS_OWNER_ID = "1709834500321156967"
+EXPECTED_BUNDLE_NAME = "org.paeoniaos.device.services"
+EXPECTED_OS_OWNER_ID = "5978396612949849338"
 DEFAULT_SIGN_TIME = "261214020000Z"
 ZIP_FIXED_DT = (2026, 12, 14, 2, 0, 0)
 FORBIDDEN_TEXT_BYTES = [
@@ -385,10 +385,11 @@ def resolve_default_paths() -> dict[str, Path]:
 
 def main() -> int:
     defaults = resolve_default_paths()
-    ap = argparse.ArgumentParser(description="Deterministic UniOHOSDeviceServices.hap builder & slash-descriptor gate")
+    ap = argparse.ArgumentParser(description="Deterministic PaeoniaOSDeviceServices.hap builder & slash-descriptor gate")
     ap.add_argument("--app-root", type=Path, default=Path(__file__).resolve().parent.parent / "app/hap")
     ap.add_argument("--napi-so", type=Path, required=True, help="Verified ARM64 libdijuncontrolnapi.so")
-    ap.add_argument("--out", type=Path, required=True, help="Output signed UniOHOSDeviceServices.hap path")
+    ap.add_argument("--extra-so", type=Path, action="append", default=[], help="Optional extra ARM64 NAPI .so (e.g. libeuiccnapi.so)")
+    ap.add_argument("--out", type=Path, required=True, help="Output signed PaeoniaOSDeviceServices.hap path")
     ap.add_argument("--audit-json", type=Path, default=None, help="Optional JSON audit report path")
     ap.add_argument("--ohos-tools", type=Path, default=defaults["ohos_tools"])
     ap.add_argument("--signer", type=Path, default=defaults["signer"])
@@ -401,17 +402,24 @@ def main() -> int:
 
     app_root = args.app_root.resolve()
     napi_so = args.napi_so.resolve()
+    extra_sos = [p.resolve() for p in args.extra_so]
     out_hap = args.out.resolve()
     out_hap.parent.mkdir(parents=True, exist_ok=True)
     assert app_root.is_dir(), f"Missing app-root: {app_root}"
     assert napi_so.is_file(), f"Missing napi-so: {napi_so}"
+    seen_so_names = {"libdijuncontrolnapi.so"}
+    for eso in extra_sos:
+        assert eso.is_file(), f"Missing extra-so: {eso}"
+        assert eso.name.endswith(".so"), f"extra-so must end with .so: {eso}"
+        assert eso.name not in seen_so_names, f"Duplicate .so name: {eso.name}"
+        seen_so_names.add(eso.name)
 
     tmp_ctx = None
     if args.work_dir is not None:
         work_tmp = args.work_dir.resolve()
         work_tmp.mkdir(parents=True, exist_ok=True)
     else:
-        tmp_ctx = tempfile.TemporaryDirectory(prefix="uniohos_devsvc_hap_")
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="paeoniaos_devsvc_hap_")
         work_tmp = Path(tmp_ctx.name)
 
     try:
@@ -449,6 +457,8 @@ def main() -> int:
             for d in (res_stage, ets_stage, libs_stage):
                 d.mkdir(parents=True, exist_ok=True)
             shutil.copy2(napi_so, libs_stage / "libdijuncontrolnapi.so")
+            for eso in extra_sos:
+                shutil.copy2(eso, libs_stage / eso.name)
 
             merged_json = rd / "module.json"
             merged_json.write_text(
@@ -511,10 +521,10 @@ def main() -> int:
             if args.audit_json:
                 args.audit_json.parent.mkdir(parents=True, exist_ok=True)
                 args.audit_json.write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            print(f"[PASS] Unsigned UniOHOSDeviceServices.hap R1==R2 ({out_hap.stat().st_size} B, slash_records={abc_rep['slash_descriptor_count']})")
+            print(f"[PASS] Unsigned PaeoniaOSDeviceServices.hap R1==R2 ({out_hap.stat().st_size} B, slash_records={abc_rep['slash_descriptor_count']})")
             return 0
 
-        hap_r2 = work_tmp / "UniOHOSDeviceServices.r2.hap"
+        hap_r2 = work_tmp / "PaeoniaOSDeviceServices.r2.hap"
         for dst_p, u_in in ((out_hap, u1), (hap_r2, u2)):
             run_cmd([
                 args.signer, "--in", u_in, "--out", dst_p, "--cert-dir", args.cert_dir,
@@ -548,6 +558,17 @@ def main() -> int:
         napi_sha = sha256_file(napi_so)
         if emb_so_sha != napi_sha:
             raise RuntimeError(f"Embedded NAPI .so mismatch: {emb_so_sha} != {napi_sha}")
+        extra_so_audits = {}
+        with zipfile.ZipFile(out_hap, "r") as zf:
+            for eso in extra_sos:
+                eb = zf.read(f"libs/arm64-v8a/{eso.name}")
+                if b"libhmos_fusion_client.z.so" in eb:
+                    raise RuntimeError(f"Forbidden libhmos_fusion_client.z.so reference found in {eso.name}")
+                esha_emb = hashlib.sha256(eb).hexdigest()
+                esha_src = sha256_file(eso)
+                if esha_emb != esha_src:
+                    raise RuntimeError(f"Embedded {eso.name} mismatch: {esha_emb} != {esha_src}")
+                extra_so_audits[eso.name] = {"bytes": len(eb), "sha256": esha_emb, "match": True}
 
         abc_rep = verify_raw_abc_and_imports(out_hap, expected_records, mod_in_hap, main_pages, args.ark_disasm, work_tmp)
 
@@ -607,6 +628,7 @@ def main() -> int:
             "launcher_icon_removed": True,
             "embedded_napi_so_sha256": emb_so_sha,
             "embedded_napi_so_sha256_match": True,
+            "embedded_extra_sos": extra_so_audits,
             "verify_only": ver_out,
             "alignment_policy": "ABC, ARM64 SO, resources.index and PNG require ZIP_STORED and data_offset % 4096 == 0",
             "aligned_4k": aligned,

@@ -1,6 +1,23 @@
 ;; SPDX-License-Identifier: Apache-2.0
-;; PlanC-7B (R8-r10 b000021) minimal composable SELinux CIL delta:
-;;   /data/vendor is bind-mounted from /data/dijun-sidecar/data_vendor, so
-;;   /data/vendor/dijun_torch.lock inherits u:object_r:dijun_sidecar_data_file:s0.
+;; Atom-2-R2 (R8-r10 b000023) minimal composable SELinux CIL delta:
+;;   Host /data/vendor is NOT bind-mounted from /data/dijun-sidecar/data_vendor
+;;   (that bind-mount exists only inside the Sidecar mount namespace).
+;;   On clean /data, mkdir /data/vendor by init_40 lacked a typetransition so
+;;   /data/vendor inherited u:object_r:data_file:s0 instead of data_vendor.
+;;   1. Keep dijun_ctrl_agent file:lock on dijun_sidecar_data_file for Sidecar
+;;      and /data/vendor/dijun/* contexts (data_vendor file:lock is already
+;;      granted in vendor_common.cil R3.1-G #365).
+;;   2. Add named typetransitions so clean /data mkdir /data/vendor by either
+;;      chipset_init_40 (vendor init.dijun.sidecar.cfg fs stage) or init_40
+;;      (vendor:/etc/init.O1_asic.cfg post-fs-data under u:r:init:s0) receives
+;;      u:object_r:data_vendor:s0 (matching system_file_contexts).
+;;   3. Grant dijun_ctrl_agent minimal read-only sysfs_pg access (ZERO write/execute)
+;;      so flash_therm (/sys/devices/virtual/thermal/thermal_zone*) reads real
+;;      temperatures instead of EACCES false overheat clamp.
 ;;   Zero new types, zero new domains, zero neverallow delta, zero duplicate rules.
 (allow dijun_ctrl_agent dijun_sidecar_data_file (file (lock)))
+(typetransition init_40 data_file_40 dir "vendor" data_vendor)
+(typetransition chipset_init_40 data_file_40 dir "vendor" data_vendor)
+(allow dijun_ctrl_agent sysfs_pg (dir (getattr open read search)))
+(allow dijun_ctrl_agent sysfs_pg (file (getattr open read)))
+(allow dijun_ctrl_agent sysfs_pg (lnk_file (getattr read)))

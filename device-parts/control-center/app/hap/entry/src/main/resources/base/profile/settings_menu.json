@@ -1,6 +1,16 @@
 {
   "menus": [
     {
+      "key": "dijun_section_display_color",
+      "parentKey": "display_settings",
+      "section": "display_color",
+      "menuType": "EntryMenu",
+      "showCondition": "true",
+      "titleResource": "SectionDisplayColor_label",
+      "iconResource": "app_icon",
+      "summaryResource": "SectionDisplayColor_summary"
+    },
+    {
       "key": "dijun_section_battery",
       "parentKey": "battery",
       "section": "battery",
@@ -51,7 +61,7 @@
       "summaryResource": "SectionAndroidCompat_summary"
     },
     {
-      "key": "uniohos_device_services_system_tools",
+      "key": "paeoniaos_device_services_system_tools",
       "parentKey": "system_and_updates",
       "section": "system_tools",
       "menuType": "EntryMenu",
@@ -89,6 +99,17 @@
       "titleResource": "AnCoPlanB_label",
       "iconResource": "app_icon",
       "summaryResource": "AnCoPlanB_summary"
+    },
+    {
+      "key": "paeoniaos_local_encrypted_backup",
+      "parentKey": "system_and_updates",
+      "section": "system_tools",
+      "menuType": "EntryMenu",
+      "showCondition": "true",
+      "titleResource": "LocalBackup_label",
+      "iconResource": "app_icon",
+      "summaryResource": "LocalBackup_summary",
+      "targetExtensionAbility": "LocalBackupExtAbility"
     }
   ]
 }

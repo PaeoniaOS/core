@@ -7,20 +7,40 @@ export type InstallRequestStatus = "pending" | "installing" | "completed" | "fai
 
 export interface InstallRequestInput {
   uri: string;
+  uris?: string[];
   fileName?: string;
   source?: string;
   fileSizeBytes?: number;
   userId?: number;
+  isMultiModule?: boolean;
+  orderedFiles?: string[];
+  sharedHspFirst?: boolean;
+  installMode?: string;
+  versionName?: string;
+  versionCode?: number;
+  streamUriConflict?: boolean;
+  urisOverflow?: boolean;
+  orderedFilesOverflow?: boolean;
 }
 
 export interface InstallRequestRecord {
   requestId: string;
   uri: string;
+  uris: string[];
   abilityInstanceId: string;
   fileName: string;
   source: string;
   fileSizeBytes: number;
   userId: number;
+  isMultiModule: boolean;
+  orderedFiles: string[];
+  sharedHspFirst: boolean;
+  installMode: string;
+  versionName: string;
+  versionCode: number;
+  streamUriConflict: boolean;
+  urisOverflow: boolean;
+  orderedFilesOverflow: boolean;
   createdAtMs: number;
   status: InstallRequestStatus;
   claimed: boolean;
@@ -28,6 +48,16 @@ export interface InstallRequestRecord {
   handoverGen: number;
   submitted: boolean;
 }
+
+export interface SanitizeListResult {
+  items: string[];
+  overflow: boolean;
+  hasInvalidEntry: boolean;
+}
+
+export const MAX_INSTALL_STAGE_MODULES: number = 64;
+const MAX_INSTALL_STAGE_PROBE: number = MAX_INSTALL_STAGE_MODULES + 1;
+const MAX_INSTALL_SCAN_ITEMS: number = 256;
 
 export interface InstallSubmissionGuardResult {
   ok: boolean;
@@ -48,15 +78,130 @@ function extractDefaultFileName(uri: string): string {
   return idx >= 0 && idx + 1 < s.length ? s.substring(idx + 1) : s;
 }
 
+export function inspectInstallUris(uris: unknown): SanitizeListResult {
+  if (!Array.isArray(uris)) {
+    return { items: [], overflow: false, hasInvalidEntry: false };
+  }
+  const out: string[] = [];
+  let overflow = uris.length > MAX_INSTALL_SCAN_ITEMS;
+  let hasInvalidEntry = false;
+  const limit = Math.min(uris.length, MAX_INSTALL_SCAN_ITEMS);
+  for (let i = 0; i < limit; ++i) {
+    const raw = uris[i];
+    if (typeof raw !== "string") {
+      hasInvalidEntry = true;
+      continue;
+    }
+    const item = raw.trim();
+    if (item.length === 0 || item.length > 2048) {
+      hasInvalidEntry = true;
+      continue;
+    }
+    if (item.toLowerCase().indexOf("paeonia-install://") === 0) {
+      hasInvalidEntry = true;
+      continue;
+    }
+    if (item.indexOf("..") >= 0 || item.indexOf("\\") >= 0 ||
+        item.indexOf("?") >= 0 || item.indexOf("#") >= 0 ||
+        item.indexOf("\0") >= 0) {
+      hasInvalidEntry = true;
+      continue;
+    }
+    let bad = false;
+    for (let j = 0; j < item.length; ++j) {
+      const code = item.charCodeAt(j);
+      if (code < 0x20 || code === 0x7f) {
+        bad = true;
+        break;
+      }
+    }
+    if (bad) {
+      hasInvalidEntry = true;
+      continue;
+    }
+    if (out.length < MAX_INSTALL_STAGE_PROBE) {
+      out.push(item);
+    }
+    if (out.length > MAX_INSTALL_STAGE_MODULES) {
+      overflow = true;
+    }
+  }
+  return { items: out, overflow, hasInvalidEntry };
+}
+
+export function sanitizeInstallUris(uris: unknown): string[] {
+  return inspectInstallUris(uris).items;
+}
+
+export function inspectOrderedFiles(files: unknown): SanitizeListResult {
+  if (!Array.isArray(files)) {
+    return { items: [], overflow: false, hasInvalidEntry: false };
+  }
+  const out: string[] = [];
+  let overflow = files.length > MAX_INSTALL_SCAN_ITEMS;
+  let hasInvalidEntry = false;
+  const limit = Math.min(files.length, MAX_INSTALL_SCAN_ITEMS);
+  for (let i = 0; i < limit; ++i) {
+    const raw = files[i];
+    if (typeof raw !== "string") {
+      hasInvalidEntry = true;
+      continue;
+    }
+    const item = raw.trim();
+    if (item.length === 0 || item.length > 255) {
+      hasInvalidEntry = true;
+      continue;
+    }
+    if (item.indexOf("/") >= 0 || item.indexOf("\\") >= 0 || item.indexOf("..") >= 0 ||
+        item.indexOf("\0") >= 0 || item === ".") {
+      hasInvalidEntry = true;
+      continue;
+    }
+    let bad = false;
+    for (let j = 0; j < item.length; ++j) {
+      const code = item.charCodeAt(j);
+      if (code < 0x20 || code === 0x7f) {
+        bad = true;
+        break;
+      }
+    }
+    if (bad) {
+      hasInvalidEntry = true;
+      continue;
+    }
+    if (out.length < MAX_INSTALL_STAGE_PROBE) {
+      out.push(item);
+    }
+    if (out.length > MAX_INSTALL_STAGE_MODULES) {
+      overflow = true;
+    }
+  }
+  return { items: out, overflow, hasInvalidEntry };
+}
+
+export function sanitizeOrderedFiles(files: unknown): string[] {
+  return inspectOrderedFiles(files).items;
+}
+
 function cloneRecord(rec: InstallRequestRecord): InstallRequestRecord {
   return {
     requestId: rec.requestId,
     uri: rec.uri,
+    uris: rec.uris.slice(),
     abilityInstanceId: rec.abilityInstanceId,
     fileName: rec.fileName,
     source: rec.source,
     fileSizeBytes: rec.fileSizeBytes,
     userId: rec.userId,
+    isMultiModule: rec.isMultiModule,
+    orderedFiles: rec.orderedFiles.slice(),
+    sharedHspFirst: rec.sharedHspFirst,
+    installMode: rec.installMode,
+    versionName: rec.versionName,
+    versionCode: rec.versionCode,
+    streamUriConflict: rec.streamUriConflict,
+    urisOverflow: rec.urisOverflow,
+    orderedFilesOverflow: rec.orderedFilesOverflow,
     createdAtMs: rec.createdAtMs,
     status: rec.status,
     claimed: rec.claimed,
@@ -102,6 +247,35 @@ export function createInstallRequest(input: InstallRequestInput, abilityInstance
                   Number.isFinite(input.userId) && input.userId >= 0)
     ? Math.floor(input.userId)
     : 100;
+  const orderedInfo = inspectOrderedFiles(input ? input.orderedFiles : undefined);
+  const urisInfo = inspectInstallUris(input ? input.uris : undefined);
+  const orderedFiles = orderedInfo.items;
+  const uris = urisInfo.items;
+  const urisOverflow = Boolean(
+    (input && input.urisOverflow === true) ||
+    urisInfo.overflow ||
+    uris.length > MAX_INSTALL_STAGE_MODULES
+  );
+  const orderedFilesOverflow = Boolean(
+    (input && input.orderedFilesOverflow === true) ||
+    orderedInfo.overflow ||
+    orderedFiles.length > MAX_INSTALL_STAGE_MODULES
+  );
+  const streamUriConflict = Boolean(input && input.streamUriConflict === true);
+  const isMultiModule = Boolean(
+    (input && input.isMultiModule === true) || uris.length > 1 || orderedFiles.length > 1
+  );
+  const sharedHspFirst = Boolean(input && input.sharedHspFirst === true);
+  const installMode = (input && typeof input.installMode === "string")
+    ? input.installMode.trim()
+    : "";
+  const versionName = (input && typeof input.versionName === "string")
+    ? input.versionName.trim()
+    : "";
+  const versionCode = (input && typeof input.versionCode === "number" &&
+                       Number.isInteger(input.versionCode) && input.versionCode >= 0)
+    ? input.versionCode
+    : 0;
 
   nextReqSeq += 1;
   const reqId = "pkg-req-" + String(nextReqSeq);
@@ -109,10 +283,20 @@ export function createInstallRequest(input: InstallRequestInput, abilityInstance
     requestId: reqId,
     abilityInstanceId,
     uri,
+    uris,
     fileName: customName.length > 0 ? customName : extractDefaultFileName(uri),
     source,
     fileSizeBytes: sizeBytes,
     userId,
+    isMultiModule,
+    orderedFiles,
+    sharedHspFirst,
+    installMode,
+    versionName,
+    versionCode,
+    streamUriConflict,
+    urisOverflow,
+    orderedFilesOverflow,
     createdAtMs: Date.now(),
     status: "pending",
     claimed: false,

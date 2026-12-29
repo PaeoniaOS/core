@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-import ctrlNative from "@app:org.uniohos.device.services/entry/dijuncontrolnapi";
+import ctrlNative from "@app:org.paeoniaos.device.services/entry/dijuncontrolnapi";
+import hilog from "@ohos:hilog";
 import hmosFusionManager from "@ohos:hmos_fusion_manager_napi";
 import systemParameterEnhance from "@ohos:systemParameterEnhance";
 import filePicker from "@ohos:file.picker";
@@ -17,9 +18,11 @@ export const FUSION_PRIVACY_ENABLE_KEY: string = "persist.hmos_fusion_mgr.ctl.pr
 export const FUSION_PRIVACY_STATUS_KEY: string = "persist.hmos_fusion_mgr.ctl.privacyprotocol.status";
 export const FUSION_SUPPORT_HMOS_KEY: string = "persist.hmos_fusion_mgr.ctl.support_hmos";
 export const FUSION_RESTART_DEVICE_KEY: string = "hmos_fusion_mgr.ctl.restart_device";
+export const FUSION_IMAGE_DAMAGED_KEY: string = "persist.hmos_fusion_mgr.image_damaged";
 export const FUSION_CTL_STATE_KEY: string = "hmos_fusion_mgr.ctl.state";
 export const FUSION_CTL_PRESTART_KEY: string = "hmos_fusion_mgr.ctl.prestart";
 export const ANCO_NATIVE_ACTIVE_KEY: string = "dijun.anco_native.active";
+export const ANCO_NATIVE_CACHE_READY_KEY: string = "dijun.anco_native.cache_ready";
 export const ANCO_NATIVE_STOP_FAILED_KEY: string = "dijun.anco_native.stop_failed";
 export const ANCO_NATIVE_RESTART_PHASE_KEY: string = "dijun.anco_native.restart_phase";
 export const RGM_STATE_HMOS_KEY: string = "virt_service.rgm_state.rgm_hmos";
@@ -34,14 +37,20 @@ export const FUSION_CONTAINER_STARTED: number = 0;
 export const FUSION_CONTAINER_STOPPED: number = 1;
 export const FUSION_STOP_REASON_MANUAL_CLEAN: number = 2;
 export const FUSION_DEFAULT_USER_ID: number = 100;
-/* P0-02: Known valid ready states returned by getEnvState(HMOS_ENV=0):
+/* P0-02 & b000046 W0 P0-5-RES-1: Known valid ready states returned by getEnvState(HMOS_ENV=0):
  * 1 = ROIDT_ENV_END (prepare completed), 2 = FUSION_ENV_STATE_READY.
- * 0 (ROIDT_ENV_START), <0, or unknown values (e.g. 999) MUST Fail-Closed! */
+ * 0 (ROIDT_ENV_START) and 30 (extracting/rebuilding) are bounded transitional states;
+ * <0 or unknown values (e.g. 999) MUST Fail-Closed immediately! */
 export const FUSION_ENV_STATE_PREPARE_DONE: number = 1;
 export const FUSION_ENV_STATE_READY: number = 2;
+export const FUSION_ENV_STATE_EXTRACTING: number = 30;
 
 export function isKnownReadyFusionEnvState(state: number): boolean {
   return state === FUSION_ENV_STATE_PREPARE_DONE || state === FUSION_ENV_STATE_READY;
+}
+
+export function isTransitionalFusionEnvState(state: number): boolean {
+  return state === 0 || state === FUSION_ENV_STATE_EXTRACTING;
 }
 
 /* P1-20: Unified 4095 MiB (4,293,918,720 B) APK boundary & explicit container-stopped error code */
@@ -73,7 +82,7 @@ export const ANCO_GMS_HONEST_NOTE: string =
   "按需只读叠加不写脏 anco_hmos 基础分区，关闭态严格零常驻；绝不伪造 Play Integrity STRONG_INTEGRITY / StrongBox 或注入 Keybox，绝不触碰 TEE / DRM / 相机";
 
 export const ANCO_GMS_SIG_CONFLICT_NOTE: string =
-  "microG 与 GMS 签名密钥不同：跨挡位切换前请先清理冲突应用数据缓存（如 com.google.android.gms 及关联应用缓存）并重启容器，避免签名冲突闪退";
+  "microG 与 GMS 签名密钥不同：跨挡位切换前请先清理冲突应用与账户授权数据缓存并重启容器，避免签名冲突闪退";
 
 export const ANCO_MITEE_PAY_COMPLIANCE_NOTE: string =
   "仅复用本机正版 MiTEE 硬件（Goodix 指纹 TA 与原厂 Soter/IFAA 通道）及用户自有凭据，绝不伪造 Keybox 或 StrongBox，绝不触碰任何 DRM（Widevine / ClearKey / OEMCrypto / HDCP）；宿主机锁屏与指纹录入享有绝对优先抢占，关闭态严格零常驻";
@@ -133,6 +142,7 @@ export interface AnCoNativeStatus {
   err: string;
   runningKnown: boolean;
   running: boolean;
+  containerAlive: boolean;
   frozen: boolean;
   bootCompleted: boolean;
   containerId: string;
@@ -158,6 +168,10 @@ export interface AnCoNativeStatus {
   brokersDeclared: number;
   paramPrestart: string;
   paramState: string;
+  p06RuntimeDirState: string;
+  isulaVarLinkState: string;
+  bmsOhCallerListPresent: boolean;
+  hmosFusionDroiTongWhitelisted: boolean;
 }
 
 export interface AnCoFreezerStatus {
@@ -200,7 +214,10 @@ export interface FusionPrivacyRecordPayload {
 
 export interface FusionPrepareOptionPayload {
   envFlags: number;
+  netType?: number;
   userId: number;
+  privacyProtocol?: string;
+  userProtocol?: string;
 }
 
 export interface FusionPrepareCallbackPayload {
@@ -353,6 +370,7 @@ export function defaultNativeStatus(): AnCoNativeStatus {
     err: "",
     runningKnown: false,
     running: false,
+    containerAlive: false,
     frozen: false,
     bootCompleted: false,
     containerId: "",
@@ -377,7 +395,11 @@ export function defaultNativeStatus(): AnCoNativeStatus {
     brokerRunning: false,
     brokersDeclared: 0,
     paramPrestart: "",
-    paramState: ""
+    paramState: "",
+    p06RuntimeDirState: "",
+    isulaVarLinkState: "",
+    bmsOhCallerListPresent: false,
+    hmosFusionDroiTongWhitelisted: false
   };
 }
 
@@ -506,28 +528,28 @@ export function defaultFusionRuntimeState(): FusionRuntimeState {
 }
 
 export function formatFusionRunningStatusLabel(status: number): string {
-  if (status === FUSION_CONTAINER_STARTED) return "已启动 (STARTED=0)";
-  if (status === FUSION_CONTAINER_STOPPED) return "已停止 (STOPPED=1)";
-  if (status === 2) return "待重启设备 (STATUS_REBOOT_DEVICE=2)";
-  if (status === 3) return "镜像更新中 (STATUS_UPDATE_IMAGE=3)";
-  if (status === 4) return "重置恢复中 (STATUS_FACTORY_RESET=4)";
-  return "未知态 (" + String(status) + ")";
+  if (status === FUSION_CONTAINER_STARTED) return "已启动";
+  if (status === FUSION_CONTAINER_STOPPED) return "已停止";
+  if (status === 2) return "需重启设备生效";
+  if (status === 3) return "镜像更新中";
+  if (status === 4) return "正在恢复重置";
+  return "状态未明";
 }
 
 export function formatFusionErrorDetail(code: number, fallback: string): string {
   if (code === 1003) {
-    return "SA 66854 鉴权被拒 (1003): 请确认 org.uniohos.device.services 位于 user 100 且在白名单中";
+    return "系统服务授权校验未通过，请确认在主用户系统设置权限下运行";
   }
   if (code === 1013) {
-    return "SA 66854 拦截 (1013): 需确认 support_hmos=true 且 restart_device=false";
+    return "需要重启设备完成安卓兼容环境初始化，重启后即可正常开启";
   }
   if (code === 1020) {
-    return "SA 66854 拦截 (1020): 隐私协议尚未同意或未落盘";
+    return "请先同意安卓兼容环境隐私协议后再开启";
   }
   if (code === 1027) {
-    return "SA 66854 拦截 (1027): 系统可用存储空间不足 500 MiB";
+    return "设备可用存储空间不足 500 MB，请清理空间后再试";
   }
-  return fallback + " (code=" + String(code) + ")";
+  return fallback;
 }
 
 export function defaultCombinedStatus(): AnCoCombinedStatus {
@@ -693,7 +715,7 @@ export function validateApkInputPath(rawInput: string): AnCoPathValidationResult
   }
   for (let i = 0; i < candidate.length; ++i) {
     if (isShellMetaCode(candidate.charCodeAt(i))) {
-      return { ok: false, code: -22, normalizedPath: "", error: "APK 路径包含非法控制符或 Shell 元字符" };
+      return { ok: false, code: -22, normalizedPath: "", error: "APK 路径包含非法控制符或不支持的特殊符号" };
     }
   }
   const segs = candidate.split("/");
@@ -751,7 +773,7 @@ export function validateAndroidPkgName(rawPkg: string): AnCoPathValidationResult
     "com.android.providers.settings",
     "com.android.providers.media",
     "com.huawei.hmos.settings",
-    "org.uniohos.device.services"
+    "org.paeoniaos.device.services"
   ];
   for (let i = 0; i < protectedPkgs.length; ++i) {
     if (pkg === protectedPkgs[i]) {
@@ -776,8 +798,9 @@ export function parseAnCoCombinedStatusJson(
 
   const p = safeJsonParse(raw);
   if (!p || typeof p !== "object") {
+    hilog.warn(0xD100, "AnCoBridge", "parseAnCoCombinedStatusJson failed");
     out.ok = false;
-    out.error = "容器状态 JSON 解析失败或已截断";
+    out.error = "未能读取容器状态，请稍后重试";
     return out;
   }
 
@@ -800,6 +823,7 @@ export function parseAnCoCombinedStatusJson(
         !(n.running === false && (n.container_alive === true || n.boot_completed === true ||
           [n.state, n.param_state, n.lifecycle_state].some(v => typeof v === "string" && /^running$/i.test(v)))),
       running: n.running === true,
+      containerAlive: Boolean(n.container_alive === true),
       frozen: Boolean(n.frozen === true),
       bootCompleted: Boolean(n.boot_completed === true),
       containerId: validContainerId(n.container_id) ? n.container_id : "",
@@ -824,7 +848,11 @@ export function parseAnCoCombinedStatusJson(
       brokerRunning: Boolean(n.broker_running),
       brokersDeclared: safeNum(n.brokers_declared, 0),
       paramPrestart: safeStr(n.param_prestart, ""),
-      paramState: safeStr(n.param_state, "")
+      paramState: safeStr(n.param_state, ""),
+      p06RuntimeDirState: safeStr(n.p06_runtime_dir_state, ""),
+      isulaVarLinkState: safeStr(n.isula_var_link_state, ""),
+      bmsOhCallerListPresent: Boolean(n.bms_oh_caller_list_present === true),
+      hmosFusionDroiTongWhitelisted: Boolean(n.hmos_fusion_droi_tong_whitelisted === true)
     };
   }
 
@@ -950,7 +978,7 @@ export function classifyGmsCertificate(pkg: string, digest: string): string {
   return "unknown";
 }
 
-const PREPARE_TIMEOUT_MS = 15000;
+const PREPARE_TIMEOUT_MS = 30000;
 let cancelPreparation: (() => void) | undefined;
 let sharedLifecycleSeq: number = 0;
 let sharedLifecycleEpoch: number = 0;
@@ -1073,11 +1101,12 @@ export class AnCoBridge {
     const targetVal = enable ? "1" : "0";
     const action = enable ? "enable" : "disable";
     if (enable && typeof txEpoch === "number" && txEpoch > 0 && txEpoch <= latestEnableRollbackEpoch) {
+      hilog.warn(0xD100, "AnCoBridge", "syncEnableParamStrictAsync stale_enable_epoch=%{public}d", txEpoch);
       return {
         ok: false,
         code: -125,
         via: "lifecycle_guard",
-        message: "启动参数代次已被回滚取消 (stale_enable_epoch)"
+        message: "本次开启请求已取消，请重新操作"
       };
     }
     try {
@@ -1100,21 +1129,24 @@ export class AnCoBridge {
       if (!enable) {
         const chk = this.readEnableParamDetailed();
         if (chk.available && chk.value !== "0") {
+          hilog.warn(0xD100, "AnCoBridge", "disable verify mismatch after agent call");
           return {
             ok: false,
             code: -5,
             via: ctlRes.via || "ctrl_agent",
-            message: "回滚 disable 后复核启动参数仍为 1 (Fail-Closed)"
+            message: "关闭操作未完全生效，请稍后重试"
           };
         }
       }
       return { ok: true, code: 0, via: ctlRes.via || "ctrl_agent", message: ctlRes.message };
     }
+    hilog.warn(0xD100, "AnCoBridge", "syncEnableParamStrictAsync failed key=%{public}s val=%{public}s msg=%{public}s",
+      ANCO_ENABLE_PARAM_KEY, targetVal, ctlRes.message);
     return {
       ok: false,
       code: ctlRes.code !== 0 ? ctlRes.code : -5,
       via: ctlRes.via || "ctrl_agent",
-      message: "同步 " + ANCO_ENABLE_PARAM_KEY + "=" + targetVal + " 失败 (Fail-Closed): " + ctlRes.message
+      message: "更新安卓环境开关失败，请稍后重试"
     };
   }
 
@@ -1133,157 +1165,275 @@ export class AnCoBridge {
     }
   }
 
-  private async verifyPrepareBarrierReadyAsync(before: number, started: number, reqId: string, epoch: number): Promise<{ ok: boolean; code: number; message: string }> {
+  private isPrepareTransitionActive(): boolean {
+    const nativeActive = this.readSysParamRaw(ANCO_NATIVE_ACTIVE_KEY);
+    const ctlPrestart = this.readSysParamRaw(FUSION_CTL_PRESTART_KEY);
+    const rgmState = this.readSysParamRaw(RGM_STATE_HMOS_KEY);
+    return (
+      this.isActiveStatusParam(nativeActive.value) ||
+      this.isActiveStatusParam(ctlPrestart.value) ||
+      /^(starting|creating|preparing)$/i.test((rgmState.value || "").trim())
+    );
+  }
+
+  private async sleepInterruptibleMs(ms: number, reqId: string, epoch: number): Promise<boolean> {
+    if (ms <= 0) return this.isLifecycleReqActive(reqId, epoch);
+    await new Promise<void>((resolve) => {
+      setTimeout(() => resolve(), ms);
+    });
+    return this.isLifecycleReqActive(reqId, epoch);
+  }
+
+  private async verifyPrepareBarrierReadyAsync(
+    before: number,
+    started: number,
+    reqId: string,
+    epoch: number,
+    deadlineMs?: number
+  ): Promise<{ ok: boolean; code: number; message: string }> {
     const fm = this.getFusionNapiModule();
     if (!fm || typeof fm.getEnvState !== "function") {
+      hilog.warn(0xD100, "AnCoBridge", "verifyPrepareBarrierReadyAsync missing getEnvState");
       return {
         ok: false,
         code: -38,
-        message: "准备屏障核验失败: 官方融合 NAPI getEnvState 不可用 (Fail-Closed)"
+        message: "系统融合服务未就绪，请稍后重试"
       };
     }
-    try {
-      const envRaw: any = await fm.getEnvState(FUSION_OS_TYPE_HMOS);
-      const parsedEnv = parseStrictNapiReturnCode(envRaw);
-      if (!parsedEnv.valid || !isKnownReadyFusionEnvState(parsedEnv.code)) {
-        const failCode = !parsedEnv.valid ? -74 : (parsedEnv.code < 0 ? parsedEnv.code : -11);
-        return {
-          ok: false,
-          code: failCode,
-          message: "准备屏障核验失败: getEnvState 返回非已知就绪态 (" + String(envRaw) + ")，已按 Fail-Closed 中止"
-        };
-      }
-    } catch (err) {
-      const code = extractNapiErrorCode(err, -1);
+    if (!ctrlNative || typeof ctrlNative.ancoGetStatusAsync !== "function") {
+      hilog.warn(0xD100, "AnCoBridge", "verifyPrepareBarrierReadyAsync missing ancoGetStatusAsync");
       return {
         ok: false,
-        code,
-        message: formatFusionErrorDetail(code, "准备屏障核验 getEnvState 异常")
+        code: -38,
+        message: "容器状态查询服务暂不可用，请稍后重试"
       };
     }
 
-    if (!this.isLifecycleReqActive(reqId, epoch)) {
-      return { ok: false, code: -125, message: "准备事务已失效" };
+    const effectiveDeadline = (typeof deadlineMs === "number" && deadlineMs > 0)
+      ? Math.min(deadlineMs, Date.now() + 25000)
+      : (Date.now() + 25000);
+    const basePollStepMs = 150;
+    const maxPolls = 80;
+
+    for (let attempt = 0; attempt < maxPolls; ++attempt) {
+      if (!this.isLifecycleReqActive(reqId, epoch)) {
+        return { ok: false, code: -125, message: "准备事务已失效" };
+      }
+
+      const pollStepMs = Math.min(500, basePollStepMs + Math.min(attempt, 7) * 50);
+      const remainingMs = effectiveDeadline - Date.now();
+      const hasRetryBudget = (attempt + 1 < maxPolls) && (remainingMs > 10);
+      const sleepMs = Math.max(10, Math.min(pollStepMs, remainingMs));
+      const transitionActive = this.isPrepareTransitionActive();
+      const canRetry = transitionActive && hasRetryBudget;
+
+      /* 1. Verify official fusion environment state:
+       *    allow bounded backoff retry for 0 (while transitionActive) and 30 (extracting/rebuilding
+       *    aligned with dijun-anco-opt1-ctl.sh env_state=30); succeed ONLY on ready state 1 or 2! */
+      try {
+        const envRaw: any = await fm.getEnvState(FUSION_OS_TYPE_HMOS);
+        const parsedEnv = parseStrictNapiReturnCode(envRaw);
+        if (!parsedEnv.valid || !isKnownReadyFusionEnvState(parsedEnv.code)) {
+          const isExtracting = parsedEnv.valid && parsedEnv.code === FUSION_ENV_STATE_EXTRACTING;
+          const isZeroTransitional = parsedEnv.valid && parsedEnv.code === 0 && transitionActive;
+          if ((isZeroTransitional || isExtracting) && hasRetryBudget) {
+            const alive = await this.sleepInterruptibleMs(sleepMs, reqId, epoch);
+            if (!alive) return { ok: false, code: -125, message: "准备事务已失效" };
+            continue;
+          }
+          if (isExtracting) {
+            hilog.warn(0xD100, "AnCoBridge", "getEnvState extracting_timeout=%{public}s", String(envRaw));
+            return {
+              ok: false,
+              code: -110,
+              message: "安卓运行环境解压或重建超时，已中止启动，请稍后重试"
+            };
+          }
+          const failCode = !parsedEnv.valid ? -74 : (parsedEnv.code < 0 ? parsedEnv.code : -11);
+          hilog.warn(0xD100, "AnCoBridge", "getEnvState non-ready=%{public}s", String(envRaw));
+          return {
+            ok: false,
+            code: failCode,
+            message: "安卓运行环境尚未准备就绪，请稍后重试"
+          };
+        }
+      } catch (err) {
+        const code = extractNapiErrorCode(err, -1);
+        return {
+          ok: false,
+          code,
+          message: formatFusionErrorDetail(code, "安卓运行环境核验异常，请稍后重试")
+        };
+      }
+
+      if (!this.isLifecycleReqActive(reqId, epoch)) {
+        return { ok: false, code: -125, message: "准备事务已失效" };
+      }
+
+      /* 2. Strict Fail-Closed native status & prepare-barrier verification with bounded prestart/isulad convergence.
+       * Deterministic errors fail immediately; only live init prestart/ctl_start convergence polls within deadline. */
+      let raw = "";
+      try {
+        raw = String(await ctrlNative.ancoGetStatusAsync() || "");
+      } catch (err) {
+        const code = extractNapiErrorCode(err, -1);
+        hilog.warn(0xD100, "AnCoBridge", "ancoGetStatusAsync threw code=%{public}d", code);
+        return {
+          ok: false,
+          code,
+          message: "读取容器运行状态失败，请稍后重试"
+        };
+      }
+      const p = safeJsonParse(raw);
+      if (!p || typeof p !== "object" || p.ok !== true) {
+        hilog.warn(0xD100, "AnCoBridge", "ancoGetStatusAsync invalid payload");
+        return {
+          ok: false,
+          code: -74,
+          message: "容器状态返回异常，请稍后重试"
+        };
+      }
+      const ns = safeStr(p.nativeStatusState, "absent");
+      if (ns === "absent" && canRetry) {
+        const alive = await this.sleepInterruptibleMs(sleepMs, reqId, epoch);
+        if (!alive) return { ok: false, code: -125, message: "准备事务已失效" };
+        continue;
+      }
+      if (ns !== "ok") {
+        const nsCode = ns === "absent" ? -2 : (ns === "denied" ? -13 : -74);
+        hilog.warn(0xD100, "AnCoBridge", "anco_native_status state=%{public}s", ns);
+        return {
+          ok: false,
+          code: nsCode,
+          message: "安卓运行环境仍在准备中，请稍后再试"
+        };
+      }
+      const gs = safeStr(p.gmsOverlayStatusState, "absent");
+      if (gs === "invalid" || gs === "symlink" || gs === "oversized" || gs === "denied") {
+        hilog.warn(0xD100, "AnCoBridge", "gmsOverlayStatusState=%{public}s", gs);
+        return {
+          ok: false,
+          code: gs === "denied" ? -13 : -74,
+          message: "扩展服务配置状态异常，已中止启动"
+        };
+      }
+      const n = (p.nativeStatus && typeof p.nativeStatus === "object") ? p.nativeStatus : null;
+      if (!n) {
+        hilog.warn(0xD100, "AnCoBridge", "nativeStatus missing in status payload");
+        return {
+          ok: false,
+          code: -2,
+          message: "暂未获取到容器启动回执，请稍后重试"
+        };
+      }
+
+      /* b000029 T5 P1-4: Check staleReceipt BEFORE checking n.ok/n.err/transitionUnsafe so a
+       * leftover failed receipt from a previous stop/error does not trigger premature snapback
+       * while init prestart / ctl_start is actively overwriting anco_native_status.json. */
+      const stamp = p.nativeStatusMtimeMs;
+      const staleReceipt = !validAnchor(stamp) || stamp <= before || stamp < started;
+      if (staleReceipt && canRetry && p.source !== "direct_denied") {
+        const alive = await this.sleepInterruptibleMs(sleepMs, reqId, epoch);
+        if (!alive) return { ok: false, code: -125, message: "准备事务已失效" };
+        continue;
+      }
+
+      if (n.ok !== true) {
+        const errDetail = safeStr(n.err, "status_ok_false");
+        hilog.warn(0xD100, "AnCoBridge", "nativeStatus ok=false err=%{public}s", errDetail);
+        return {
+          ok: false,
+          code: -5,
+          message: "安卓运行环境准备未完成，请稍后重试"
+        };
+      }
+      const nativeErr = safeStr(n.err, "");
+      if (nativeErr.length > 0) {
+        hilog.warn(0xD100, "AnCoBridge", "nativeStatus err=%{public}s", nativeErr);
+        return {
+          ok: false,
+          code: -5,
+          message: "安卓运行环境准备受阻，请稍后重试"
+        };
+      }
+      if (transitionUnsafe(n)) {
+        return {
+          ok: false,
+          code: -16,
+          message: "正在处理上一次操作，请稍候重试"
+        };
+      }
+
+      const isPrepAction = (
+        n.action === "sync_config_cache" ||
+        n.action === "prepareEnv" ||
+        n.action === "prepare_env" ||
+        n.action === "start"
+      );
+      const preStartLiveViolation = (
+        n.action !== "start" &&
+        (n.running !== false || n.container_alive === true ||
+         n.boot_completed === true || /^running$/i.test(n.container_status))
+      );
+      if (staleReceipt || stamp > Date.now() ||
+          (n.timestamp_ms !== undefined && (!validAnchor(n.timestamp_ms) || n.timestamp_ms < started || n.timestamp_ms > Date.now())) ||
+          (n.request_id !== undefined && n.request_id !== reqId) || p.source === "direct_denied" ||
+          !isPrepAction ||
+          n.err !== "" || n.fusion_ctl_ret !== 0 || preStartLiveViolation) {
+        return { ok: false, code: -11, message: "缺少本次准备成功的新回执，已中止启动" };
+      }
+
+      if (n.config_cache_synced !== true) {
+        if (canRetry) {
+          const alive = await this.sleepInterruptibleMs(sleepMs, reqId, epoch);
+          if (!alive) return { ok: false, code: -125, message: "准备事务已失效" };
+          continue;
+        }
+        hilog.warn(0xD100, "AnCoBridge", "config_cache_synced not ready");
+        return {
+          ok: false,
+          code: -11,
+          message: "安卓运行环境仍在准备中，请稍后再试"
+        };
+      }
+      if (n.isulad_running !== true) {
+        if (canRetry) {
+          const alive = await this.sleepInterruptibleMs(sleepMs, reqId, epoch);
+          if (!alive) return { ok: false, code: -125, message: "准备事务已失效" };
+          continue;
+        }
+        hilog.warn(0xD100, "AnCoBridge", "isulad_running not ready");
+        return {
+          ok: false,
+          code: -11,
+          message: "安卓运行环境仍在准备中，请稍后再试"
+        };
+      }
+      const gmsMode = this.readGmsModeParam();
+      if (n.s3_sync_prepared === false || (gmsMode !== "off" && n.s3_sync_prepared !== true)) {
+        hilog.warn(0xD100, "AnCoBridge", "s3_sync_prepared not ready");
+        return {
+          ok: false,
+          code: -11,
+          message: "安卓运行环境仍在准备中，请稍后再试"
+        };
+      }
+      const miteePayOn = this.readMiteePayParam() === "1";
+      if (miteePayOn && n.s4_mitee_sock_ready !== true) {
+        hilog.warn(0xD100, "AnCoBridge", "s4_mitee_sock_ready not ready");
+        return {
+          ok: false,
+          code: -11,
+          message: "安卓运行环境仍在准备中，请稍后再试"
+        };
+      }
+      return { ok: true, code: 0, message: "统一准备屏障与配置缓存已核验就绪" };
     }
-    /* P0-02: Strict Fail-Closed native status & prepare-barrier verification.
-     * NEVER allow startContainer() when status is absent, denied, corrupt, throws, ok!=true,
-     * or config_cache_synced / isulad_running / S3/S4 barrier fields are not ready! */
-    if (!ctrlNative || typeof ctrlNative.ancoGetStatusAsync !== "function") {
-      return {
-        ok: false,
-        code: -38,
-        message: "准备屏障核验失败: 原生状态查询接口 ancoGetStatusAsync 不可用 (Fail-Closed)"
-      };
-    }
-    let raw = "";
-    try {
-      raw = String(await ctrlNative.ancoGetStatusAsync() || "");
-    } catch (err) {
-      const code = extractNapiErrorCode(err, -1);
-      return {
-        ok: false,
-        code,
-        message: "准备屏障核验失败: 读取 anco_native_status.json 异常 (Fail-Closed)"
-      };
-    }
-    const p = safeJsonParse(raw);
-    if (!p || typeof p !== "object" || p.ok !== true) {
-      return {
-        ok: false,
-        code: -74,
-        message: "准备屏障核验失败: 原生状态 JSON 解析失败或 ok!=true (Fail-Closed)"
-      };
-    }
-    const ns = safeStr(p.nativeStatusState, "absent");
-    if (ns !== "ok") {
-      const nsCode = ns === "absent" ? -2 : (ns === "denied" ? -13 : -74);
-      return {
-        ok: false,
-        code: nsCode,
-        message: "准备屏障核验失败: anco_native_status.json 未就绪或被拒 (" + ns + ")，已按 Fail-Closed 中止"
-      };
-    }
-    const gs = safeStr(p.gmsOverlayStatusState, "absent");
-    if (gs === "invalid" || gs === "symlink" || gs === "oversized" || gs === "denied") {
-      return {
-        ok: false,
-        code: gs === "denied" ? -13 : -74,
-        message: "准备屏障核验失败: 覆层配置缓存状态异常 (" + gs + ")，已按 Fail-Closed 中止"
-      };
-    }
-    const n = (p.nativeStatus && typeof p.nativeStatus === "object") ? p.nativeStatus : null;
-    if (!n) {
-      return {
-        ok: false,
-        code: -2,
-        message: "准备屏障核验失败: 缺少 nativeStatus 回执对象 (status_present=false)"
-      };
-    }
-    if (n.ok !== true) {
-      const errDetail = safeStr(n.err, "status_ok_false");
-      return {
-        ok: false,
-        code: -5,
-        message: "准备屏障核验失败: anco_native_status.json 报告 ok=false (" + errDetail + ")"
-      };
-    }
-    const nativeErr = safeStr(n.err, "");
-    if (nativeErr.length > 0) {
-      return {
-        ok: false,
-        code: -5,
-        message: "准备屏障核验失败: 原生准备链路存在未清零错误 (" + nativeErr + ")"
-      };
-    }
-    // Both readers stamp the actual open file. Only a new preparation receipt
-    // within this transaction may unlock a cold start, never a prior run.
-    const stamp = p.nativeStatusMtimeMs;
-    if (!validAnchor(stamp) || stamp <= before || stamp < started || stamp > Date.now() ||
-        (n.timestamp_ms !== undefined && (!validAnchor(n.timestamp_ms) || n.timestamp_ms < started || n.timestamp_ms > Date.now())) ||
-        (n.request_id !== undefined && n.request_id !== reqId) || p.source === "direct_denied" ||
-        (n.action !== "sync_config_cache" && n.action !== "prepareEnv" && n.action !== "prepare_env") ||
-        n.err !== "" || n.fusion_ctl_ret !== 0 || n.running !== false || n.container_alive === true ||
-        n.boot_completed === true || /^running$/i.test(n.container_status)) {
-      return { ok: false, code: -11, message: "缺少本次准备成功的新回执，已中止启动" };
-    }
-    if (transitionUnsafe(n)) {
-      return {
-        ok: false,
-        code: -16,
-        message: "准备屏障核验失败: 正在执行按需 SA 静默停服，暂不可启动 (EBUSY)"
-      };
-    }
-    if (n.config_cache_synced !== true) {
-      return {
-        ok: false,
-        code: -11,
-        message: "准备屏障核验失败: config_cache_synced 未就绪 (Fail-Closed)"
-      };
-    }
-    if (n.isulad_running !== true) {
-      return {
-        ok: false,
-        code: -11,
-        message: "准备屏障核验失败: isulad_running 未就绪 (Fail-Closed)"
-      };
-    }
-    const gmsMode = this.readGmsModeParam();
-    if (n.s3_sync_prepared === false || (gmsMode !== "off" && n.s3_sync_prepared !== true)) {
-      return {
-        ok: false,
-        code: -11,
-        message: "准备屏障核验失败: S3 只读覆层准备屏障 s3_sync_prepared 未就绪 (Fail-Closed)"
-      };
-    }
-    const miteePayOn = this.readMiteePayParam() === "1";
-    if (miteePayOn && n.s4_mitee_sock_ready !== true) {
-      return {
-        ok: false,
-        code: -11,
-        message: "准备屏障核验失败: S4 MiTEE 支付通道 s4_mitee_sock_ready 未就绪 (Fail-Closed)"
-      };
-    }
-    return { ok: true, code: 0, message: "统一准备屏障与配置缓存已核验就绪" };
+    return {
+      ok: false,
+      code: -110,
+      message: "准备屏障等待超时，容器底座尚未就绪"
+    };
   }
 
   private readSysParamRaw(key: string): { available: boolean; value: string } {
@@ -1409,7 +1559,7 @@ export class AnCoBridge {
         paramEnable: "",
         paramStatus: "",
         via: "hmos_fusion_manager_napi",
-        message: "官方融合 NAPI (@ohos:hmos_fusion_manager_napi) 不可用 (Fail-Closed)"
+        message: "系统融合服务暂不可用，请稍后重试"
       };
     }
 
@@ -1439,7 +1589,7 @@ export class AnCoBridge {
           paramEnable: this.readSysParamRaw(FUSION_PRIVACY_ENABLE_KEY).value,
           paramStatus: this.readSysParamRaw(FUSION_PRIVACY_STATUS_KEY).value,
           via: "hmos_fusion_manager_napi",
-          message: "setPrivacyStatusV2 返回非合法状态码 (Fail-Closed)"
+          message: "隐私协议服务返回异常，请稍后重试"
         };
       }
       const code = parsed.code;
@@ -1471,7 +1621,7 @@ export class AnCoBridge {
         paramEnable: this.readSysParamRaw(FUSION_PRIVACY_ENABLE_KEY).value,
         paramStatus: this.readSysParamRaw(FUSION_PRIVACY_STATUS_KEY).value,
         via: "hmos_fusion_manager_napi",
-        message: formatFusionErrorDetail(code, "调用 setPrivacyStatusV2 异常")
+        message: formatFusionErrorDetail(code, "同步隐私协议时发生异常")
       };
     }
 
@@ -1488,7 +1638,7 @@ export class AnCoBridge {
         paramEnable: chk.paramEnable,
         paramStatus: chk.paramStatus,
         via: "hmos_fusion_manager_napi",
-        message: "setPrivacyStatusV2 返回 0 但回读落盘核验未通过 (Fail-Closed)"
+        message: "隐私协议未能成功保存，请稍后重试"
       };
     }
     return {
@@ -1535,7 +1685,7 @@ export class AnCoBridge {
         code: -38,
         action: "prepare_env",
         via: "hmos_fusion_manager_napi",
-        message: "官方融合 NAPI prepareEnvAsync 不可用 (Fail-Closed)"
+        message: "系统融合服务暂不可用，请稍后重试"
       };
     }
     const uid = (typeof userId === "number" && Number.isFinite(userId) && userId >= 0)
@@ -1551,20 +1701,28 @@ export class AnCoBridge {
         }
       }
     };
+    const vers = this.readFusionVersionParams();
+    const protoVer = (vers.privacyVersion || FUSION_PRIVACY_VERSION_FALLBACK).trim() || FUSION_PRIVACY_VERSION_FALLBACK;
+    /* Verified against .130 SP10 libhmos_fusion_manager_napi.z.so ParsePrepareOption (0x1f274..0x1f5a0):
+     * when privacyProtocol is present, userProtocol MUST also be a non-empty napi_string,
+     * feeding SavaPrivacyData:1757 (privacy_others.json) without touching privacy_v2.json. */
     const opt: FusionPrepareOptionPayload = {
       envFlags: 0,
-      userId: uid
+      userId: uid,
+      privacyProtocol: protoVer,
+      userProtocol: protoVer
     };
     try {
       const ret: any = await fm.prepareEnvAsync(FUSION_OS_TYPE_HMOS, cb, opt);
       const parsed = parseStrictNapiReturnCode(ret);
       if (!parsed.valid) {
+        hilog.warn(0xD100, "AnCoBridge", "prepareEnvAsync invalid return");
         return {
           ok: false,
           code: parsed.code,
           action: "prepare_env",
           via: "hmos_fusion_manager_napi",
-          message: "prepareEnvAsync 返回非合法状态码 (Fail-Closed)"
+          message: "安卓运行环境准备返回异常，请稍后重试"
         };
       }
       const code = parsed.code;
@@ -1574,7 +1732,7 @@ export class AnCoBridge {
           code: 0,
           action: "prepare_env",
           via: "hmos_fusion_manager_napi",
-          message: "官方融合环境 prepareEnvAsync 就绪"
+          message: "融合环境准备请求已受理"
         };
       }
       return {
@@ -1591,9 +1749,179 @@ export class AnCoBridge {
         code,
         action: "prepare_env",
         via: "hmos_fusion_manager_napi",
-        message: formatFusionErrorDetail(code, "调用 prepareEnvAsync 异常")
+        message: formatFusionErrorDetail(code, "准备安卓兼容环境时发生异常")
       };
     }
+  }
+
+  private async evaluateStaleRestartRecoveryAsync(): Promise<{
+    allowRecovery: boolean;
+    reason: string;
+  }> {
+    /* b000045-r2 P1-1: Strictly require image_damaged latch + idle state + no isulad.
+     * Genuine restart_device=true without image_damaged (even on Gate E cold boot where
+     * isulad_running=false) MUST stay Fail-Closed 1013 without writing enable=1 or support_hmos. */
+    const imgDamaged = this.readSysParamRaw(FUSION_IMAGE_DAMAGED_KEY).value;
+    const hasDamagedLatch = imgDamaged === "true" || imgDamaged === "1";
+    if (!hasDamagedLatch) {
+      return { allowRecovery: false, reason: "no_damaged_latch" };
+    }
+    const ctlState = this.readSysParamRaw(FUSION_CTL_STATE_KEY).value;
+    const ctlPrestart = this.readSysParamRaw(FUSION_CTL_PRESTART_KEY).value;
+    const nativeActive = this.readSysParamRaw(ANCO_NATIVE_ACTIVE_KEY).value;
+    const stopFailed = this.readSysParamRaw(ANCO_NATIVE_STOP_FAILED_KEY).value;
+    const rgmState = this.readSysParamRaw(RGM_STATE_HMOS_KEY).value;
+    const restartPhase = this.readSysParamRaw(ANCO_NATIVE_RESTART_PHASE_KEY).value;
+    if (this.isActiveStatusParam(ctlState) ||
+        this.isActiveStatusParam(ctlPrestart) ||
+        this.isActiveStatusParam(nativeActive) ||
+        this.isActiveStatusParam(stopFailed) ||
+        this.isRgmStateActiveOrTransitional(rgmState) ||
+        this.isRestartPhaseNonIdle(restartPhase)) {
+      return { allowRecovery: false, reason: "active_state" };
+    }
+    let nativePresent = false;
+    let nativeRunning = false;
+    let nativeAlive = false;
+    let nativeIsuladRunning = false;
+    let nativeQuiescing = false;
+    try {
+      if (ctrlNative && typeof ctrlNative.ancoGetStatusAsync === "function") {
+        const raw = String(await this.boundedPreparation(ctrlNative.ancoGetStatusAsync(), 2500) || "");
+        const parsed = parseAnCoCombinedStatusJson(
+          raw,
+          this.readEnableParam(),
+          this.readGmsModeParam(),
+          this.readMiteePayParam()
+        );
+        if (parsed.ok && parsed.source !== "direct_denied" &&
+            parsed.nativeStatusState === "ok" && parsed.nativeStatus.present) {
+          nativePresent = true;
+          nativeRunning = parsed.nativeStatus.running;
+          nativeAlive = parsed.nativeStatus.containerAlive;
+          nativeIsuladRunning = parsed.nativeStatus.isuladRunning;
+          nativeQuiescing = parsed.nativeStatus.ondemandSaQuiescing;
+        }
+      }
+    } catch (_e) {
+    }
+    if (!nativePresent) {
+      return { allowRecovery: false, reason: "status_unavailable" };
+    }
+    if (nativeRunning || nativeAlive || nativeIsuladRunning || nativeQuiescing) {
+      return { allowRecovery: false, reason: "runtime_active" };
+    }
+    return { allowRecovery: true, reason: "stale_damaged_idle" };
+  }
+
+  private async waitForOpt1StartReadyAsync(
+    before: number,
+    started: number,
+    reqId: string,
+    epoch: number,
+    deadlineMs: number,
+    enteredViaStaleRestartRecovery: boolean = false
+  ): Promise<{ ok: boolean; code: number; message: string }> {
+    /* b000046 Wave-0 P0-5-RES-1: Whenever switching from OFF -> ON (prevEnableVal !== "1"),
+     * UNCONDITIONALLY wait until dijun-anco-opt1-ctl.sh start completes p06 dir/symlink heal,
+     * config cache sync (cache_ready=1, no rp=6 quiesce), and isulad socket startup
+     * (fresh ok=true receipt with config_cache_synced=true and isulad_running=true)
+     * BEFORE invoking prepareEnvAsync/getEnvState, eliminating the 15ms snapback race. */
+    const effectiveDeadline = Math.min(deadlineMs, Date.now() + 15000);
+    const basePollStepMs = 150;
+    const maxPolls = 80;
+    for (let attempt = 0; attempt < maxPolls; ++attempt) {
+      if (!this.isLifecycleReqActive(reqId, epoch)) {
+        return { ok: false, code: -125, message: "启动事务已取消" };
+      }
+      const rdNow = this.readSysParamRaw(FUSION_RESTART_DEVICE_KEY).value;
+      const imgDmgNow = this.readSysParamRaw(FUSION_IMAGE_DAMAGED_KEY).value;
+      const cacheReadyNow = this.readSysParamRaw(ANCO_NATIVE_CACHE_READY_KEY).value;
+      const rpNow = this.readSysParamRaw(ANCO_NATIVE_RESTART_PHASE_KEY).value;
+      const flagsReady = (
+        rdNow !== "true" &&
+        imgDmgNow !== "true" &&
+        imgDmgNow !== "1" &&
+        cacheReadyNow === "1" &&
+        rpNow !== "6"
+      );
+
+      if (ctrlNative && typeof ctrlNative.ancoGetStatusAsync === "function") {
+        try {
+          const raw = String(await ctrlNative.ancoGetStatusAsync() || "");
+          const p = safeJsonParse(raw);
+          if (p && typeof p === "object" && p.ok === true && p.source !== "direct_denied" &&
+              p.nativeStatusState === "ok" && p.nativeStatus && typeof p.nativeStatus === "object") {
+            const stamp = p.nativeStatusMtimeMs;
+            const fresh = validAnchor(stamp) && stamp > before && stamp >= started;
+            if (fresh) {
+              const n = p.nativeStatus;
+              const errStr = safeStr(n.err, "");
+              if (n.ok === false || errStr.length > 0) {
+                if (errStr.indexOf("precondition_restart_") === 0) {
+                  return {
+                    ok: false,
+                    code: 1013,
+                    message: formatFusionErrorDetail(1013, "需要重启设备完成安卓兼容环境初始化")
+                  };
+                }
+                return {
+                  ok: false,
+                  code: -5,
+                  message: enteredViaStaleRestartRecovery
+                    ? "安卓运行环境初始化自愈未完成，请稍后重试"
+                    : "安卓运行环境准备未完成，请稍后重试"
+                };
+              }
+              const p06Dir = safeStr(n.p06_runtime_dir_state, "");
+              const linkSt = safeStr(n.isula_var_link_state, "");
+              const p06Ready = (
+                (p06Dir === "ok" || p06Dir === "healed") &&
+                (linkSt === "ok_symlink" || linkSt === "relinked" || linkSt === "ok_real_dir")
+              );
+              const stageActionOk = (
+                n.action === "prepare_env" ||
+                n.action === "sync_config_cache" ||
+                n.action === "start"
+              );
+              if (flagsReady &&
+                  n.ok === true &&
+                  p06Ready &&
+                  stageActionOk &&
+                  n.config_cache_synced === true &&
+                  n.isulad_running === true &&
+                  !transitionUnsafe(n)) {
+                return { ok: true, code: 0, message: "" };
+              }
+            }
+          }
+        } catch (_e) {
+        }
+      }
+      const remainingMs = effectiveDeadline - Date.now();
+      if (attempt + 1 >= maxPolls || remainingMs <= 10) {
+        break;
+      }
+      const stepMs = Math.max(10, Math.min(Math.min(250, basePollStepMs + Math.min(attempt, 2) * 50), remainingMs));
+      const alive = await this.sleepInterruptibleMs(stepMs, reqId, epoch);
+      if (!alive) {
+        return { ok: false, code: -125, message: "启动事务已取消" };
+      }
+    }
+    if (this.readSysParamRaw(FUSION_RESTART_DEVICE_KEY).value === "true") {
+      return {
+        ok: false,
+        code: 1013,
+        message: formatFusionErrorDetail(1013, "需要重启设备完成安卓兼容环境初始化")
+      };
+    }
+    return {
+      ok: false,
+      code: -110,
+      message: enteredViaStaleRestartRecovery
+        ? "安卓运行环境初始化自愈等待超时，请稍后重试"
+        : "安卓运行环境底座启动等待超时，请稍后重试"
+    };
   }
 
   private async executeUnifiedStartLockedAsync(
@@ -1609,20 +1937,29 @@ export class AnCoBridge {
         action: "start_container",
         via: "hmos_fusion_manager_napi",
         requestId: reqId,
-        message: "启动所需的融合或原生状态接口不可用 (Fail-Closed)"
+        message: "安卓运行服务暂不可用，请稍后重试"
       };
     }
 
+    let enteredViaStaleRestartRecovery = false;
     const restartFlag = this.readSysParamRaw(FUSION_RESTART_DEVICE_KEY).value;
     if (restartFlag === "true") {
-      return {
-        ok: false,
-        code: 1013,
-        action: "start_container",
-        via: "hmos_fusion_manager_napi",
-        requestId: reqId,
-        message: formatFusionErrorDetail(1013, "检测到待重启标志")
-      };
+      const rec = await this.evaluateStaleRestartRecoveryAsync();
+      if (!this.isLifecycleReqActive(reqId, epoch)) {
+        return { ok: false, code: -125, action: "start_container", via: "lifecycle_guard", requestId: reqId, message: "启动事务已取消" };
+      }
+      if (!rec.allowRecovery) {
+        return {
+          ok: false,
+          code: 1013,
+          action: "start_container",
+          via: "hmos_fusion_manager_napi",
+          requestId: reqId,
+          message: formatFusionErrorDetail(1013, "需要重启设备完成安卓兼容环境初始化")
+        };
+      }
+      enteredViaStaleRestartRecovery = true;
+      hilog.info(0xD100, "AnCoBridge", "allowing stale restart_device pass-through into opt1 ctl start reason=%{public}s", rec.reason);
     }
 
     /* Step 1 (P0-02): Verify privacy consent & version BEFORE touching enable param or container. */
@@ -1683,9 +2020,12 @@ export class AnCoBridge {
         };
       }
       const rb = await this.rollbackEnableAsync(prevEnableVal, reqId, nextEnableTxEpoch());
+      if (!rb.ok) {
+        hilog.warn(0xD100, "AnCoBridge", "rollbackEnableAsync failed code=%{public}d msg=%{public}s", rb.code, rb.message);
+      }
       const rbSuffix = rb.ok
         ? ""
-        : ("；回滚 enable=0 失败 (code=" + String(rb.code) + "): " + rb.message);
+        : "；未能自动恢复关闭状态，请稍后重试";
       return {
         ok: false,
         code,
@@ -1821,13 +2161,29 @@ export class AnCoBridge {
     }
 
     try {
+      if (prevEnableVal !== "1" || enteredViaStaleRestartRecovery) {
+        const ctlWait = await this.boundedPreparation(
+          this.waitForOpt1StartReadyAsync(before, started, reqId, epoch, deadline, enteredViaStaleRestartRecovery),
+          deadline - Date.now()
+        );
+        if (!ctlWait.ok) {
+          return await failWithRollbackAsync(ctlWait.code, "prepare_barrier", ctlWait.message);
+        }
+        if (!this.isLifecycleReqActive(reqId, epoch)) {
+          return await failWithRollbackAsync(
+            -125,
+            "lifecycle_guard",
+            enteredViaStaleRestartRecovery ? "启动事务在初始化自愈阶段已取消" : "启动事务在底座准备阶段已取消"
+          );
+        }
+      }
       const prep = await this.boundedPreparation(this.prepareLockedAsync(state => {
         if (this.isLifecycleReqActive(reqId, epoch) && onEnvState) onEnvState(state);
       }, FUSION_DEFAULT_USER_ID), deadline - Date.now());
       if (!prep.ok) return await failWithRollbackAsync(prep.code, prep.via, prep.message);
       if (!this.isLifecycleReqActive(reqId, epoch)) return await failWithRollbackAsync(-125, "lifecycle_guard", "准备已取消");
       const ready = await this.boundedPreparation(
-        this.verifyPrepareBarrierReadyAsync(before, started, reqId, epoch), deadline - Date.now());
+        this.verifyPrepareBarrierReadyAsync(before, started, reqId, epoch, deadline), deadline - Date.now());
       if (!ready.ok) return await failWithRollbackAsync(ready.code, "prepare_barrier", ready.message);
     } catch (err) {
       sharedLifecycleEpoch++;
@@ -1845,7 +2201,7 @@ export class AnCoBridge {
         return await failWithRollbackAsync(
           parsed.code,
           "hmos_fusion_manager_napi",
-          "startContainer 返回非合法状态码 (Fail-Closed)"
+          "启动安卓容器返回异常，请稍后重试"
         );
       }
       const code = parsed.code;
@@ -1869,7 +2225,7 @@ export class AnCoBridge {
       return await failWithRollbackAsync(
         code,
         "hmos_fusion_manager_napi",
-        formatFusionErrorDetail(code, "调用 startContainer 异常")
+        formatFusionErrorDetail(code, "启动安卓兼容环境时发生异常")
       );
     }
   }
@@ -1879,12 +2235,13 @@ export class AnCoBridge {
   ): Promise<AnCoActionResult> {
     const lock = this.tryAcquireLifecycleLock("start");
     if (!lock.ok) {
+      hilog.warn(0xD100, "AnCoBridge", "startFusionContainerAsync busy=%{public}s", lock.busyWith);
       return {
         ok: false,
         code: -16,
         action: "start_container",
         via: "lifecycle_guard",
-        message: "已有启停事务正在执行 (" + lock.busyWith + ")，请等待完成后重试 (EBUSY)"
+        message: "正在处理上一次操作，请稍候重试"
       };
     }
     try {
@@ -1907,7 +2264,7 @@ export class AnCoBridge {
         action: "stop_container",
         via: "hmos_fusion_manager_napi",
         requestId: reqId,
-        message: "官方融合 NAPI stopContainer 不可用 (Fail-Closed)"
+        message: "系统融合服务暂不可用，请稍后重试"
       };
     }
     const r = (typeof reason === "number" && Number.isFinite(reason) && reason > 0)
@@ -1923,7 +2280,7 @@ export class AnCoBridge {
           action: "stop_container",
           via: "hmos_fusion_manager_napi",
           requestId: reqId,
-          message: "stopContainer 返回非合法状态码 (Fail-Closed)"
+          message: "停止安卓容器返回异常，请稍后重试"
         };
       }
       const code = parsed.code;
@@ -1934,7 +2291,7 @@ export class AnCoBridge {
           action: "stop_container",
           via: "hmos_fusion_manager_napi",
           requestId: reqId,
-          message: "已通过官方融合 NAPI 停止安卓方案并恢复零常驻"
+          message: "已停止安卓容器方案并恢复零常驻"
         };
       }
       return {
@@ -1953,7 +2310,7 @@ export class AnCoBridge {
         action: "stop_container",
         via: "hmos_fusion_manager_napi",
         requestId: reqId,
-        message: formatFusionErrorDetail(code, "调用 stopContainer 异常")
+        message: formatFusionErrorDetail(code, "停止安卓兼容环境时发生异常")
       };
     }
   }
@@ -1964,12 +2321,13 @@ export class AnCoBridge {
   ): Promise<AnCoActionResult> {
     const lock = this.tryAcquireLifecycleLock("stop");
     if (!lock.ok) {
+      hilog.warn(0xD100, "AnCoBridge", "stopFusionContainerAsync busy=%{public}s", lock.busyWith);
       return {
         ok: false,
         code: -16,
         action: "stop_container",
         via: "lifecycle_guard",
-        message: "已有启停事务正在执行 (" + lock.busyWith + ")，请等待完成后重试 (EBUSY)"
+        message: "正在处理上一次操作，请稍候重试"
       };
     }
     try {
@@ -2118,10 +2476,11 @@ export class AnCoBridge {
       } else {
         out.runningStatus = FUSION_CONTAINER_STOPPED;
         out.containerStarted = false;
-        out.error = "getRunningStatus 返回非合法状态码 (Fail-Closed)";
+        hilog.warn(0xD100, "AnCoBridge", "getRunningStatus invalid return");
+        out.error = "读取容器运行状态异常，请稍后重试";
       }
     } catch (err) {
-      out.error = formatFusionErrorDetail(extractNapiErrorCode(err, -1), "读取 getRunningStatus 失败");
+      out.error = formatFusionErrorDetail(extractNapiErrorCode(err, -1), "读取运行状态失败");
     }
 
     if (typeof fm.getEnvState === "function") try {
@@ -2131,11 +2490,12 @@ export class AnCoBridge {
         out.envState = parsedEnv.code;
       } else {
         out.envState = -1;
-        const envErr = "getEnvState 返回非合法状态码 (Fail-Closed)";
+        hilog.warn(0xD100, "AnCoBridge", "getEnvState invalid return");
+        const envErr = "读取运行环境状态异常，请稍后重试";
         out.error = out.error.length > 0 ? (out.error + "; " + envErr) : envErr;
       }
     } catch (err) {
-      const envErr = formatFusionErrorDetail(extractNapiErrorCode(err, -1), "读取 getEnvState 失败");
+      const envErr = formatFusionErrorDetail(extractNapiErrorCode(err, -1), "读取环境状态失败");
       out.error = out.error.length > 0 ? (out.error + "; " + envErr) : envErr;
     }
 
@@ -2198,8 +2558,8 @@ export class AnCoBridge {
     const targetVal: "0" | "1" = enable ? "1" : "0";
     const action = enable ? "mitee_pay_enable" : "mitee_pay_disable";
     const okMsg = enable
-      ? "已写入 persist.dijun.anco_mitee_pay.enable=1，请点击「重启容器」使 MiTEE 硬件指纹支付覆层生效"
-      : "已写入 persist.dijun.anco_mitee_pay.enable=0，重启容器后将停用 MiTEE 支付代理并恢复零常驻";
+      ? "指纹支付设置已更新，重启安卓环境后生效"
+      : "已关闭指纹支付，重启安卓环境后停用";
     try {
       const sp: any = systemParameterEnhance;
       if (sp && typeof sp.setSync === "function") {
@@ -2225,12 +2585,14 @@ export class AnCoBridge {
         message: okMsg
       };
     }
+    hilog.warn(0xD100, "AnCoBridge", "setMiteePayEnableAsync failed key=%{public}s msg=%{public}s",
+      ANCO_MITEE_PAY_PARAM_KEY, ctlRes.message);
     return {
       ok: false,
       code: ctlRes.code,
       action,
       via: ctlRes.via,
-      message: "写入 persist.dijun.anco_mitee_pay.enable 被拒绝或异常 (Fail-Closed): " + ctlRes.message
+      message: "更新指纹支付设置失败，请稍后重试"
     };
   }
 
@@ -2238,12 +2600,13 @@ export class AnCoBridge {
     const action = enable ? "enable" : "disable";
     const lock = this.tryAcquireLifecycleLock(action);
     if (!lock.ok) {
+      hilog.warn(0xD100, "AnCoBridge", "setContainerEnableAsync busy=%{public}s", lock.busyWith);
       return {
         ok: false,
         code: -16,
         action,
         via: "lifecycle_guard",
-        message: "已有启停事务正在执行 (" + lock.busyWith + ")，请等待完成后重试 (EBUSY)"
+        message: "正在处理上一次操作，请稍候重试"
       };
     }
 
@@ -2284,13 +2647,14 @@ export class AnCoBridge {
         latestEnableRollbackEpoch = Math.max(latestEnableRollbackEpoch, disableEpoch);
         const syncRes = await this.syncEnableParamStrictAsync(false, lock.reqId, disableEpoch);
         if (!syncRes.ok) {
+          hilog.warn(0xD100, "AnCoBridge", "disable param sync failed msg=%{public}s", syncRes.message);
           return {
             ok: false,
             code: syncRes.code,
             action,
             via: syncRes.via,
             requestId: lock.reqId,
-            message: "容器已请求停止，但持久化关闭参数失败 (Fail-Closed): " + syncRes.message
+            message: "容器已请求停止，但关闭状态尚未同步完成，请稍后重试"
           };
         }
         return {
@@ -2299,12 +2663,12 @@ export class AnCoBridge {
           action,
           via: "hmos_fusion_manager_napi",
           requestId: lock.reqId,
-          message: "已通过官方融合 NAPI 停止安卓方案并保持零常驻"
+          message: "已停止安卓容器方案并保持零常驻"
         };
       }
 
       if (enable) return { ok: false, code: -38, action, via: "lifecycle_guard", requestId: lock.reqId,
-        message: "官方融合准备接口不完整，已禁止写入启动参数 (Fail-Closed)" };
+        message: "系统融合服务未就绪，暂不可开启安卓容器" };
       const disableEpoch = nextEnableTxEpoch();
       latestEnableRollbackEpoch = Math.max(latestEnableRollbackEpoch, disableEpoch);
       const fallbackSync = await this.syncEnableParamStrictAsync(false, lock.reqId, disableEpoch);
@@ -2361,7 +2725,7 @@ export class AnCoBridge {
             code: 0,
             action,
             via: "systemParameterEnhance",
-            message: "已写入 persist.dijun.anco_gms_overlay.mode=off 触发按需回滚清理"
+            message: "已请求关闭扩展服务并触发清理"
           };
         }
       } catch (_e) {
@@ -2468,9 +2832,54 @@ export class AnCoBridge {
       d.miteePayParamValue = miteePayVal;
       d.miteePayEnabledParam = miteePayVal === "1";
       d.fusionState = fusionState;
-      d.error = "读取容器状态异常 (Fail-Closed)";
+      d.error = "读取容器状态异常，请稍后重试";
       return d;
     }
+  }
+
+  /* b000045-r2 P0-3: Single unified idle-standby gate enforcing all 6 init/lifecycle param guards
+   * (ctlState, ctlPrestart, nativeActive, stopFailed, rgmState, restartPhase) AND f.containerStarted. */
+  private isTrustedIdleStandbyCore(
+    st: AnCoCombinedStatus,
+    opts?: { allowEnableOne?: boolean; allowRestartProbeError?: boolean }
+  ): boolean {
+    if (!st.ok || st.source === "direct_denied" || st.nativeStatusState !== "ok") {
+      return false;
+    }
+    const n = st.nativeStatus;
+    if (!n.present || !n.runningKnown || n.running !== false ||
+        n.containerAlive || n.bootCompleted || n.ondemandSaQuiescing ||
+        /^running$/i.test(n.containerStatus) || !n.ok || n.fusionCtlRet !== 0 || n.err !== "") {
+      return false;
+    }
+    if (n.isuladRunning || n.brokerRunning || n.containerPid > 0) {
+      return false;
+    }
+    if (!(opts && opts.allowEnableOne === true) && st.enableParamValue === "1") {
+      return false;
+    }
+    const ctlState = this.readSysParamRaw(FUSION_CTL_STATE_KEY).value;
+    const ctlPrestart = this.readSysParamRaw(FUSION_CTL_PRESTART_KEY).value;
+    const nativeActive = this.readSysParamRaw(ANCO_NATIVE_ACTIVE_KEY).value;
+    const stopFailed = this.readSysParamRaw(ANCO_NATIVE_STOP_FAILED_KEY).value;
+    const rgmState = this.readSysParamRaw(RGM_STATE_HMOS_KEY).value;
+    const restartPhase = this.readSysParamRaw(ANCO_NATIVE_RESTART_PHASE_KEY).value;
+    if (this.isActiveStatusParam(ctlState) ||
+        this.isActiveStatusParam(ctlPrestart) ||
+        this.isActiveStatusParam(nativeActive) ||
+        this.isActiveStatusParam(stopFailed) ||
+        this.isRgmStateActiveOrTransitional(rgmState) ||
+        this.isRestartPhaseNonIdle(restartPhase)) {
+      return false;
+    }
+    const f = st.fusionState;
+    if (f && f.available && f.containerStarted) {
+      return false;
+    }
+    if (f && f.error && !(opts && opts.allowRestartProbeError === true)) {
+      return false;
+    }
+    return true;
   }
 
   /* P1-12: Poll combined status to confirm container has actually converged to running=false */
@@ -2480,20 +2889,44 @@ export class AnCoBridge {
   ): Promise<{ stopped: boolean; code: number; message: string }> {
     const tries = Math.max(1, Math.min(20, Math.floor(maxPolls)));
     const delayMs = Math.max(0, Math.min(2000, Math.floor(pollIntervalMs)));
+    let sawRestartStandby = false;
     for (let i = 0; i < tries; ++i) {
       if (i > 0 && delayMs > 0) {
         await new Promise((r) => setTimeout(r, delayMs));
       }
+      /* b000045-r2 P0-5b/P0-3: When restart_device=true is already latched, check passive status first
+       * through unified isTrustedIdleStandbyCore so true 0-instance idle standby never wakes SA 66854
+       * or falsely reports -16, while ANY active/transitional/stop_failed/restart_phase blocks bypass. */
+      const rdBefore = this.readSysParamRaw(FUSION_RESTART_DEVICE_KEY).value;
+      if (rdBefore === "true") {
+        const stPassive = await this.loadCombinedStatusAsync({ forceProbeFusionSa: false });
+        if (this.isTrustedIdleStandbyCore(stPassive)) {
+          return { stopped: true, code: 0, message: "容器已停止" };
+        }
+      }
+
       const st = await this.loadCombinedStatusAsync({ forceProbeFusionSa: true });
       if (!st.ok) {
+        hilog.warn(0xD100, "AnCoBridge", "confirmContainerStoppedAsync status failed err=%{public}s", st.error || "status_error");
         return {
           stopped: false,
           code: -5,
-          message: "核验容器停服收敛时状态查询失败 (Fail-Closed): " + (st.error || "status_error")
+          message: "无法确认容器是否已停止，请稍后重试"
         };
       }
       const n = st.nativeStatus;
       const f = st.fusionState;
+      const rdNow = this.readSysParamRaw(FUSION_RESTART_DEVICE_KEY).value;
+      const isIdleStandbyRestart = (
+        (rdBefore === "true" || rdNow === "true") &&
+        this.isTrustedIdleStandbyCore(st, { allowEnableOne: true, allowRestartProbeError: true })
+      );
+      if (isIdleStandbyRestart) {
+        if (st.enableParamValue !== "1") {
+          return { stopped: true, code: 0, message: "容器已停止" };
+        }
+        sawRestartStandby = true;
+      }
       if (st.source === "direct_denied" || st.nativeStatusState !== "ok" || !n.present ||
           !n.runningKnown || !n.ok || n.fusionCtlRet !== 0 || n.err !== "" || !f || f.error ||
           (f.available && f.runningStatus !== FUSION_CONTAINER_STOPPED && f.runningStatus !== FUSION_CONTAINER_STARTED)) {
@@ -2501,13 +2934,20 @@ export class AnCoBridge {
       }
       if (n.running === false && !n.ondemandSaQuiescing && !/^running$/i.test(n.containerStatus) &&
           (!f.available || (f.runningStatus === FUSION_CONTAINER_STOPPED && f.containerStarted === false))) {
-        return { stopped: true, code: 0, message: "已确认容器运行态收敛至已停止 (running=false)" };
+        return { stopped: true, code: 0, message: "容器已停止" };
       }
+    }
+    if (sawRestartStandby) {
+      return {
+        stopped: false,
+        code: 1013,
+        message: formatFusionErrorDetail(1013, "安卓兼容环境待初始化，请先关闭运行开关后再切换")
+      };
     }
     return {
       stopped: false,
       code: -16,
-      message: "停服接口返回成功但容器仍处于运行态 (running=true 未收敛)，已按 Fail-Closed 中止"
+      message: "容器仍在运行中，请稍后重试"
     };
   }
 
@@ -2549,6 +2989,7 @@ export class AnCoBridge {
       lastPid = n.containerPid;
       lastGen = n.instanceGen;
       if (!n.ok || n.err.length > 0 || n.fusionCtlRet !== 0) {
+        hilog.warn(0xD100, "AnCoBridge", "restart error err=%{public}s ret=%{public}d", n.err, n.fusionCtlRet);
         return {
           confirmed: false,
           aborted: true,
@@ -2556,7 +2997,7 @@ export class AnCoBridge {
           containerId: lastCid,
           containerPid: lastPid,
           instanceGen: lastGen,
-          message: "重启过程中检测到原生错误态，新容器实例未启动: " + (n.err || ("fusion_ctl_ret=" + String(n.fusionCtlRet)))
+          message: "重启过程中出现异常，未能启动新的安卓环境"
         };
       }
       if (n.runningKnown && n.running && !n.ondemandSaQuiescing &&
@@ -2572,8 +3013,7 @@ export class AnCoBridge {
             containerId: n.containerId,
             containerPid: n.containerPid,
             instanceGen: n.instanceGen,
-            message: "已确认新容器实例上线 (PID " + String(n.containerPid) +
-              (n.containerId.length > 0 ? (", id=" + n.containerId) : "") + ")"
+            message: "安卓环境已重启就绪"
           };
         }
       }
@@ -2585,7 +3025,7 @@ export class AnCoBridge {
       containerId: lastCid,
       containerPid: lastPid,
       instanceGen: lastGen,
-      message: "已提交原生重启请求，尚未检测到新容器实例身份变更 (等待 PID / container_id 更新)"
+      message: "已提交重启请求，正在等待环境恢复"
     };
   }
 
@@ -2597,7 +3037,7 @@ export class AnCoBridge {
       return this.dispatchControlAsync(action, requestId || this.nextLifecycleReqId(action || "ctl"));
     }
     const lock = this.tryAcquireLifecycleLock(action);
-    if (!lock.ok) return { ok: false, code: -16, action, via: "lifecycle_guard", message: "已有启停事务正在执行 (EBUSY)" };
+    if (!lock.ok) return { ok: false, code: -16, action, via: "lifecycle_guard", message: "正在处理上一次操作，请稍候重试" };
     try {
       if (switchMode) {
         const evidence = await this.confirmContainerStoppedAsync(1, 0);
@@ -2636,15 +3076,14 @@ export class AnCoBridge {
           const parsedCode = parseStrictNapiReturnCode(p.code);
           if (!parsedCode.valid || parsedCode.code !== 0) {
             const badCode = parsedCode.valid ? parsedCode.code : -74;
+            hilog.warn(0xD100, "AnCoBridge", "dispatchControlAsync contradictory ok=true code=%{public}d", badCode);
             return {
               ok: false,
               code: badCode,
               action,
               via: safeStr(p.via, "ctrl_agent"),
               requestId: safeStr(p.requestId, reqId),
-              message: parsedCode.valid
-                ? ("容器代理返回矛盾回执 ok=true 但 code=" + String(badCode) + " (Fail-Closed)")
-                : "容器代理回执缺少合法数字 code，已按 Fail-Closed 拒绝"
+              message: "控制服务返回异常状态，请稍后重试"
             };
           }
           const res: AnCoActionResult = {
@@ -2678,9 +3117,10 @@ export class AnCoBridge {
             : "容器代理返回无效响应"
         };
       }
-      return { ok: false, code: -38, action, via: "none", requestId: reqId, message: "原生容器控制接口不可用 (Fail-Closed)" };
+      return { ok: false, code: -38, action, via: "none", requestId: reqId, message: "容器控制服务暂不可用，请稍后重试" };
     } catch (_e) {
-      return { ok: false, code: -1, action, via: "none", requestId: reqId, message: "容器控制调用异常 (Fail-Closed)" };
+      hilog.error(0xD100, "AnCoBridge", "dispatchControlAsync threw action=%{public}s", action);
+      return { ok: false, code: -1, action, via: "none", requestId: reqId, message: "容器控制调用异常，请稍后重试" };
     }
   }
 
@@ -2745,8 +3185,8 @@ export class AnCoBridge {
       hasTransferApkV2: hasV2,
       productionDefaultRoute: "opt1_streaming_pkg_ctl",
       note: (hasV1 || hasV2)
-        ? "检测到原生 TransferApk 导出 (隔离探测已就绪，默认生产路由仍走流式控制器)"
-        : "当前环境未暴露原生 TransferApk 导出，保持流式控制器路由"
+        ? "检测到原生安装传输支持（当前默认走流式安装通道）"
+        : "当前环境未开启原生安装传输，保持默认流式安装通道"
     };
   }
 
@@ -2758,29 +3198,33 @@ export class AnCoBridge {
     const reqId = this.nextLifecycleReqId("transfer_apk_probe");
     if (!fileInfo || typeof fileInfo.uuid !== "string" || fileInfo.uuid.trim().length === 0 ||
         fileInfo.uuid.length > 128) {
-      return { ok: false, code: -22, action: "transfer_apk_probe", via: "client_guard", requestId: reqId, message: "TransferApk 探测参数 uuid 无效 (Fail-Closed)" };
+      hilog.warn(0xD100, "AnCoBridge", "transferApk probe invalid uuid");
+      return { ok: false, code: -22, action: "transfer_apk_probe", via: "client_guard", requestId: reqId, message: "安装包传输参数无效，请重试" };
     }
     if (typeof fileInfo.fileFd !== "number" || !Number.isFinite(fileInfo.fileFd) ||
         Math.floor(fileInfo.fileFd) !== fileInfo.fileFd || fileInfo.fileFd < 0) {
-      return { ok: false, code: -9, action: "transfer_apk_probe", via: "client_guard", requestId: reqId, message: "TransferApk 探测参数 fileFd 非法 (Fail-Closed)" };
+      hilog.warn(0xD100, "AnCoBridge", "transferApk probe invalid fileFd");
+      return { ok: false, code: -9, action: "transfer_apk_probe", via: "client_guard", requestId: reqId, message: "安装包读取句柄无效，请重试" };
     }
     if (fileInfo.cloudProfileFd !== undefined &&
         (typeof fileInfo.cloudProfileFd !== "number" || !Number.isFinite(fileInfo.cloudProfileFd) ||
          Math.floor(fileInfo.cloudProfileFd) !== fileInfo.cloudProfileFd || fileInfo.cloudProfileFd < 0)) {
-      return { ok: false, code: -9, action: "transfer_apk_probe", via: "client_guard", requestId: reqId, message: "TransferApk 探测参数 cloudProfileFd 非法 (Fail-Closed)" };
+      hilog.warn(0xD100, "AnCoBridge", "transferApk probe invalid cloudProfileFd");
+      return { ok: false, code: -9, action: "transfer_apk_probe", via: "client_guard", requestId: reqId, message: "安装包配置句柄无效，请重试" };
     }
 
     const fm = this.getFusionNapiModule();
     const useV2 = typeof extra === "string" && extra.length > 0 && Boolean(fm && typeof fm.transferApkV2 === "function");
     const useV1 = !useV2 && Boolean(fm && typeof fm.transferApk === "function");
     if (!useV2 && !useV1) {
+      hilog.warn(0xD100, "AnCoBridge", "transferApk/transferApkV2 unavailable");
       return {
         ok: false,
         code: -38,
         action: "transfer_apk_probe",
         via: "hmos_fusion_manager_napi",
         requestId: reqId,
-        message: "原生 transferApk / transferApkV2 接口不可用 (Fail-Closed)"
+        message: "安装包传输服务暂不可用，请重试"
       };
     }
 
@@ -2807,7 +3251,7 @@ export class AnCoBridge {
             action: "transfer_apk_probe",
             via: useV2 ? "hmos_fusion_transferApkV2" : "hmos_fusion_transferApk",
             requestId: reqId,
-            message: "原生 TransferApk 隔离探测回调超时 (ETIMEDOUT)"
+            message: "安装包传输超时，请重试"
           });
         }
       }, boundTimeout);
@@ -2822,13 +3266,14 @@ export class AnCoBridge {
       const cb = (errCode: any): void => {
         const parsedCb = parseStrictNapiReturnCode(errCode);
         if (!parsedCb.valid) {
+          hilog.warn(0xD100, "AnCoBridge", "transferApk callback invalid code");
           finish({
             ok: false,
             code: parsedCb.code,
             action: "transfer_apk_probe",
             via: useV2 ? "hmos_fusion_transferApkV2" : "hmos_fusion_transferApk",
             requestId: reqId,
-            message: "原生 TransferApk 回调返回非合法状态码 (Fail-Closed)"
+            message: "安装包传输返回异常，请重试"
           });
           return;
         }
@@ -2839,7 +3284,7 @@ export class AnCoBridge {
             action: "transfer_apk_probe",
             via: useV2 ? "hmos_fusion_transferApkV2" : "hmos_fusion_transferApk",
             requestId: reqId,
-            message: "原生 TransferApk 隔离探测回执成功 (生产默认路由仍保持流式控制器)"
+            message: "安装包传输探测已就绪"
           });
           return;
         }
@@ -2849,7 +3294,7 @@ export class AnCoBridge {
           action: "transfer_apk_probe",
           via: useV2 ? "hmos_fusion_transferApkV2" : "hmos_fusion_transferApk",
           requestId: reqId,
-          message: formatFusionErrorDetail(parsedCb.code, "原生 TransferApk 隔离探测被拒绝")
+          message: formatFusionErrorDetail(parsedCb.code, "安装包传输未通过校验，请重试")
         });
       };
 
@@ -2860,6 +3305,7 @@ export class AnCoBridge {
         if (syncRet !== undefined) {
           const parsedSync = parseStrictNapiReturnCode(syncRet);
           if (!parsedSync.valid || parsedSync.code !== 0) {
+            hilog.warn(0xD100, "AnCoBridge", "transferApk sync ret invalid=%{public}s", String(syncRet));
             finish({
               ok: false,
               code: parsedSync.valid ? parsedSync.code : -74,
@@ -2867,20 +3313,21 @@ export class AnCoBridge {
               via: useV2 ? "hmos_fusion_transferApkV2" : "hmos_fusion_transferApk",
               requestId: reqId,
               message: parsedSync.valid
-                ? formatFusionErrorDetail(parsedSync.code, "原生 TransferApk 同步调用失败")
-                : "原生 TransferApk 同步返回非合法状态码 (Fail-Closed)"
+                ? formatFusionErrorDetail(parsedSync.code, "安装包传输失败，请重试")
+                : "安装包传输服务暂不可用，请重试"
             });
           }
         }
       } catch (err) {
         const code = extractNapiErrorCode(err, -1);
+        hilog.error(0xD100, "AnCoBridge", "transferApk threw code=%{public}d", code);
         finish({
           ok: false,
           code,
           action: "transfer_apk_probe",
           via: useV2 ? "hmos_fusion_transferApkV2" : "hmos_fusion_transferApk",
           requestId: reqId,
-          message: formatFusionErrorDetail(code, "调用原生 TransferApk 异常")
+          message: formatFusionErrorDetail(code, "安装包传输服务异常，请重试")
         });
       }
     });
@@ -2909,7 +3356,7 @@ export class AnCoBridge {
                 via: safeStr(p.via, "dijun_anco_opt1_pkg_ctl"),
                 requestId: reqId,
                 errorCode: "CONTRADICTORY_INSTALL_CODE",
-                message: "APK 安装代理返回矛盾状态码 (Fail-Closed)"
+                message: "安装服务返回异常状态，请稍后重试"
               };
             }
           }
@@ -2917,6 +3364,7 @@ export class AnCoBridge {
           /* P1-22: Strict Fail-Closed when structured installDetail is absent or pmsInstalled !== true!
            * NEVER default pmsInstalled to true or infer lease acquisition from thaw! */
           if (!dRaw) {
+            hilog.warn(0xD100, "AnCoBridge", "installApkAsync missing installDetail");
             return {
               ok: false,
               code: -74,
@@ -2924,7 +3372,7 @@ export class AnCoBridge {
               via: safeStr(p.via, "dijun_anco_opt1_pkg_ctl"),
               requestId: reqId,
               errorCode: "MISSING_INSTALL_DETAIL",
-              message: "APK 安装代理缺少结构化安装回执 (installDetail)，已按 Fail-Closed 拒绝认定成功"
+              message: "未能确认应用安装完成，请稍后重试"
             };
           }
           const bmsState = safeStr(dRaw.bmsSyncState, "pending_bms_sync");
@@ -2942,9 +3390,12 @@ export class AnCoBridge {
             cleanupError: cleanupErr
           };
           if (!detail.pmsInstalled) {
-            const cleanSuffix = cleanupErr.length > 0
-              ? (" [清理告警: " + cleanupErr + "]")
-              : (!detail.stagingCleaned ? " [清理告警: 暂存文件未完全清理]" : "");
+            if (cleanupErr.length > 0) {
+              hilog.warn(0xD100, "AnCoBridge", "installApkAsync pmsInstalled=false cleanupErr=%{public}s", cleanupErr);
+            }
+            const cleanSuffix = (!detail.stagingCleaned || cleanupErr.length > 0)
+              ? "（临时文件尚未完全清理）"
+              : "";
             return {
               ok: false,
               code: -5,
@@ -2953,7 +3404,7 @@ export class AnCoBridge {
               requestId: reqId,
               errorCode: "PMS_INSTALL_UNCONFIRMED",
               installDetail: detail,
-              message: "容器内 PMS 安装未确认成功 (pmsInstalled=false)，已按 Fail-Closed 判定失败" + cleanSuffix
+              message: "未能确认应用安装完成，请稍后重试" + cleanSuffix
             };
           }
 
@@ -2961,15 +3412,21 @@ export class AnCoBridge {
           const warnParts: string[] = [];
           if (!detail.installedRecordWritten) warnParts.push("本地安装记录未落盘");
           if (!detail.stagingCleaned) {
-            warnParts.push(cleanupErr.length > 0 ? ("暂存清理失败: " + cleanupErr) : "暂存文件未完全清理");
+            if (cleanupErr.length > 0) {
+              hilog.warn(0xD100, "AnCoBridge", "installApkAsync cleanupErr=%{public}s", cleanupErr);
+            }
+            warnParts.push(cleanupErr.length > 0 ? "暂存文件清理未完成，可稍后重试" : "暂存文件未完全清理");
           }
           if (detail.hasWarnings && warnParts.length === 0) {
-            warnParts.push(cleanupErr.length > 0 ? cleanupErr : "存在非致命告警");
+            if (cleanupErr.length > 0) {
+              hilog.warn(0xD100, "AnCoBridge", "installApkAsync warning cleanupErr=%{public}s", cleanupErr);
+            }
+            warnParts.push(cleanupErr.length > 0 ? "清理临时文件时出现异常" : "存在非致命告警");
           }
 
           let honestMsg = detail.sa66816Synced
-            ? "容器内 PMS 安装完成，已核验宿主 BMS 桌面同步"
-            : "容器内 PMS 安装完成，宿主 BMS 桌面同步状态: 待核验 (pending_bms_sync)";
+            ? "应用已安装完成，桌面图标已同步"
+            : "应用已安装，桌面图标正在同步";
           if (warnParts.length > 0) {
             honestMsg += " [告警: " + warnParts.join("、") + "]";
           }
@@ -3010,9 +3467,10 @@ export class AnCoBridge {
             cleanupError: fCleanErr
           };
           if (fCleanErr.length > 0) {
-            failCleanupSuffix = " [清理告警: " + fCleanErr + "]";
+            hilog.warn(0xD100, "AnCoBridge", "installApkAsync fail cleanupErr=%{public}s", fCleanErr);
+            failCleanupSuffix = "（临时文件尚未完全清理）";
           } else if (failDetailRaw.stagingCleaned === false) {
-            failCleanupSuffix = " [清理告警: 暂存文件未完全清理]";
+            failCleanupSuffix = "（临时文件尚未完全清理）";
           }
         }
         const notRunning = Boolean(
@@ -3036,9 +3494,10 @@ export class AnCoBridge {
           message: baseErrMsg + failCleanupSuffix
         };
       }
-      return { ok: false, code: -38, action: "install_apk", via: "none", requestId: reqId, message: "原生 APK 侧载接口不可用 (Fail-Closed)" };
+      return { ok: false, code: -38, action: "install_apk", via: "none", requestId: reqId, message: "应用安装服务暂不可用，请稍后重试" };
     } catch (_e) {
-      return { ok: false, code: -1, action: "install_apk", via: "none", requestId: reqId, message: "APK 侧载调用异常 (Fail-Closed)" };
+      hilog.error(0xD100, "AnCoBridge", "installApkAsync threw");
+      return { ok: false, code: -1, action: "install_apk", via: "none", requestId: reqId, message: "应用安装调用异常，请稍后重试" };
     }
   }
 
@@ -3093,8 +3552,8 @@ export class AnCoBridge {
           identityConflict,
           apps: [],
           error: p
-            ? safeStr(p.error, safeStr(p.err, "读取已安装 Android 应用列表失败"))
-            : "应用列表返回无效 JSON"
+            ? safeStr(p.error, safeStr(p.err, "读取已安装应用列表失败"))
+            : "未能读取应用列表，请稍后重试"
         };
       }
       return {
@@ -3149,9 +3608,10 @@ export class AnCoBridge {
           message: p ? (safeStr(p.error, "") || safeStr(p.message, "卸载 Android 应用被拒绝")) : "卸载代理返回无效响应"
         };
       }
-      return { ok: false, code: -38, action: "uninstall", via: "none", message: "原生 APK 卸载接口不可用 (Fail-Closed)" };
+      return { ok: false, code: -38, action: "uninstall", via: "none", message: "应用卸载服务暂不可用，请稍后重试" };
     } catch (_e) {
-      return { ok: false, code: -1, action: "uninstall", via: "none", message: "APK 卸载调用异常 (Fail-Closed)" };
+      hilog.error(0xD100, "AnCoBridge", "uninstallApkAsync threw");
+      return { ok: false, code: -1, action: "uninstall", via: "none", message: "应用卸载调用异常，请稍后重试" };
     }
   }
 }

@@ -400,3 +400,113 @@ int djbc_consume_oneshot(const char *misc_path, djbc_block_t *out_cmd) {
     if (out_cmd) *out_cmd = parsed;
     return 1;
 }
+
+int djbc_resolve_boot_slot_strict(const char *bootconfig_path,
+                                  const char *cmdline_path,
+                                  char out_slot[4]) {
+    if (!out_slot) return -1;
+    memset(out_slot, 0, 4U);
+
+    const char *bc_p = (bootconfig_path && bootconfig_path[0]) ? bootconfig_path : "/proc/bootconfig";
+    const char *cl_p = (cmdline_path && cmdline_path[0]) ? cmdline_path : "/proc/cmdline";
+
+    char bc_buf[8192];
+    char cl_buf[4096];
+    char bc_slot[4] = {0};
+    char cl_slot[4] = {0};
+
+    int hbc = (djbc_read_proc_text(bc_p, bc_buf, sizeof(bc_buf)) == 0)
+                  ? djbc_parse_proc_slot(bc_buf, bc_slot)
+                  : 0;
+    int hcl = (djbc_read_proc_text(cl_p, cl_buf, sizeof(cl_buf)) == 0)
+                  ? djbc_parse_proc_slot(cl_buf, cl_slot)
+                  : 0;
+
+    if (hbc < 0 || hcl < 0) return -2;
+    if (hbc == 1 && hcl == 1) {
+        if (strcmp(bc_slot, cl_slot) != 0) return -3;
+        memcpy(out_slot, bc_slot, 4U);
+        return 0;
+    }
+    if (hbc == 1) {
+        memcpy(out_slot, bc_slot, 4U);
+        return 0;
+    }
+    if (hcl == 1) {
+        memcpy(out_slot, cl_slot, 4U);
+        return 0;
+    }
+    return -4;
+}
+
+int dijun_bcab_mark_successful(const char *misc_path,
+                               const char *slot_suffix,
+                               bool *out_wrote) {
+    if (out_wrote) *out_wrote = false;
+    if (!slot_suffix ||
+        (strcmp(slot_suffix, "_a") != 0 && strcmp(slot_suffix, "_b") != 0)) {
+        return -1;
+    }
+
+    const char *path = (misc_path && misc_path[0]) ? misc_path : DJBC_MISC_DEFAULT_PATH;
+    /* Do NOT pass O_NOFOLLOW: /dev/block/by-name/misc is a symlink to the block node. */
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return -2;
+
+    uint8_t raw[DJBC_BCAB_SIZE];
+    if (pread_exact(fd, raw, sizeof(raw), (off_t)DJBC_BCAB_OFFSET) != 0) {
+        close(fd);
+        return -3;
+    }
+    if (get_le32(raw + 4U) != DJBC_BCAB_MAGIC_LE) {
+        close(fd);
+        return -4;
+    }
+    if (raw[8] != DJBC_BCAB_VERSION_V1) {
+        close(fd);
+        return -5;
+    }
+    if (raw[9] != DJBC_BCAB_NB_SLOT) {
+        close(fd);
+        return -6;
+    }
+    if (djbc_crc32_ieee(raw, 28U) != get_le32(raw + 28U)) {
+        close(fd);
+        return -7;
+    }
+    if (raw[0] != '_' || (raw[1] != 'a' && raw[1] != 'b') || raw[2] != '\0') {
+        close(fd);
+        return -8;
+    }
+    if (raw[0] != (uint8_t)slot_suffix[0] || raw[1] != (uint8_t)slot_suffix[1]) {
+        close(fd);
+        return -9;
+    }
+
+    size_t slot_idx = (slot_suffix[1] == 'b') ? 1U : 0U;
+    uint8_t cur = raw[DJBC_BCAB_SLOT_INFO_OFF + slot_idx];
+    if ((cur & DJBC_BCAB_MARK_OK_MASK) == DJBC_BCAB_MARK_OK_MASK) {
+        close(fd);
+        return 0;
+    }
+
+    raw[DJBC_BCAB_SLOT_INFO_OFF + slot_idx] = (uint8_t)(cur | DJBC_BCAB_MARK_OK_MASK);
+    uint32_t new_crc = djbc_crc32_ieee(raw, 28U);
+    put_le32(raw + 28U, new_crc);
+
+    if (pwrite_exact(fd, raw, sizeof(raw), (off_t)DJBC_BCAB_OFFSET) != 0 || fsync(fd) != 0) {
+        close(fd);
+        return -10;
+    }
+
+    uint8_t readback[DJBC_BCAB_SIZE];
+    if (pread_exact(fd, readback, sizeof(readback), (off_t)DJBC_BCAB_OFFSET) != 0 ||
+        memcmp(readback, raw, sizeof(raw)) != 0) {
+        close(fd);
+        return -11;
+    }
+
+    close(fd);
+    if (out_wrote) *out_wrote = true;
+    return 0;
+}

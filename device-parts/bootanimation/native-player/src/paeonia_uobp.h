@@ -23,9 +23,13 @@ typedef struct {
     uint32_t blob_len;
 } paeonia_uobp_frame_t;
 
+#define PAEONIA_UOBP_MAX_FILE_BYTES    (256u * 1024u * 1024u)
+#define PAEONIA_UOBP_MAX_SCRATCH_BYTES (48u * 1024u * 1024u)
+
 typedef struct {
     uint8_t *file_buf;
     size_t   file_len;
+    int      is_mmap;
 
     uint16_t canvas_w;
     uint16_t canvas_h;

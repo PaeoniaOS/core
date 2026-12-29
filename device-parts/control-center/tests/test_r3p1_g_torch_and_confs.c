@@ -345,11 +345,11 @@ static void run_suite(const char *base_dir) {
         CHECK(ctrl_bridge_set_group3_masked(0, 52, 46, 58, 60, 0, 0, 1, 0, g, CTRL_G3_FIELD_TORCH) == 0,
               "T2 set torch gear 1..5 ok");
         char want_cur[24];
-        snprintf(want_cur, sizeof(want_cur), "%u\n", kExpMa[g]);
+        snprintf(want_cur, sizeof(want_cur), "%u\n", kExpMa[g] / 2U);
         CHECK(read_str(p_pwr, buf, sizeof(buf)) == 0 && strcmp(buf, "1\n") == 0,
               "T2 xrisp_flash_power == 1");
         CHECK(read_str(p_cur, buf, sizeof(buf)) == 0 && strcmp(buf, want_cur) == 0,
-              "T2 xrisp_flash_torch_curr matches gear mA");
+              "T2 xrisp_flash_torch_curr matches per-channel gear mA");
         CHECK(read_str(p_en, buf, sizeof(buf)) == 0 && strcmp(buf, "1 1 2 1\n") == 0,
               "T2 xrisp_flash_torch_en == '1 1 2 1'");
         CHECK(read_str(p_thw, buf, sizeof(buf)) == 0 && strstr(buf, "hw_powered=1\n") != NULL,
@@ -366,8 +366,8 @@ static void run_suite(const char *base_dir) {
           "T2 switch 5 -> 2 ok");
     CHECK(read_str(p_pwr, buf, sizeof(buf)) == 0 && strcmp(buf, "K\n") == 0,
           "T2 power_cnt NOT double-incremented on gear-to-gear switch");
-    CHECK(read_str(p_cur, buf, sizeof(buf)) == 0 && strcmp(buf, "160\n") == 0,
-          "T2 torch_curr updated to 160mA");
+    CHECK(read_str(p_cur, buf, sizeof(buf)) == 0 && strcmp(buf, "80\n") == 0,
+          "T2 torch_curr updated to 80mA per channel (160mA total)");
 
     /* Turn off (gear=0): torch_en -> "1 0 2 0\n", power -> "0\n", torch_curr NEVER written "0\n"! */
     CHECK(ctrl_bridge_set_group3_masked(0, 52, 46, 58, 60, 0, 0, 1, 0, 0, CTRL_G3_FIELD_TORCH) == 0,
@@ -376,7 +376,7 @@ static void run_suite(const char *base_dir) {
           "T2 torch_en disabled ('1 0 2 0')");
     CHECK(read_str(p_pwr, buf, sizeof(buf)) == 0 && strcmp(buf, "0\n") == 0,
           "T2 xrisp_flash_power powered down ('0')");
-    CHECK(read_str(p_cur, buf, sizeof(buf)) == 0 && strcmp(buf, "160\n") == 0,
+    CHECK(read_str(p_cur, buf, sizeof(buf)) == 0 && strcmp(buf, "80\n") == 0,
           "T2 xrisp_flash_torch_curr NEVER written '0' (avoids kernel -EINVAL)");
     CHECK(read_str(p_thw, buf, sizeof(buf)) == 0 && strstr(buf, "hw_powered=0\n") != NULL,
           "T2 torch_hw.state records hw_powered=0");

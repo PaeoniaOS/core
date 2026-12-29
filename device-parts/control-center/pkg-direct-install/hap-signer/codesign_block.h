@@ -21,7 +21,7 @@
 #define CSB_HAP_INFO_MAGIC       0xc1b5cc66U
 #define CSB_NATIVE_LIB_MAGIC     0x0ed2e720U
 
-#define CSB_MAX_NATIVE_LIBS      512U
+#define CSB_MAX_NATIVE_LIBS      2048U
 
 /* Compute Linux fs-verity SHA-256 (4096B block) Merkle root and 44B formatted digest:
  * "FSVerity" (8B) || LE16(1) || LE16(32) || SHA256(fsverity_descriptor_256B).

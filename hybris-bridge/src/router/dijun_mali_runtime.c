@@ -6,11 +6,13 @@
 #include "dijun_mali_trace.h"
 #include "dijun_tcb.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 extern void *dijun_bionic_bridge_resolve_unified(const char *name, void *user);
@@ -18,6 +20,113 @@ extern void *dijun_bionic_bridge_resolve_unified(const char *name, void *user);
 static pthread_mutex_t g_rt_lock = PTHREAD_MUTEX_INITIALIZER;
 static dijun_mali_runtime_t g_mali_rt;
 static int g_rt_refcount = 0;
+
+typedef int (*dijun_mali_dev_probe_internal_fn)(const char *path, uint32_t *out_mode, int *out_rw_errno);
+
+static int default_mali_dev_probe(const char *path, uint32_t *out_mode, int *out_rw_errno) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (out_mode) *out_mode = 0U;
+        if (out_rw_errno) *out_rw_errno = errno ? errno : ENOENT;
+        return -1;
+    }
+    if (out_mode) *out_mode = (uint32_t)st.st_mode;
+    if (!S_ISCHR(st.st_mode)) {
+        if (out_rw_errno) *out_rw_errno = ENODEV;
+        return -1;
+    }
+    if (access(path, R_OK | W_OK) != 0) {
+        if (out_rw_errno) *out_rw_errno = errno ? errno : EACCES;
+        return -1;
+    }
+    if (out_rw_errno) *out_rw_errno = 0;
+    return 0;
+}
+
+static int dijun_mali_devnode_check_impl(const char *dev_dir,
+                                         dijun_mali_dev_probe_internal_fn probe,
+                                         char *err_buf,
+                                         size_t err_cap) {
+    if (!dev_dir || !dev_dir[0] || !probe) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "mali_devnode_unavailable:invalid_dir");
+        }
+        return -1;
+    }
+    int best_err = ENOENT;
+    for (unsigned i = 0U; i < 10U; ++i) {
+        char path[512];
+        int n = snprintf(path, sizeof(path), "%s/mali%u", dev_dir, i);
+        if (n <= 0 || (size_t)n >= sizeof(path)) {
+            best_err = ENAMETOOLONG;
+            continue;
+        }
+        uint32_t mode = 0U;
+        int rw_err = ENOENT;
+        if (probe(path, &mode, &rw_err) == 0 && S_ISCHR(mode)) {
+            return 0;
+        }
+        if (rw_err != 0 && rw_err != ENOENT && best_err == ENOENT) {
+            best_err = rw_err;
+        }
+    }
+    if (err_buf && err_cap) {
+        snprintf(err_buf, err_cap, "mali_devnode_unavailable:%s/mali0..9 errno=%d",
+                 dev_dir, best_err);
+    }
+    return -1;
+}
+
+#if !defined(__aarch64__)
+static pthread_mutex_t g_dev_policy_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_dev_policy_enforce = 0;
+static char g_dev_policy_dir[256] = "/dev";
+static dijun_mali_dev_probe_fn g_dev_policy_probe = NULL;
+
+void dijun_mali_test_set_devnode_policy(int enforce,
+                                        const char *opt_dev_dir,
+                                        dijun_mali_dev_probe_fn opt_probe) {
+    pthread_mutex_lock(&g_dev_policy_lock);
+    g_dev_policy_enforce = enforce ? 1 : 0;
+    if (opt_dev_dir && opt_dev_dir[0]) {
+        snprintf(g_dev_policy_dir, sizeof(g_dev_policy_dir), "%s", opt_dev_dir);
+    } else {
+        snprintf(g_dev_policy_dir, sizeof(g_dev_policy_dir), "/dev");
+    }
+    g_dev_policy_probe = opt_probe;
+    pthread_mutex_unlock(&g_dev_policy_lock);
+}
+#endif
+
+int dijun_mali_devnode_preflight(char *err_buf, size_t err_cap) {
+#if defined(__aarch64__)
+    /* Production ARM64: strictly verify /dev/mali0..9 chrdev R/W accessibility with zero env bypass. */
+    return dijun_mali_devnode_check_impl("/dev", default_mali_dev_probe, err_buf, err_cap);
+#else
+    int enforce = 0;
+    char dev_dir[256];
+    dijun_mali_dev_probe_fn probe = NULL;
+    pthread_mutex_lock(&g_dev_policy_lock);
+    enforce = g_dev_policy_enforce;
+    snprintf(dev_dir, sizeof(dev_dir), "%s", g_dev_policy_dir);
+    probe = g_dev_policy_probe;
+    pthread_mutex_unlock(&g_dev_policy_lock);
+
+    if (!enforce) {
+        const char *env_dir = getenv("DIJUN_MALI_TEST_DEV_DIR");
+        if (env_dir && env_dir[0]) {
+            enforce = 1;
+            snprintf(dev_dir, sizeof(dev_dir), "%s", env_dir);
+        }
+    }
+    if (!enforce) {
+        return 0;
+    }
+    return dijun_mali_devnode_check_impl(dev_dir,
+                                         probe ? probe : default_mali_dev_probe,
+                                         err_buf, err_cap);
+#endif
+}
 
 /* Verify candidate DSO in shared /vendor/lib64 root is genuinely an Android Bionic ELF
  * (.note.android.ident "Android" or DT_NEEDED "libc.so") so an OHOS musl libc++.so / libz.so
@@ -334,6 +443,19 @@ dijun_mali_runtime_t *dijun_mali_runtime_acquire(char *err_buf, size_t err_cap) 
         g_rt_refcount++;
         pthread_mutex_unlock(&g_rt_lock);
         return &g_mali_rt;
+    }
+
+    /* Fail-Closed /dev/mali0..9 preflight BEFORE mapping libGLES_mali.so:
+     * prevents OS4 libGLES_mali.so::0xf38a5c NULL-deref SIGSEGV when mali_kbase.ko
+     * is unloaded or /dev/mali0 is absent/inaccessible. */
+    char pre_err[256];
+    pre_err[0] = '\0';
+    if (dijun_mali_devnode_preflight(pre_err, sizeof(pre_err)) != 0) {
+        dijun_trace_logf("RUNTIME", -1, "Fail-Closed: %s", pre_err);
+        snprintf(g_mali_rt.last_err, sizeof(g_mali_rt.last_err), "%s", pre_err);
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", g_mali_rt.last_err);
+        pthread_mutex_unlock(&g_rt_lock);
+        return NULL;
     }
 
     /* Install lock-free kernel-level TPIDR_EL0 signal guards ABOVE OHOS MUSL-SIGCHAIN

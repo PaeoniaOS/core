@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Offline regression tests for preserve-/data UniOHOSDeviceServices.hap BMS helper script."""
+"""Offline regression tests for preserve-/data PaeoniaOSDeviceServices.hap BMS helper script."""
 from __future__ import annotations
 
 import os
@@ -12,7 +12,7 @@ from pathlib import Path
 
 SCRIPT_PATH = (
     Path(__file__).resolve().parent.parent
-    / "scripts/r4p10_bms_register_uniohos_device_services.sh"
+    / "scripts/r4p10_bms_register_paeoniaos_device_services.sh"
 )
 
 MOCK_BM_SCRIPT = """#!/usr/bin/env python3
@@ -51,8 +51,8 @@ if len(args) >= 3 and args[0] == "install" and args[1] == "-p":
     if not hap.is_file():
         print("error: hap not found", file=sys.stderr)
         sys.exit(1)
-    if "org.uniohos.device.services" not in pkgs:
-        pkgs.append("org.uniohos.device.services")
+    if "org.paeoniaos.device.services" not in pkgs:
+        pkgs.append("org.paeoniaos.device.services")
     state_file.write_text("\\n".join(pkgs) + "\\n")
     print("install bundle successfully.")
     sys.exit(0)
@@ -90,7 +90,7 @@ def main() -> int:
         mock_bm.chmod(stat.S_IRWXU)
         state_file = t / "bm_state.txt"
         dump_cnt_file = t / "bm_dump_cnt.txt"
-        hap_file = t / "UniOHOSDeviceServices.hap"
+        hap_file = t / "PaeoniaOSDeviceServices.hap"
         hap_file.write_bytes(b"PK\x03\x04dummy-hap")
         env = dict(os.environ)
         env["MOCK_BM_STATE"] = str(state_file)
@@ -105,7 +105,7 @@ def main() -> int:
         chk(r_dry.returncode == 0 and "BMS_REGISTER_DRYRUN_OK has_old=1 has_new=0" in r_dry.stdout,
             "dry-run reports legacy present and exits 0")
         chk("com.dijun.control" in state_file.read_text() and
-            "org.uniohos.device.services" not in state_file.read_text(),
+            "org.paeoniaos.device.services" not in state_file.read_text(),
             "dry-run leaves BMS state untouched")
 
         # 2. Fail-Closed when HAP is missing: MUST NOT uninstall legacy com.dijun.control!
@@ -157,17 +157,17 @@ def main() -> int:
         chk(r_pf.returncode != 0 and "BMS_REGISTER_FAIL reason=bm_dump_failed stage=post" in r_pf.stdout,
             "P1-05 post-verify bm dump -a failure fails closed with stage=post")
 
-        # 6. --apply cleanly removes com.dijun.control and registers org.uniohos.device.services
+        # 6. --apply cleanly removes com.dijun.control and registers org.paeoniaos.device.services
         state_file.write_text("com.ohos.systemui\ncom.dijun.control\n", encoding="utf-8")
         r_app = subprocess.run(
             ["sh", str(SCRIPT_PATH), "--apply", "--bm", str(mock_bm), "--hap", str(hap_file)],
             env=env, capture_output=True, text=True, check=False,
         )
-        chk(r_app.returncode == 0 and "BMS_REGISTER_OK bundle=org.uniohos.device.services legacy_cleared=1" in r_app.stdout,
-            "apply migrates com.dijun.control -> org.uniohos.device.services cleanly")
+        chk(r_app.returncode == 0 and "BMS_REGISTER_OK bundle=org.paeoniaos.device.services legacy_cleared=1" in r_app.stdout,
+            "apply migrates com.dijun.control -> org.paeoniaos.device.services cleanly")
         st_after = state_file.read_text()
-        chk("com.dijun.control" not in st_after and "org.uniohos.device.services" in st_after,
-            "post-apply state contains only org.uniohos.device.services")
+        chk("com.dijun.control" not in st_after and "org.paeoniaos.device.services" in st_after,
+            "post-apply state contains only org.paeoniaos.device.services")
 
         # 7. --verify-only passes and idempotent second --apply passes
         r_ver = subprocess.run(

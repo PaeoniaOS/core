@@ -19,6 +19,7 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -41,7 +42,7 @@
 #define SKIP_LOG_MAX_ENTRIES       128U
 #define FREE_SPACE_MARGIN_BYTES    (4ULL * 1024ULL * 1024ULL)
 
-/* Forbidden private/calibration path components (defense-in-depth over allowlist) */
+/* Forbidden private/calibration/secret path components (defense-in-depth over allowlist) */
 static const char *const kForbiddenComponents[] = {
     "sms", "mms", "contacts", "calllog", "call_log", "photos",
     "DCIM", "Pictures", "Camera", "Movies", "Music", "media_library",
@@ -49,12 +50,37 @@ static const char *const kForbiddenComponents[] = {
     "credentials", "accounts", "nvdata", "nvcfg", "nvram",
     "persist", "protect_f", "protect_s", "proinfo", "modem_nv",
     "calib_raw", "calibration", "frp", "tee_rpmb", "log_agent_state",
-    "DijunLogs"
+    "DijunLogs",
+    "fingerprint", "fpdump", "goodix", "goodix_persist_rw",
+    "vendor_de_0_fpdata", "mitee", "sec_bridge", "dijun_mitee_pay",
+    "agps_supl", "radio", "misc", "local_nlp_cache.json",
+    "loc_ap_cache.json", "loc_anon_ids.json", "wifi_scan.txt", "cell_info.txt",
+    "recovery_pin.hash", "token", "tokens"
+};
+
+/* Case-insensitive forbidden filename/directory substrings (hard denylist) */
+static const char *const kForbiddenSubstrings[] = {
+    "location_keys",
+    "location_key",
+    "secret",
+    "keystore",
+    "private_key",
+    "privatekey",
+    "privkey",
+    "credential",
+    "recovery_pin",
+    "eeprom",
+    "local_nlp_cache",
+    "loc_ap_cache",
+    "loc_anon_ids",
+    "wifi_scan",
+    "cell_info"
 };
 
 static const char *const kExcludedNoticeZh =
     "严禁并已排除采集: 短信、联系人、相册、媒体库、三方应用私有数据(el2/el3/el4)、"
-    "密钥与凭据库(HUKS/keystore)、原始校准分区(nvdata/nvcfg/persist/protect_f/protect_s/proinfo/frp/rpmb)";
+    "定位与云端密钥(location_keys*/secret/keystore/*.key/*.pem)、指纹与安全芯片私有数据、"
+    "原始校准分区(nvdata/nvcfg/persist/protect_f/protect_s/proinfo/frp/rpmb)";
 
 static int64_t get_mono_sec(const dijun_collector_cfg_t *cfg) {
     if (cfg && cfg->mono_sec_fn) return cfg->mono_sec_fn(cfg->clock_ctx);
@@ -85,6 +111,43 @@ static int ends_with_ci(const char *s, const char *suf) {
     return ascii_ci_eq(s + sl - fl, suf);
 }
 
+static int starts_with_ci(const char *s, const char *pfx) {
+    while (*pfx) {
+        if (!*s) return 0;
+        int ca = (*s >= 'A' && *s <= 'Z') ? (*s + 32) : *s;
+        int cb = (*pfx >= 'A' && *pfx <= 'Z') ? (*pfx + 32) : *pfx;
+        if (ca != cb) return 0;
+        s++;
+        pfx++;
+    }
+    return 1;
+}
+
+static int contains_ci(const char *hay, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0U) return 1;
+    size_t hlen = strlen(hay);
+    if (hlen < nlen) return 0;
+    for (size_t i = 0U; i + nlen <= hlen; ++i) {
+        size_t j = 0U;
+        for (; j < nlen; ++j) {
+            int ca = (hay[i + j] >= 'A' && hay[i + j] <= 'Z') ? (hay[i + j] + 32) : hay[i + j];
+            int cb = (needle[j] >= 'A' && needle[j] <= 'Z') ? (needle[j] + 32) : needle[j];
+            if (ca != cb) break;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static int is_faultlogger_crash_name(const char *name) {
+    return starts_with_ci(name, "cppcrash-") ||
+           starts_with_ci(name, "appfreeze-") ||
+           starts_with_ci(name, "jscrash-") ||
+           starts_with_ci(name, "syswarning-") ||
+           starts_with_ci(name, "rustpanic-");
+}
+
 static int is_forbidden_component(const char *name) {
     if (!name || !name[0]) return 1;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 1;
@@ -92,17 +155,29 @@ static int is_forbidden_component(const char *name) {
     for (size_t i = 0U; i < sizeof(kForbiddenComponents) / sizeof(kForbiddenComponents[0]); ++i) {
         if (ascii_ci_eq(name, kForbiddenComponents[i])) return 1;
     }
+    for (size_t i = 0U; i < sizeof(kForbiddenSubstrings) / sizeof(kForbiddenSubstrings[0]); ++i) {
+        if (contains_ci(name, kForbiddenSubstrings[i])) return 1;
+    }
+    if (contains_ci(name, "token") && !is_faultlogger_crash_name(name)) {
+        return 1;
+    }
+    if (ends_with_ci(name, ".key") || ends_with_ci(name, ".pem") ||
+        ends_with_ci(name, ".p12") || ends_with_ci(name, ".pfx") ||
+        ends_with_ci(name, ".jks")) {
+        return 1;
+    }
     return 0;
 }
 
 static int is_allowed_diag_ext(const char *name, int allow_gz, int allow_no_ext) {
     if (!name || !name[0] || name[0] == '.') return 0;
-    /* Reject opaque binary/archive/database extensions explicitly */
+    /* Reject opaque binary/archive/database/credential extensions explicitly */
     static const char *const kDenyExts[] = {
         ".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm",
         ".zip", ".hap", ".hsp", ".apk", ".tar", ".xz", ".7z", ".rar",
         ".so", ".ko", ".a", ".o", ".img", ".erofs", ".bin", ".sec", ".ta",
-        ".key", ".pem", ".p12", ".jks", ".der", ".cer", ".crt",
+        ".key", ".pem", ".p12", ".pfx", ".jks", ".der", ".cer", ".crt",
+        ".data", ".backup", ".hash", ".dat",
         ".jpg", ".jpeg", ".png", ".webp", ".heic", ".mp4", ".mov", ".mp3", ".wav"
     };
     for (size_t i = 0U; i < sizeof(kDenyExts) / sizeof(kDenyExts[0]); ++i) {
@@ -171,10 +246,176 @@ const char *dijun_tier_to_str(dijun_log_tier_t tier) {
     }
 }
 
+int dijun_cat_from_str(const char *s, dijun_log_cat_t *out_cat) {
+    if (!out_cat) return -EINVAL;
+    if (!s) {
+        *out_cat = DIJUN_CAT_GENERAL;
+        return 0;
+    }
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    if (*s == '\0') {
+        *out_cat = DIJUN_CAT_GENERAL;
+        return 0;
+    }
+    char tmp[32];
+    size_t i = 0U;
+    while (s[i] && i < sizeof(tmp) - 1U &&
+           s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' &&
+           s[i] != ',' && s[i] != ';' && s[i] != '|') {
+        tmp[i] = (s[i] >= 'A' && s[i] <= 'Z') ? (char)(s[i] + 32) : s[i];
+        i++;
+    }
+    tmp[i] = '\0';
+    if (strcmp(tmp, "general") == 0) { *out_cat = DIJUN_CAT_GENERAL; return 0; }
+    if (strcmp(tmp, "camera") == 0)  { *out_cat = DIJUN_CAT_CAMERA;  return 0; }
+    if (strcmp(tmp, "display") == 0) { *out_cat = DIJUN_CAT_DISPLAY; return 0; }
+    if (strcmp(tmp, "audio") == 0)   { *out_cat = DIJUN_CAT_AUDIO;   return 0; }
+    if (strcmp(tmp, "gnss") == 0)    { *out_cat = DIJUN_CAT_GNSS;    return 0; }
+    if (strcmp(tmp, "network") == 0) { *out_cat = DIJUN_CAT_NETWORK; return 0; }
+    if (strcmp(tmp, "battery") == 0) { *out_cat = DIJUN_CAT_BATTERY; return 0; }
+    if (strcmp(tmp, "crash") == 0)   { *out_cat = DIJUN_CAT_CRASH;   return 0; }
+    if (strcmp(tmp, "anco") == 0)    { *out_cat = DIJUN_CAT_ANCO;    return 0; }
+    return -EINVAL;
+}
+
+const char *dijun_cat_to_str(dijun_log_cat_t cat) {
+    switch (cat) {
+    case DIJUN_CAT_GENERAL: return "general";
+    case DIJUN_CAT_CAMERA:  return "camera";
+    case DIJUN_CAT_DISPLAY: return "display";
+    case DIJUN_CAT_AUDIO:   return "audio";
+    case DIJUN_CAT_GNSS:    return "gnss";
+    case DIJUN_CAT_NETWORK: return "network";
+    case DIJUN_CAT_BATTERY: return "battery";
+    case DIJUN_CAT_CRASH:   return "crash";
+    case DIJUN_CAT_ANCO:    return "anco";
+    default:                return "general";
+    }
+}
+
+/* Extract a simple quoted JSON string value for key (e.g. "tier":"minimal") */
+static int extract_json_str_field(const char *json, const char *key, char *out, size_t cap) {
+    if (!json || !key || !out || cap < 2U) return 0;
+    out[0] = '\0';
+    char pat[64];
+    int pn = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (pn <= 0 || (size_t)pn >= sizeof(pat)) return 0;
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p += (size_t)pn;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return 0;
+    p++;
+    size_t oi = 0U;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1] != '\0') p++;
+        if (oi + 1U >= cap) return 0;
+        out[oi++] = *p++;
+    }
+    if (*p != '"') return 0;
+    out[oi] = '\0';
+    return 1;
+}
+
+int dijun_parse_tier_and_category(const char *payload,
+                                  dijun_log_tier_t *out_tier,
+                                  dijun_log_cat_t *out_cat) {
+    if (!payload || !out_tier || !out_cat) return -EINVAL;
+    *out_cat = DIJUN_CAT_GENERAL;
+    while (*payload == ' ' || *payload == '\t' || *payload == '\r' || *payload == '\n') payload++;
+    if (*payload == '\0') return -EINVAL;
+
+    if (*payload == '{') {
+        char tbuf[32] = "", cbuf[32] = "";
+        if (!extract_json_str_field(payload, "tier", tbuf, sizeof(tbuf))) return -EINVAL;
+        if (dijun_tier_from_str(tbuf, out_tier) != 0) return -EINVAL;
+        if (extract_json_str_field(payload, "category", cbuf, sizeof(cbuf)) && cbuf[0]) {
+            if (dijun_cat_from_str(cbuf, out_cat) != 0) return -EINVAL;
+        }
+        return 0;
+    }
+
+    /* Plain backward-compatible form: "<tier>" or "<tier> <category>" or "tier=<t> category=<c>" */
+    char copy[160];
+    snprintf(copy, sizeof(copy), "%s", payload);
+    char *toks[4] = { NULL, NULL, NULL, NULL };
+    int ntok = 0;
+    char *p = copy;
+    while (*p && ntok < 4) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ||
+               *p == ',' || *p == ';' || *p == '|') {
+            p++;
+        }
+        if (!*p) break;
+        toks[ntok++] = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' &&
+               *p != ',' && *p != ';' && *p != '|') {
+            p++;
+        }
+        if (*p) *p++ = '\0';
+    }
+    if (ntok == 0) return -EINVAL;
+
+    int got_tier = 0;
+    for (int i = 0; i < ntok; ++i) {
+        if (starts_with_ci(toks[i], "tier=")) {
+            if (dijun_tier_from_str(toks[i] + 5, out_tier) != 0) return -EINVAL;
+            got_tier = 1;
+        } else if (starts_with_ci(toks[i], "category=")) {
+            if (dijun_cat_from_str(toks[i] + 9, out_cat) != 0) return -EINVAL;
+        } else if (starts_with_ci(toks[i], "cat=")) {
+            if (dijun_cat_from_str(toks[i] + 4, out_cat) != 0) return -EINVAL;
+        } else if (!got_tier) {
+            if (dijun_tier_from_str(toks[i], out_tier) != 0) return -EINVAL;
+            got_tier = 1;
+        } else {
+            if (dijun_cat_from_str(toks[i], out_cat) != 0) return -EINVAL;
+        }
+    }
+    return got_tier ? 0 : -EINVAL;
+}
+
+int dijun_parse_record_category(const char *payload, dijun_log_cat_t *out_cat) {
+    if (!out_cat) return -EINVAL;
+    *out_cat = DIJUN_CAT_GENERAL;
+    if (!payload) return 0;
+    while (*payload == ' ' || *payload == '\t' || *payload == '\r' || *payload == '\n') payload++;
+    if (*payload == '\0') return 0;
+    if (*payload == '{') {
+        char cbuf[32] = "";
+        if (extract_json_str_field(payload, "category", cbuf, sizeof(cbuf)) && cbuf[0]) {
+            return dijun_cat_from_str(cbuf, out_cat);
+        }
+        return 0;
+    }
+    if (starts_with_ci(payload, "category=")) {
+        return dijun_cat_from_str(payload + 9, out_cat);
+    }
+    if (starts_with_ci(payload, "cat=")) {
+        return dijun_cat_from_str(payload + 4, out_cat);
+    }
+    return dijun_cat_from_str(payload, out_cat);
+}
+
+/* Allow the isolated sidecar camera diagnostics directory prefix ONLY for
+ * explicit allowlisted text log subdirs (never user DCIM/Pictures/Camera). */
+static int is_allowed_sidecar_cam_dir_prefix(const char *rel_path, size_t prefix_len) {
+    static const char kAllow[] = "data/dijun-sidecar/data_vendor/camera";
+    return (prefix_len == sizeof(kAllow) - 1U &&
+            strncmp(rel_path, kAllow, prefix_len) == 0);
+}
+
 /* Open a directory relative to root_fd component by component with O_NOFOLLOW.
+ * Intermediate segments ALWAYS use O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC so SELinux
+ * dir:search suffices without dir:open/read; the final leaf uses O_RDONLY ONLY when
+ * leaf_open_ro != 0 (for fdopendir/readdir callers).
  * Returns fd >= 0 on success, -ELOOP on symlink, -EACCES on forbidden/traversal, -ENOENT if absent. */
-static int open_dir_nofollow_rel(int root_fd, const char *rel_path,
-                                 int check_forbidden, int *sym_hits, int *deny_hits) {
+static int open_dir_nofollow_rel_ex(int root_fd, const char *rel_path,
+                                    int check_forbidden, int *sym_hits, int *deny_hits,
+                                    int leaf_open_ro) {
     if (root_fd < 0 || !rel_path) return -EINVAL;
     while (*rel_path == '/') rel_path++;
     if (*rel_path == '\0') {
@@ -191,6 +432,9 @@ static int open_dir_nofollow_rel(int root_fd, const char *rel_path,
         if (*p == '\0') break;
         const char *sl = strchr(p, '/');
         size_t clen = sl ? (size_t)(sl - p) : strlen(p);
+        const char *rest = sl ? sl : (p + clen);
+        while (*rest == '/') rest++;
+        int is_leaf = (*rest == '\0');
         if (clen == 0U || clen >= 128U) {
             close(cur);
             return -EINVAL;
@@ -204,12 +448,17 @@ static int open_dir_nofollow_rel(int root_fd, const char *rel_path,
             if (deny_hits) (*deny_hits)++;
             return -EACCES;
         }
-        if (check_forbidden && is_forbidden_component(comp)) {
+        size_t up_to_end = (size_t)((p + clen) - rel_path);
+        if (check_forbidden && is_forbidden_component(comp) &&
+            !is_allowed_sidecar_cam_dir_prefix(rel_path, up_to_end)) {
             close(cur);
             if (deny_hits) (*deny_hits)++;
             return -EACCES;
         }
-        int next = openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int seg_flags = (is_leaf && leaf_open_ro)
+                            ? (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                            : (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int next = openat(cur, comp, seg_flags);
         if (next < 0) {
             int e = errno;
             if (e == ELOOP || e == ENOTDIR) {
@@ -225,9 +474,14 @@ static int open_dir_nofollow_rel(int root_fd, const char *rel_path,
         }
         close(cur);
         cur = next;
-        p = sl ? (sl + 1) : (p + clen);
+        p = rest;
     }
     return cur;
+}
+
+static int open_dir_nofollow_rel(int root_fd, const char *rel_path,
+                                 int check_forbidden, int *sym_hits, int *deny_hits) {
+    return open_dir_nofollow_rel_ex(root_fd, rel_path, check_forbidden, sym_hits, deny_hits, 1);
 }
 
 /* Open a regular file relative to root_fd with strict O_NOFOLLOW at every segment. */
@@ -245,7 +499,7 @@ static int open_reg_nofollow_rel(int root_fd, const char *rel_path,
         char dirp[384];
         memcpy(dirp, rel_path, dlen);
         dirp[dlen] = '\0';
-        dfd = open_dir_nofollow_rel(root_fd, dirp, check_forbidden, sym_hits, deny_hits);
+        dfd = open_dir_nofollow_rel_ex(root_fd, dirp, check_forbidden, sym_hits, deny_hits, 0);
         if (dfd < 0) return dfd;
         base = last_sl + 1;
     } else {
@@ -282,21 +536,25 @@ static int open_reg_nofollow_rel(int root_fd, const char *rel_path,
 }
 
 /* Open a safe absolute directory without following symlinks in the tail components.
- * For host tests where fs_root/out_dir itself sits inside a caller-chosen temp dir,
- * we open the verified root directly and enforce O_NOFOLLOW on all relative children. */
+ * Uses O_PATH|O_DIRECTORY|O_CLOEXEC so SELinux Enforcing requires zero dir:read on '/'. */
 static int open_fs_root(const dijun_collector_cfg_t *cfg) {
     const char *root = (cfg && cfg->fs_root[0]) ? cfg->fs_root : "/";
-    int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
     return (fd >= 0) ? fd : -errno;
 }
 
 /* Walk an absolute directory path component-by-component with O_NOFOLLOW from '/'.
+ * Uses O_PATH|O_DIRECTORY|O_CLOEXEC for '/' and ALL intermediate segments to avoid
+ * rootfs/ancestor dir:read AVCs under SELinux Enforcing=1; opens the final leaf with
+ * O_RDONLY ONLY when leaf_open_ro != 0 (for fdopendir).
  * Refuses ANY symlink in intermediate OR leaf components (-ELOOP) and any '..' (-EACCES). */
-static int open_or_create_leaf_dir(const char *abs_dir, int create_leaf, mode_t leaf_mode) {
+static int open_or_create_leaf_dir_ex(const char *abs_dir, int create_leaf,
+                                      mode_t leaf_mode, int leaf_open_ro,
+                                      int allow_create_download) {
     if (!abs_dir || abs_dir[0] != '/') return -EINVAL;
     if (strstr(abs_dir, "/../") != NULL || ends_with_ci(abs_dir, "/..")) return -EACCES;
 
-    int cur = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int cur = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (cur < 0) return -errno;
 
     const char *p = abs_dir;
@@ -321,8 +579,23 @@ static int open_or_create_leaf_dir(const char *abs_dir, int create_leaf, mode_t 
             close(cur);
             return -EACCES;
         }
+        int is_download_parent = 0;
+        if (!is_leaf && create_leaf && allow_create_download && strcmp(comp, "Download") == 0) {
+            /* Controlled single-layer parent creation: allow mkdirat("Download") ONLY when
+             * immediately above the leaf "DijunLogs" directory (never arbitrary mkdir -p). */
+            const char *nsl = strchr(rest, '/');
+            size_t nlen = nsl ? (size_t)(nsl - rest) : strlen(rest);
+            const char *nrest = nsl ? nsl : (rest + nlen);
+            while (*nrest == '/') nrest++;
+            if (*nrest == '\0' && nlen == 9U && memcmp(rest, "DijunLogs", 9U) == 0) {
+                is_download_parent = 1;
+            }
+        }
 
-        int next = openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int seg_flags = (is_leaf && leaf_open_ro)
+                            ? (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                            : (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int next = openat(cur, comp, seg_flags);
         if (next < 0) {
             int oe = errno;
             if (oe == ELOOP || oe == ENOTDIR) {
@@ -332,17 +605,26 @@ static int open_or_create_leaf_dir(const char *abs_dir, int create_leaf, mode_t 
                     return -ELOOP;
                 }
             }
-            if (is_leaf && create_leaf && oe == ENOENT) {
-                if (mkdirat(cur, comp, leaf_mode) != 0 && errno != EEXIST) {
+            if ((is_leaf || is_download_parent) && create_leaf && oe == ENOENT) {
+                mode_t mk_mode = is_download_parent ? 0775 : leaf_mode;
+                if (mkdirat(cur, comp, mk_mode) != 0 && errno != EEXIST) {
                     int me = errno;
                     close(cur);
                     return -me;
                 }
-                next = openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                next = openat(cur, comp, seg_flags);
                 if (next < 0) {
                     int e2 = errno;
+                    if (e2 == ELOOP || e2 == ENOTDIR) {
+                        struct stat lst;
+                        if (e2 == ELOOP ||
+                            (fstatat(cur, comp, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode))) {
+                            close(cur);
+                            return -ELOOP;
+                        }
+                    }
                     close(cur);
-                    return (e2 == ENOTDIR) ? -ELOOP : -e2;
+                    return -e2;
                 }
             } else {
                 close(cur);
@@ -356,35 +638,467 @@ static int open_or_create_leaf_dir(const char *abs_dir, int create_leaf, mode_t 
     return cur;
 }
 
-int dijun_collector_resolve_out_dir(const dijun_collector_cfg_t *cfg,
-                                    char *out_path, size_t out_cap,
-                                    int create_leaf) {
-    if (!out_path || out_cap < 16U) return -EINVAL;
+static int open_or_create_leaf_dir(const char *abs_dir, int create_leaf, mode_t leaf_mode) {
+    return open_or_create_leaf_dir_ex(abs_dir, create_leaf, leaf_mode, 0, create_leaf);
+}
+
+static int probe_existing_download_ancestor(const char *abs_dir, int allow_grandparent) {
+    const char *sl = strrchr(abs_dir, '/');
+    if (!sl || sl == abs_dir) return -ENOENT;
+    char par[384];
+    size_t pl = (size_t)(sl - abs_dir);
+    if (pl >= sizeof(par)) return -ENAMETOOLONG;
+    memcpy(par, abs_dir, pl);
+    par[pl] = '\0';
+    int pfd = open_or_create_leaf_dir(par, 0, 0755);
+    if (pfd >= 0) {
+        close(pfd);
+        return 0;
+    }
+    if (pfd != -ENOENT || !allow_grandparent || strcmp(sl + 1, "DijunLogs") != 0) {
+        return pfd;
+    }
+    const char *psl = strrchr(par, '/');
+    if (!psl || psl == par || strcmp(psl + 1, "Download") != 0) {
+        return -ENOENT;
+    }
+    char gpar[384];
+    size_t gpl = (size_t)(psl - par);
+    if (gpl >= sizeof(gpar)) return -ENAMETOOLONG;
+    memcpy(gpar, par, gpl);
+    gpar[gpl] = '\0';
+    int gfd = open_or_create_leaf_dir(gpar, 0, 0755);
+    if (gfd >= 0) {
+        close(gfd);
+        return 0;
+    }
+    return gfd;
+}
+
+static int is_fatal_out_dir_err(int err) {
+    return err == EACCES || err == EPERM || err == EROFS ||
+           err == ENOSPC || err == EDQUOT || err == ELOOP ||
+           err == ENOTDIR;
+}
+
+static int is_fatal_open_ancestor_err(int err) {
+    return err == EACCES || err == EPERM || err == EROFS ||
+           err == ENOSPC || err == EDQUOT || err == ENOTDIR;
+}
+
+static void record_out_dir_diag(dijun_out_dir_diag_t *diag, int pass,
+                                int cand_idx, const char *stage,
+                                int err_no, int stat_fd) {
+    if (!diag) return;
+    memset(diag, 0, sizeof(*diag));
+    diag->pass = pass;
+    diag->cand_idx = cand_idx;
+    diag->err_no = (err_no < 0) ? -err_no : err_no;
+    snprintf(diag->stage, sizeof(diag->stage), "%s", stage ? stage : "unknown");
+    if (stat_fd >= 0) {
+        struct stat st;
+        if (fstat(stat_fd, &st) == 0) {
+            diag->has_fstat = 1;
+            diag->mode = (uint32_t)(st.st_mode & 07777U);
+            diag->uid = (uint32_t)st.st_uid;
+            diag->gid = (uint32_t)st.st_gid;
+        }
+    }
+}
+
+int dijun_format_out_dir_diag(const dijun_out_dir_diag_t *diag,
+                              char *out, size_t cap) {
+    if (!diag || !out || cap < 8U) return -EINVAL;
+    out[0] = '\0';
+    int n;
+    if (diag->has_fstat) {
+        n = snprintf(out, cap,
+                     "pass=%d cand=%d stage=%s errno=%d mode=%04o uid=%u gid=%u",
+                     diag->pass, diag->cand_idx,
+                     diag->stage[0] ? diag->stage : "unknown",
+                     diag->err_no, (unsigned)diag->mode,
+                     (unsigned)diag->uid, (unsigned)diag->gid);
+    } else {
+        n = snprintf(out, cap,
+                     "pass=%d cand=%d stage=%s errno=%d",
+                     diag->pass, diag->cand_idx,
+                     diag->stage[0] ? diag->stage : "unknown",
+                     diag->err_no);
+    }
+    if (n < 0 || (size_t)n >= cap) return -ENOSPC;
+    return 0;
+}
+
+static void emit_out_dir_diag_stderr(const dijun_out_dir_diag_t *diag) {
+    if (!diag || diag->err_no == 0) return;
+    char buf[128];
+    if (dijun_format_out_dir_diag(diag, buf, sizeof(buf)) == 0) {
+        fprintf(stderr, "dijun_log_collector: resolve_out_dir failed: %s\n", buf);
+    }
+}
+
+static int probe_pass1_existing_download(const char *cand, int cand_idx,
+                                         int create_leaf,
+                                         int *download_opened,
+                                         dijun_out_dir_diag_t *diag) {
+    if (download_opened) *download_opened = 0;
+    const char *sl = strrchr(cand, '/');
+    if (!sl || sl == cand || strcmp(sl + 1, "DijunLogs") != 0) {
+        record_out_dir_diag(diag, 1, cand_idx, "bad_cand", EINVAL, -1);
+        return -EINVAL;
+    }
+    char par[384];
+    size_t pl = (size_t)(sl - cand);
+    if (pl >= sizeof(par)) {
+        record_out_dir_diag(diag, 1, cand_idx, "path_len", ENAMETOOLONG, -1);
+        return -ENAMETOOLONG;
+    }
+    memcpy(par, cand, pl);
+    par[pl] = '\0';
+
+    /* Step 1: open existing Download parent with O_PATH | O_DIRECTORY | O_NOFOLLOW.
+     * Absent paths (-ENOENT) or symlinked ancestor/parent (-ELOOP) skip to next candidate. */
+    int par_fd = open_or_create_leaf_dir_ex(par, 0, 0755, 0, 0);
+    if (par_fd < 0) {
+        record_out_dir_diag(diag, 1, cand_idx, "open_par", -par_fd, -1);
+        return par_fd;
+    }
+    if (download_opened) *download_opened = 1;
+
+    const char *leaf = sl + 1;
+    int leaf_fd = openat(par_fd, leaf, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (leaf_fd >= 0) {
+        int acc_rc = 0;
+        if (faccessat(leaf_fd, ".", W_OK | X_OK, 0) != 0) {
+            int ae = errno;
+            acc_rc = -ae;
+            record_out_dir_diag(diag, 1, cand_idx, "acc_leaf", ae, leaf_fd);
+        }
+        close(leaf_fd);
+        close(par_fd);
+        return acc_rc;
+    }
+
+    int oe = errno;
+    if (oe == ELOOP || oe == ENOTDIR) {
+        struct stat lst;
+        if (oe == ELOOP ||
+            (fstatat(par_fd, leaf, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode))) {
+            record_out_dir_diag(diag, 1, cand_idx, "open_leaf_sym", ELOOP, par_fd);
+            close(par_fd);
+            return -ELOOP;
+        }
+        record_out_dir_diag(diag, 1, cand_idx, "open_leaf", oe, par_fd);
+        close(par_fd);
+        return -oe;
+    }
+    if (oe != ENOENT) {
+        record_out_dir_diag(diag, 1, cand_idx, "open_leaf", oe, par_fd);
+        close(par_fd);
+        return -oe;
+    }
+
+    /* Leaf DijunLogs does not exist yet inside existing Download dir. */
+    if (!create_leaf) {
+        int acc_rc = 0;
+        if (faccessat(par_fd, ".", W_OK | X_OK, 0) != 0) {
+            int ae = errno;
+            acc_rc = -ae;
+            record_out_dir_diag(diag, 1, cand_idx, "acc_par", ae, par_fd);
+        }
+        close(par_fd);
+        return acc_rc;
+    }
+
+    if (mkdirat(par_fd, leaf, 0755) != 0 && errno != EEXIST) {
+        int me = errno;
+        record_out_dir_diag(diag, 1, cand_idx, "mkdir_leaf", me, par_fd);
+        close(par_fd);
+        return -me;
+    }
+    leaf_fd = openat(par_fd, leaf, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (leaf_fd < 0) {
+        int e2 = errno;
+        if (e2 == ELOOP || e2 == ENOTDIR) {
+            struct stat lst;
+            if (e2 == ELOOP ||
+                (fstatat(par_fd, leaf, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode))) {
+                record_out_dir_diag(diag, 1, cand_idx, "reopen_leaf_sym", ELOOP, par_fd);
+                close(par_fd);
+                return -ELOOP;
+            }
+        }
+        record_out_dir_diag(diag, 1, cand_idx, "reopen_leaf", e2, par_fd);
+        close(par_fd);
+        return -e2;
+    }
+    int acc_rc = 0;
+    if (faccessat(leaf_fd, ".", W_OK | X_OK, 0) != 0) {
+        int ae = errno;
+        acc_rc = -ae;
+        record_out_dir_diag(diag, 1, cand_idx, "acc_leaf", ae, leaf_fd);
+    }
+    close(leaf_fd);
+    close(par_fd);
+    return acc_rc;
+}
+
+static int probe_pass2_existing_grandparent(const char *cand, int cand_idx,
+                                            int create_leaf,
+                                            int *grandparent_opened,
+                                            dijun_out_dir_diag_t *diag) {
+    if (grandparent_opened) *grandparent_opened = 0;
+    const char *sl = strrchr(cand, '/');
+    if (!sl || sl == cand || strcmp(sl + 1, "DijunLogs") != 0) {
+        record_out_dir_diag(diag, 2, cand_idx, "bad_cand", EINVAL, -1);
+        return -EINVAL;
+    }
+    char par[384];
+    size_t pl = (size_t)(sl - cand);
+    if (pl >= sizeof(par)) {
+        record_out_dir_diag(diag, 2, cand_idx, "path_len", ENAMETOOLONG, -1);
+        return -ENAMETOOLONG;
+    }
+    memcpy(par, cand, pl);
+    par[pl] = '\0';
+
+    const char *psl = strrchr(par, '/');
+    if (!psl || psl == par || strcmp(psl + 1, "Download") != 0) {
+        record_out_dir_diag(diag, 2, cand_idx, "bad_par", ENOENT, -1);
+        return -ENOENT;
+    }
+    char gpar[384];
+    size_t gpl = (size_t)(psl - par);
+    if (gpl >= sizeof(gpar)) {
+        record_out_dir_diag(diag, 2, cand_idx, "path_len", ENAMETOOLONG, -1);
+        return -ENAMETOOLONG;
+    }
+    memcpy(gpar, par, gpl);
+    gpar[gpl] = '\0';
+
+    int gfd = open_or_create_leaf_dir_ex(gpar, 0, 0755, 0, 0);
+    if (gfd < 0) {
+        record_out_dir_diag(diag, 2, cand_idx, "open_gpar", -gfd, -1);
+        return gfd;
+    }
+    if (grandparent_opened) *grandparent_opened = 1;
+
+    /* Reject existing symlink or non-dir Download immediately; if Download already
+     * exists as a directory, re-verify Download/DijunLogs directly instead of treating
+     * a writable grandparent Docs as permission to bypass an unwritable Download. */
+    struct stat dl_st;
+    if (fstatat(gfd, "Download", &dl_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(dl_st.st_mode)) {
+            record_out_dir_diag(diag, 2, cand_idx, "dl_sym", ELOOP, gfd);
+            close(gfd);
+            return -ELOOP;
+        }
+        if (!S_ISDIR(dl_st.st_mode)) {
+            record_out_dir_diag(diag, 2, cand_idx, "dl_notdir", ENOTDIR, gfd);
+            close(gfd);
+            return -ENOTDIR;
+        }
+        int reprobe_opened = 0;
+        close(gfd);
+        return probe_pass1_existing_download(cand, cand_idx, create_leaf,
+                                             &reprobe_opened, diag);
+    } else if (errno != ENOENT) {
+        int se = errno;
+        record_out_dir_diag(diag, 2, cand_idx, "stat_dl", se, gfd);
+        close(gfd);
+        return -se;
+    }
+
+    if (!create_leaf) {
+        int acc_rc = 0;
+        if (faccessat(gfd, ".", W_OK | X_OK, 0) != 0) {
+            int ae = errno;
+            acc_rc = -ae;
+            record_out_dir_diag(diag, 2, cand_idx, "acc_gpar", ae, gfd);
+        }
+        close(gfd);
+        return acc_rc;
+    }
+
+    if (mkdirat(gfd, "Download", 0775) != 0 && errno != EEXIST) {
+        int me = errno;
+        record_out_dir_diag(diag, 2, cand_idx, "mkdir_dl", me, gfd);
+        close(gfd);
+        return -me;
+    }
+    int par_fd = openat(gfd, "Download", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (par_fd < 0) {
+        int oe = errno;
+        if (oe == ELOOP || oe == ENOTDIR) {
+            struct stat lst;
+            if (oe == ELOOP ||
+                (fstatat(gfd, "Download", &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode))) {
+                record_out_dir_diag(diag, 2, cand_idx, "open_dl_sym", ELOOP, gfd);
+                close(gfd);
+                return -ELOOP;
+            }
+        }
+        record_out_dir_diag(diag, 2, cand_idx, "open_dl", oe, gfd);
+        close(gfd);
+        return -oe;
+    }
+    close(gfd);
+
+    if (mkdirat(par_fd, "DijunLogs", 0755) != 0 && errno != EEXIST) {
+        int me = errno;
+        record_out_dir_diag(diag, 2, cand_idx, "mkdir_leaf", me, par_fd);
+        close(par_fd);
+        return -me;
+    }
+    int leaf_fd = openat(par_fd, "DijunLogs", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (leaf_fd < 0) {
+        int e2 = errno;
+        if (e2 == ELOOP || e2 == ENOTDIR) {
+            struct stat lst;
+            if (e2 == ELOOP ||
+                (fstatat(par_fd, "DijunLogs", &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode))) {
+                record_out_dir_diag(diag, 2, cand_idx, "open_leaf_sym", ELOOP, par_fd);
+                close(par_fd);
+                return -ELOOP;
+            }
+        }
+        record_out_dir_diag(diag, 2, cand_idx, "open_leaf", e2, par_fd);
+        close(par_fd);
+        return -e2;
+    }
+    int acc_rc = 0;
+    if (faccessat(leaf_fd, ".", W_OK | X_OK, 0) != 0) {
+        int ae = errno;
+        acc_rc = -ae;
+        record_out_dir_diag(diag, 2, cand_idx, "acc_leaf", ae, leaf_fd);
+    }
+    close(leaf_fd);
+    close(par_fd);
+    return acc_rc;
+}
+
+static int run_pass1_indices(const char *const *cands,
+                             const size_t *indices, size_t count,
+                             const char *root, int is_slash,
+                             int create_leaf,
+                             char *out_path, size_t out_cap,
+                             int *saw_eloop,
+                             dijun_out_dir_diag_t *first_eloop_diag,
+                             int *fatal_rc,
+                             dijun_out_dir_diag_t *fatal_diag) {
+    *fatal_rc = 0;
+    memset(fatal_diag, 0, sizeof(*fatal_diag));
+
+    for (size_t k = 0U; k < count; ++k) {
+        size_t i = indices[k];
+        char cand[384];
+        if (is_slash) snprintf(cand, sizeof(cand), "%s", cands[i]);
+        else snprintf(cand, sizeof(cand), "%s%s", root, cands[i]);
+
+        int download_opened = 0;
+        dijun_out_dir_diag_t cdiag;
+        memset(&cdiag, 0, sizeof(cdiag));
+        int prc = probe_pass1_existing_download(cand, (int)i, create_leaf,
+                                                &download_opened, &cdiag);
+        if (prc == 0) {
+            snprintf(out_path, out_cap, "%s", cand);
+            return 0;
+        }
+        if ((download_opened && is_fatal_out_dir_err(-prc)) ||
+            (!download_opened && is_fatal_open_ancestor_err(-prc))) {
+            if (*fatal_rc == 0) {
+                *fatal_rc = prc;
+                *fatal_diag = cdiag;
+            }
+        }
+        if (prc == -ELOOP) {
+            if (!*saw_eloop) *first_eloop_diag = cdiag;
+            *saw_eloop = 1;
+        }
+    }
+    return -ENOENT;
+}
+
+static int run_pass2_indices(const char *const *cands,
+                             const size_t *indices, size_t count,
+                             const char *root, int is_slash,
+                             int create_leaf,
+                             char *out_path, size_t out_cap,
+                             int *saw_eloop,
+                             dijun_out_dir_diag_t *first_eloop_diag,
+                             int *fatal_rc,
+                             dijun_out_dir_diag_t *fatal_diag) {
+    *fatal_rc = 0;
+    memset(fatal_diag, 0, sizeof(*fatal_diag));
+
+    for (size_t k = 0U; k < count; ++k) {
+        size_t i = indices[k];
+        char cand[384];
+        if (is_slash) snprintf(cand, sizeof(cand), "%s", cands[i]);
+        else snprintf(cand, sizeof(cand), "%s%s", root, cands[i]);
+
+        int grandparent_opened = 0;
+        dijun_out_dir_diag_t cdiag;
+        memset(&cdiag, 0, sizeof(cdiag));
+        int prc = probe_pass2_existing_grandparent(cand, (int)i, create_leaf,
+                                                   &grandparent_opened, &cdiag);
+        if (prc == 0) {
+            snprintf(out_path, out_cap, "%s", cand);
+            return 0;
+        }
+        if ((grandparent_opened && is_fatal_out_dir_err(-prc)) ||
+            (!grandparent_opened && is_fatal_open_ancestor_err(-prc))) {
+            if (*fatal_rc == 0) {
+                *fatal_rc = prc;
+                *fatal_diag = cdiag;
+            }
+        }
+        if (prc == -ELOOP) {
+            if (!*saw_eloop) *first_eloop_diag = cdiag;
+            *saw_eloop = 1;
+        }
+    }
+    return -ENOENT;
+}
+
+int dijun_collector_resolve_out_dir_diag(const dijun_collector_cfg_t *cfg,
+                                         char *out_path, size_t out_cap,
+                                         int create_leaf,
+                                         dijun_out_dir_diag_t *diag_out) {
+    if (diag_out) memset(diag_out, 0, sizeof(*diag_out));
+    if (!out_path || out_cap < 16U) {
+        record_out_dir_diag(diag_out, 0, -1, "bad_arg", EINVAL, -1);
+        return -EINVAL;
+    }
     out_path[0] = '\0';
 
     if (cfg && cfg->out_dir[0]) {
-        if (strstr(cfg->out_dir, "..") != NULL) return -EACCES;
+        if (strstr(cfg->out_dir, "..") != NULL) {
+            dijun_out_dir_diag_t d;
+            record_out_dir_diag(&d, 0, -1, "explicit_dotdot", EACCES, -1);
+            if (diag_out) *diag_out = d;
+            emit_out_dir_diag_stderr(&d);
+            return -EACCES;
+        }
         int fd = open_or_create_leaf_dir(cfg->out_dir, create_leaf, 0755);
         if (fd < 0) {
             if (!create_leaf && fd == -ENOENT) {
-                /* Even if leaf doesn't exist yet, verify every parent component has zero symlinks */
-                const char *sl = strrchr(cfg->out_dir, '/');
-                if (sl && sl != cfg->out_dir) {
-                    char par[384];
-                    size_t pl = (size_t)(sl - cfg->out_dir);
-                    if (pl < sizeof(par)) {
-                        memcpy(par, cfg->out_dir, pl);
-                        par[pl] = '\0';
-                        int pfd = open_or_create_leaf_dir(par, 0, 0755);
-                        if (pfd >= 0) {
-                            close(pfd);
-                            snprintf(out_path, out_cap, "%s", cfg->out_dir);
-                            return 0;
-                        }
-                        return pfd;
-                    }
+                /* Even if leaf (or Download parent) doesn't exist yet, verify zero symlinks */
+                int prc = probe_existing_download_ancestor(cfg->out_dir, 1);
+                if (prc == 0) {
+                    snprintf(out_path, out_cap, "%s", cfg->out_dir);
+                    return 0;
                 }
+                dijun_out_dir_diag_t d;
+                record_out_dir_diag(&d, 0, -1, "explicit_anc", -prc, -1);
+                if (diag_out) *diag_out = d;
+                emit_out_dir_diag_stderr(&d);
+                return prc;
             }
+            dijun_out_dir_diag_t d;
+            record_out_dir_diag(&d, 0, -1, "explicit_open", -fd, -1);
+            if (diag_out) *diag_out = d;
+            emit_out_dir_diag_stderr(&d);
             return fd;
         }
         close(fd);
@@ -392,46 +1106,117 @@ int dijun_collector_resolve_out_dir(const dijun_collector_cfg_t *cfg,
         return 0;
     }
 
-    /* Probe HarmonyOS NEXT 7.0 user-visible Download paths first, then Android/legacy compat */
+    /* Strictly partition HarmonyOS NEXT 7.0 local candidate views [0..6] ahead of
+     * cloud/legacy fallback views [7..8]. Local HMDFS permission-mapped views stay
+     * ahead of raw underlying f2fs so dijun_log_collector_agent remains strictly
+     * zero-CAP_DAC_OVERRIDE. Local Pass 1 -> Local Pass 2 always finish before cloud
+     * is ever considered, and any fatal local error (including open_par/open_gpar
+     * EACCES/EPERM/EROFS/ENOSPC/EDQUOT/ENOTDIR) fails closed before /storage/cloud. */
     static const char *const kCandidates[] = {
-        "/storage/Users/currentUser/Download/DijunLogs",
-        "/data/service/el2/100/hmdfs/account/files/Docs/Download/DijunLogs",
-        "/data/service/el2/100/hmdfs/account/files/Download/DijunLogs",
-        "/storage/media/100/local/files/Download/DijunLogs",
-        "/data/media/0/Download/DijunLogs"
+        /* Local candidate group [0..6] */
+        "/storage/Users/currentUser/Download/DijunLogs",                        /* 0 */
+        "/storage/media/100/local/files/Docs/Download/DijunLogs",               /* 1 */
+        "/mnt/hmdfs/100/account/device_view/local/files/Docs/Download/DijunLogs", /* 2 */
+        "/mnt/hmdfs/100/account/merge_view/files/Docs/Download/DijunLogs",      /* 3 */
+        "/storage/media/100/local/files/Download/DijunLogs",                    /* 4 */
+        "/data/service/el2/100/hmdfs/account/files/Docs/Download/DijunLogs",    /* 5 */
+        "/data/service/el2/100/hmdfs/account/files/Download/DijunLogs",         /* 6 */
+        /* Cloud / legacy candidate group [7..8] */
+        "/storage/cloud/100/files/Docs/Download/DijunLogs",                     /* 7 */
+        "/data/media/0/Download/DijunLogs"                                      /* 8 */
     };
+    static const size_t kLocalAll[]     = { 0U, 1U, 2U, 3U, 4U, 5U, 6U };
+    static const size_t kLocalPrimary[] = { 0U, 1U, 2U, 3U, 5U };
+    static const size_t kLocalFlat[]    = { 4U, 6U };
+    static const size_t kCloudAll[]     = { 7U, 8U };
     const char *root = (cfg && cfg->fs_root[0]) ? cfg->fs_root : "/";
     int is_slash = (strcmp(root, "/") == 0);
-    for (size_t i = 0U; i < sizeof(kCandidates) / sizeof(kCandidates[0]); ++i) {
-        char cand[384];
-        if (is_slash) snprintf(cand, sizeof(cand), "%s", kCandidates[i]);
-        else snprintf(cand, sizeof(cand), "%s%s", root, kCandidates[i]);
+    int saw_eloop = 0;
+    dijun_out_dir_diag_t first_eloop_diag;
+    memset(&first_eloop_diag, 0, sizeof(first_eloop_diag));
 
-        int fd = open_or_create_leaf_dir(cand, create_leaf, 0755);
-        if (fd >= 0) {
-            close(fd);
-            snprintf(out_path, out_cap, "%s", cand);
-            return 0;
-        }
-        if (!create_leaf && fd == -ENOENT) {
-            const char *sl = strrchr(cand, '/');
-            if (sl) {
-                char par[384];
-                size_t pl = (size_t)(sl - cand);
-                if (pl < sizeof(par)) {
-                    memcpy(par, cand, pl);
-                    par[pl] = '\0';
-                    int pfd = open_or_create_leaf_dir(par, 0, 0755);
-                    if (pfd >= 0) {
-                        close(pfd);
-                        snprintf(out_path, out_cap, "%s", cand);
-                        return 0;
-                    }
-                }
-            }
-        }
+    /* Stage 1a: Local Pass 1 across ALL local views [0..6].
+     * If one local view (e.g. cand[1]) fails, keep trying remaining local views
+     * (cand[2..6]); if ALL local existing-Download candidates fail and any hit a
+     * fatal error (including open_par EACCES/ENOTDIR), fail closed BEFORE Pass 2
+     * (never synthesize a bogus sibling files/Download) and BEFORE /storage/cloud. */
+    int fatal_rc = 0;
+    dijun_out_dir_diag_t fatal_diag;
+    if (run_pass1_indices(kCandidates, kLocalAll, sizeof(kLocalAll) / sizeof(kLocalAll[0]),
+                          root, is_slash, create_leaf, out_path, out_cap,
+                          &saw_eloop, &first_eloop_diag, &fatal_rc, &fatal_diag) == 0) {
+        return 0;
     }
-    return -ENOENT;
+    if (fatal_rc != 0) {
+        if (diag_out) *diag_out = fatal_diag;
+        emit_out_dir_diag_stderr(&fatal_diag);
+        return fatal_rc;
+    }
+
+    /* Stage 1b: Local Pass 2a across primary Docs/currentUser local grandparents [0,1,2,3,5].
+     * Prevents an unwritable .../files/Docs (0555) from silently falling into its writable
+     * parent .../files (cand[4]/cand[6]) and creating a rogue sibling Download dir. */
+    if (run_pass2_indices(kCandidates, kLocalPrimary, sizeof(kLocalPrimary) / sizeof(kLocalPrimary[0]),
+                          root, is_slash, create_leaf, out_path, out_cap,
+                          &saw_eloop, &first_eloop_diag, &fatal_rc, &fatal_diag) == 0) {
+        return 0;
+    }
+    if (fatal_rc != 0) {
+        if (diag_out) *diag_out = fatal_diag;
+        emit_out_dir_diag_stderr(&fatal_diag);
+        return fatal_rc;
+    }
+
+    /* Stage 1c: Local Pass 2b across flat .../files local grandparents [4,6] when no Docs exists. */
+    if (run_pass2_indices(kCandidates, kLocalFlat, sizeof(kLocalFlat) / sizeof(kLocalFlat[0]),
+                          root, is_slash, create_leaf, out_path, out_cap,
+                          &saw_eloop, &first_eloop_diag, &fatal_rc, &fatal_diag) == 0) {
+        return 0;
+    }
+    if (fatal_rc != 0) {
+        if (diag_out) *diag_out = fatal_diag;
+        emit_out_dir_diag_stderr(&fatal_diag);
+        return fatal_rc;
+    }
+
+    /* Stage 2: Only when ALL local candidates [0..6] were absent (zero fatal local errors),
+     * probe cloud/legacy fallback group [7..8] (Pass 1 -> Pass 2). */
+    if (run_pass1_indices(kCandidates, kCloudAll, sizeof(kCloudAll) / sizeof(kCloudAll[0]),
+                          root, is_slash, create_leaf, out_path, out_cap,
+                          &saw_eloop, &first_eloop_diag, &fatal_rc, &fatal_diag) == 0) {
+        return 0;
+    }
+    if (fatal_rc != 0) {
+        if (diag_out) *diag_out = fatal_diag;
+        emit_out_dir_diag_stderr(&fatal_diag);
+        return fatal_rc;
+    }
+    if (run_pass2_indices(kCandidates, kCloudAll, sizeof(kCloudAll) / sizeof(kCloudAll[0]),
+                          root, is_slash, create_leaf, out_path, out_cap,
+                          &saw_eloop, &first_eloop_diag, &fatal_rc, &fatal_diag) == 0) {
+        return 0;
+    }
+    if (fatal_rc != 0) {
+        if (diag_out) *diag_out = fatal_diag;
+        emit_out_dir_diag_stderr(&fatal_diag);
+        return fatal_rc;
+    }
+
+    dijun_out_dir_diag_t final_diag;
+    if (saw_eloop) {
+        final_diag = first_eloop_diag;
+    } else {
+        record_out_dir_diag(&final_diag, 2, -1, "exhausted", ENOENT, -1);
+    }
+    if (diag_out) *diag_out = final_diag;
+    emit_out_dir_diag_stderr(&final_diag);
+    return saw_eloop ? -ELOOP : -ENOENT;
+}
+
+int dijun_collector_resolve_out_dir(const dijun_collector_cfg_t *cfg,
+                                    char *out_path, size_t out_cap,
+                                    int create_leaf) {
+    return dijun_collector_resolve_out_dir_diag(cfg, out_path, out_cap, create_leaf, NULL);
 }
 
 static int query_free_bytes(const dijun_collector_cfg_t *cfg, const char *dir_path,
@@ -446,19 +1231,18 @@ static int query_free_bytes(const dijun_collector_cfg_t *cfg, const char *dir_pa
         *avail_out = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
         return 0;
     }
-    /* Try parent if leaf directory not yet created */
-    const char *sl = strrchr(dir_path, '/');
-    if (sl && sl != dir_path) {
-        char par[384];
-        size_t pl = (size_t)(sl - dir_path);
-        if (pl < sizeof(par)) {
-            memcpy(par, dir_path, pl);
-            par[pl] = '\0';
-            if (statvfs(par, &sv) == 0) {
-                *avail_out = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
-                return 0;
-            }
+    /* Try parent / grandparent if leaf (or Download parent) is not yet created */
+    char par[384];
+    snprintf(par, sizeof(par), "%s", dir_path);
+    for (int hop = 0; hop < 2; ++hop) {
+        char *sl = strrchr(par, '/');
+        if (!sl || sl == par) break;
+        *sl = '\0';
+        if (statvfs(par, &sv) == 0) {
+            *avail_out = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+            return 0;
         }
+        if (errno != ENOENT) break;
     }
     return -errno;
 }
@@ -489,8 +1273,10 @@ static int parse_para_key(const char *text, const char *key, char *out, size_t c
         while (*p == ' ' || *p == '\t') p++;
         if (*p != '#' && strncmp(p, key, klen) == 0 && p[klen] == '=') {
             const char *v = p + klen + 1U;
+            while (*v == ' ' || *v == '\t') v++;
             size_t vl = 0U;
             while (v[vl] && v[vl] != '\n' && v[vl] != '\r') vl++;
+            while (vl > 0U && (v[vl - 1U] == ' ' || v[vl - 1U] == '\t')) vl--;
             if (vl >= 2U && v[0] == '"' && v[vl - 1U] == '"') {
                 v++;
                 vl -= 2U;
@@ -512,24 +1298,36 @@ static int parse_para_key(const char *text, const char *key, char *out, size_t c
 void dijun_collector_read_rom_version(const dijun_collector_cfg_t *cfg,
                                       char *out, size_t cap) {
     if (!out || cap == 0U) return;
-    snprintf(out, cap, "HarmonyOS-NEXT-7.0-dijun-alpha");
+    snprintf(out, cap, "HarmonyOS-7.0.0.130-SP10-Alpha1-dijun");
     int rfd = open_fs_root(cfg);
     if (rfd < 0) return;
 
+    /* Priority order matches b000031 real device layout:
+     * 1. vendor/etc/param/dijun_core.para -> const.dijun.build.version (Gate-V1)
+     * 2. vendor/etc/param/dijun_version.para -> const.dijun.build.version / rom.version
+     * 3. system/etc/param/ohos_const/product_build.para & system/etc/param/ohos.para
+     * 4. sys_prod/etc/param/zz_about_device_dijun.para & about_device_dijun.para
+     * 5. vendor/build.prop fallback */
     static const char *const kParaFiles[] = {
-        "sys_prod/etc/param/zz_about_device_dijun.para",
-        "sys_prod/etc/param/about_device_dijun.para",
+        "vendor/etc/param/dijun_core.para",
+        "vendor/etc/param/dijun_version.para",
         "system/etc/param/ohos_const/product_build.para",
         "system/etc/param/ohos.para",
-        "vendor/etc/param/dijun_version.para"
+        "sys_prod/etc/param/zz_about_device_dijun.para",
+        "sys_prod/etc/param/about_device_dijun.para",
+        "vendor/build.prop"
     };
     static const char *const kKeys[] = {
+        "const.dijun.build.version",
+        "const.dijun.rom.version",
         "const.product.software.version",
         "const.ohos.fullname",
         "const.build.ver.physical",
-        "const.dijun.rom.version"
+        "ro.build.display.id",
+        "ro.vendor.build.version.incremental",
+        "ro.vendor.build.fingerprint"
     };
-    char buf[4096];
+    char buf[8192];
     for (size_t i = 0U; i < sizeof(kParaFiles) / sizeof(kParaFiles[0]); ++i) {
         if (read_small_text_rel(rfd, kParaFiles[i], buf, sizeof(buf)) > 0) {
             for (size_t k = 0U; k < sizeof(kKeys) / sizeof(kKeys[0]); ++k) {
@@ -543,6 +1341,109 @@ void dijun_collector_read_rom_version(const dijun_collector_cfg_t *cfg,
         }
     }
     close(rfd);
+}
+
+static void read_kernel_version_short(int root_fd, char *out, size_t cap) {
+    if (!out || cap == 0U) return;
+    out[0] = '\0';
+    char buf[384];
+    if (root_fd >= 0 && read_small_text_rel(root_fd, "proc/version", buf, sizeof(buf)) > 0) {
+        size_t l = strlen(buf);
+        while (l > 0U && (buf[l - 1U] == '\n' || buf[l - 1U] == '\r')) buf[--l] = '\0';
+        if (l > 0U) {
+            snprintf(out, cap, "%.*s", (int)(cap - 1U), buf);
+            return;
+        }
+    }
+    struct utsname uts;
+    memset(&uts, 0, sizeof(uts));
+    if (uname(&uts) == 0 && uts.release[0]) {
+        snprintf(out, cap, "%.32s %.96s (%.32s)", uts.sysname, uts.release, uts.machine);
+        return;
+    }
+    snprintf(out, cap, "unavailable");
+}
+
+static void read_selinux_mode_str(int root_fd, char *out, size_t cap) {
+    if (!out || cap == 0U) return;
+    char buf[32];
+    if (root_fd >= 0 && read_small_text_rel(root_fd, "sys/fs/selinux/enforce", buf, sizeof(buf)) > 0) {
+        if (buf[0] == '1') { snprintf(out, cap, "enforcing"); return; }
+        if (buf[0] == '0') { snprintf(out, cap, "permissive"); return; }
+    }
+    snprintf(out, cap, "unknown");
+}
+
+static uint32_t count_avc_denied_in_buf(const uint8_t *buf, size_t len) {
+    if (!buf || len < 10U) return 0U;
+    uint32_t cnt = 0U;
+    size_t i = 0U;
+    while (i < len) {
+        size_t ls = i;
+        while (i < len && buf[i] != '\n') i++;
+        size_t llen = i - ls;
+        if (i < len && buf[i] == '\n') i++;
+        if (llen < 10U) continue;
+        /* Linear scan for "avc:" followed by "denied" on same line */
+        int found_avc = 0;
+        for (size_t j = ls; j + 4U <= ls + llen; ++j) {
+            if (!found_avc) {
+                if (memcmp(buf + j, "avc:", 4U) == 0) {
+                    found_avc = 1;
+                    j += 3U;
+                }
+            } else {
+                if (j + 6U <= ls + llen && memcmp(buf + j, "denied", 6U) == 0) {
+                    cnt++;
+                    break;
+                }
+            }
+        }
+    }
+    return cnt;
+}
+
+static void extract_fault_proc_name(const char *fname, char *out, size_t cap) {
+    if (!out || cap < 2U) return;
+    out[0] = '\0';
+    if (!fname || !fname[0]) return;
+    const char *p = fname;
+    static const char *const kPfxs[] = {
+        "cppcrash-", "appfreeze-", "jscrash-", "syswarning-", "rustpanic-", "freeze-"
+    };
+    for (size_t i = 0U; i < sizeof(kPfxs) / sizeof(kPfxs[0]); ++i) {
+        size_t pl = strlen(kPfxs[i]);
+        if (starts_with_ci(p, kPfxs[i])) {
+            p += pl;
+            break;
+        }
+    }
+    /* Copy until "-<digits>" segment or extension */
+    char tmp[64];
+    size_t oi = 0U;
+    while (*p && oi + 1U < sizeof(tmp)) {
+        if (*p == '-' && p[1] >= '0' && p[1] <= '9') {
+            /* Check if numeric uid/pid/timestamp segment follows */
+            const char *q = p + 1;
+            int digs = 0;
+            while (*q >= '0' && *q <= '9') { q++; digs++; }
+            if (digs >= 2 && (*q == '-' || *q == '.' || *q == '\0')) break;
+        }
+        unsigned char c = (unsigned char)*p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' || c == ':') {
+            tmp[oi++] = (char)c;
+        }
+        p++;
+    }
+    tmp[oi] = '\0';
+    /* Strip trailing .log/.txt/.crash if present */
+    char *dot = strrchr(tmp, '.');
+    if (dot && (ascii_ci_eq(dot, ".log") || ascii_ci_eq(dot, ".txt") || ascii_ci_eq(dot, ".crash"))) {
+        *dot = '\0';
+    }
+    if (!tmp[0]) snprintf(tmp, sizeof(tmp), "unknown");
+    snprintf(out, cap, "%s", tmp);
 }
 
 /* Read dmesg via override file (tests) or SYSLOG_ACTION_READ_ALL (device).
@@ -644,7 +1545,17 @@ static void cand_list_free(cand_list_t *cl) {
     memset(cl, 0, sizeof(*cl));
 }
 
+static int cmp_cand_mtime_desc(const void *a, const void *b);
+
+static int cand_list_has_rel_path(const cand_list_t *cl, const char *rel_path) {
+    for (size_t i = 0U; i < cl->count; ++i) {
+        if (strcmp(cl->items[i].rel_path, rel_path) == 0) return 1;
+    }
+    return 0;
+}
+
 static int cand_list_push(cand_list_t *cl, const file_cand_t *c) {
+    if (cand_list_has_rel_path(cl, c->rel_path)) return 0;
     if (cl->count == cl->cap) {
         size_t ncap = cl->cap ? cl->cap * 2U : 32U;
         if (ncap > 8192U) return -ENOSPC;
@@ -655,6 +1566,120 @@ static int cand_list_push(cand_list_t *cl, const file_cand_t *c) {
     }
     cl->items[cl->count++] = *c;
     return 0;
+}
+
+static void collect_single_file_safe(int root_fd, const char *rel_path,
+                                     const char *tar_path, uint64_t max_bytes,
+                                     int tail_mode, int allow_no_ext,
+                                     cand_list_t *out) {
+    if (!rel_path || !tar_path || !out || cand_list_has_rel_path(out, rel_path)) return;
+    const char *base = strrchr(rel_path, '/');
+    base = base ? (base + 1) : rel_path;
+    if (is_forbidden_component(base)) {
+        out->deny_rejected++;
+        out->skipped++;
+        return;
+    }
+    if (!is_allowed_diag_ext(base, 1, allow_no_ext)) {
+        out->skipped++;
+        return;
+    }
+    struct stat st;
+    int sym_h = 0, deny_h = 0;
+    int fd = open_reg_nofollow_rel(root_fd, rel_path, 1, &st, &sym_h, &deny_h);
+    out->sym_rejected += (uint32_t)sym_h;
+    out->deny_rejected += (uint32_t)deny_h;
+    if (fd < 0) {
+        if (fd != -ENOENT) out->skipped++;
+        return;
+    }
+    close(fd);
+    file_cand_t fc;
+    memset(&fc, 0, sizeof(fc));
+    snprintf(fc.rel_path, sizeof(fc.rel_path), "%s", rel_path);
+    snprintf(fc.tar_path, sizeof(fc.tar_path), "%s", tar_path);
+    fc.size = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+    fc.ino = (uint64_t)st.st_ino;
+    fc.mtime = (int64_t)st.st_mtime;
+    fc.max_bytes = max_bytes;
+    fc.tail_mode = tail_mode;
+    fc.is_gz = ends_with_ci(base, ".gz") ? 1 : 0;
+    if (fc.is_gz) {
+        size_t tl = strlen(fc.tar_path);
+        if (tl > 3U) fc.tar_path[tl - 3U] = '\0';
+    }
+    (void)cand_list_push(out, &fc);
+}
+
+static void walk_sidecar_camera_subdir(int root_fd, const char *sub_name,
+                                       const char *tar_prefix, uint32_t max_files,
+                                       uint64_t max_bytes, cand_list_t *out) {
+    char rel_dir[256];
+    snprintf(rel_dir, sizeof(rel_dir), "data/dijun-sidecar/data_vendor/camera/%s", sub_name);
+    int sym_h = 0, deny_h = 0;
+    int dfd = open_dir_nofollow_rel(root_fd, rel_dir, 1, &sym_h, &deny_h);
+    out->sym_rejected += (uint32_t)sym_h;
+    out->deny_rejected += (uint32_t)deny_h;
+    if (dfd < 0) {
+        if (dfd != -ENOENT) out->skipped++;
+        return;
+    }
+    DIR *dp = fdopendir(dfd);
+    if (!dp) {
+        close(dfd);
+        return;
+    }
+    cand_list_t tmp = {0};
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *name = de->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || name[0] == '.') continue;
+        if (is_forbidden_component(name)) {
+            out->deny_rejected++;
+            out->skipped++;
+            continue;
+        }
+        /* Sidecar camera subdirs: strictly allow text logs (.txt/.log) only */
+        if (!(ends_with_ci(name, ".txt") || ends_with_ci(name, ".log"))) {
+            out->skipped++;
+            continue;
+        }
+        struct stat lst;
+        if (fstatat(dirfd(dp), name, &lst, AT_SYMLINK_NOFOLLOW) != 0) {
+            out->skipped++;
+            continue;
+        }
+        if (S_ISLNK(lst.st_mode)) {
+            out->sym_rejected++;
+            out->skipped++;
+            continue;
+        }
+        if (!S_ISREG(lst.st_mode)) {
+            out->skipped++;
+            continue;
+        }
+        file_cand_t fc;
+        memset(&fc, 0, sizeof(fc));
+        int nr = snprintf(fc.rel_path, sizeof(fc.rel_path), "%s/%s", rel_dir, name);
+        int nt = snprintf(fc.tar_path, sizeof(fc.tar_path), "%s/%s", tar_prefix, name);
+        if (nr < 0 || (size_t)nr >= sizeof(fc.rel_path) ||
+            nt < 0 || (size_t)nt >= sizeof(fc.tar_path)) {
+            out->skipped++;
+            continue;
+        }
+        fc.size = (lst.st_size > 0) ? (uint64_t)lst.st_size : 0ULL;
+        fc.ino = (uint64_t)lst.st_ino;
+        fc.mtime = (int64_t)lst.st_mtime;
+        fc.max_bytes = max_bytes;
+        fc.tail_mode = 1;
+        (void)cand_list_push(&tmp, &fc);
+    }
+    closedir(dp);
+    if (tmp.count > 1U) qsort(tmp.items, tmp.count, sizeof(file_cand_t), cmp_cand_mtime_desc);
+    for (size_t i = 0U; i < tmp.count && i < max_files; ++i) {
+        (void)cand_list_push(out, &tmp.items[i]);
+    }
+    cand_list_free(&tmp);
 }
 
 static int cmp_cand_mtime_desc(const void *a, const void *b) {
@@ -774,10 +1799,10 @@ static ssize_t read_sysfs_battery_attr(int root_fd, const char *attr_name,
     }
     buf[0] = '\0';
 
-    int ps_fd = open_dir_nofollow_rel(root_fd, "sys/class/power_supply", 0, NULL, NULL);
+    int ps_fd = open_dir_nofollow_rel_ex(root_fd, "sys/class/power_supply", 0, NULL, NULL, 0);
     if (ps_fd < 0) return ps_fd;
 
-    int batt_fd = openat(ps_fd, "battery", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int batt_fd = openat(ps_fd, "battery", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (batt_fd < 0) {
         int oe = errno;
         struct stat lst;
@@ -795,7 +1820,7 @@ static ssize_t read_sysfs_battery_attr(int root_fd, const char *attr_name,
             if (strstr(dev_sub, "..") != NULL) return -ELOOP;
             char sys_rel[300];
             snprintf(sys_rel, sizeof(sys_rel), "sys/%s", dev_sub);
-            batt_fd = open_dir_nofollow_rel(root_fd, sys_rel, 0, NULL, NULL);
+            batt_fd = open_dir_nofollow_rel_ex(root_fd, sys_rel, 0, NULL, NULL, 0);
             if (batt_fd < 0) return batt_fd;
         } else {
             close(ps_fd);
@@ -1493,16 +2518,17 @@ typedef struct {
 } base_file_t;
 
 typedef struct {
-    int64_t     start_mono_sec;
-    int64_t     start_wall_sec;
-    uint32_t    max_duration_sec;
-    uint64_t    dmesg_bytes;
-    uint64_t    dmesg_tail_hash;
-    uint32_t    hilog_count;
-    uint32_t    fault_count;
-    base_file_t *files;
-    uint32_t    file_count;
-    char        start_state[2048];
+    int64_t         start_mono_sec;
+    int64_t         start_wall_sec;
+    uint32_t        max_duration_sec;
+    dijun_log_cat_t category;
+    uint64_t        dmesg_bytes;
+    uint64_t        dmesg_tail_hash;
+    uint32_t        hilog_count;
+    uint32_t        fault_count;
+    base_file_t    *files;
+    uint32_t        file_count;
+    char            start_state[2048];
 } record_session_t;
 
 static void record_session_free(record_session_t *rs) {
@@ -1538,6 +2564,7 @@ static int save_record_session(const dijun_collector_cfg_t *cfg, const record_se
         "start_mono=%lld\n"
         "start_wall=%lld\n"
         "max_sec=%u\n"
+        "category=%s\n"
         "dmesg_bytes=%llu\n"
         "dmesg_tail_hash=%016llx\n"
         "hilog_count=%u\n"
@@ -1546,6 +2573,7 @@ static int save_record_session(const dijun_collector_cfg_t *cfg, const record_se
         (long long)rs->start_mono_sec,
         (long long)rs->start_wall_sec,
         rs->max_duration_sec,
+        dijun_cat_to_str(rs->category),
         (unsigned long long)rs->dmesg_bytes,
         (unsigned long long)rs->dmesg_tail_hash,
         rs->hilog_count,
@@ -1587,7 +2615,7 @@ static int save_record_session(const dijun_collector_cfg_t *cfg, const record_se
 
 static int load_record_session(const dijun_collector_cfg_t *cfg, record_session_t *rs) {
     memset(rs, 0, sizeof(*rs));
-    int sfd = open(cfg->state_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int sfd = open(cfg->state_dir, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (sfd < 0) return -errno;
     int fd = openat(sfd, "record_session.state", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     int e = errno;
@@ -1633,6 +2661,7 @@ static int load_record_session(const dijun_collector_cfg_t *cfg, record_session_
         if (strncmp(p, "start_mono=", 11U) == 0) rs->start_mono_sec = strtoll(p + 11U, NULL, 10);
         else if (strncmp(p, "start_wall=", 11U) == 0) rs->start_wall_sec = strtoll(p + 11U, NULL, 10);
         else if (strncmp(p, "max_sec=", 8U) == 0) rs->max_duration_sec = (uint32_t)strtoul(p + 8U, NULL, 10);
+        else if (strncmp(p, "category=", 9U) == 0) (void)dijun_cat_from_str(p + 9U, &rs->category);
         else if (strncmp(p, "dmesg_bytes=", 12U) == 0) rs->dmesg_bytes = strtoull(p + 12U, NULL, 10);
         else if (strncmp(p, "dmesg_tail_hash=", 16U) == 0) rs->dmesg_tail_hash = strtoull(p + 16U, NULL, 16);
         else if (strncmp(p, "hilog_count=", 12U) == 0) rs->hilog_count = (uint32_t)strtoul(p + 12U, NULL, 10);
@@ -1667,8 +2696,145 @@ static int load_record_session(const dijun_collector_cfg_t *cfg, record_session_
     return 0;
 }
 
+static void gather_candidates_for_category(int root_fd, dijun_log_cat_t cat,
+                                           uint32_t max_f, cand_list_t *out) {
+    if (cat == DIJUN_CAT_GENERAL) return;
+    const uint64_t diag_cap = 512ULL * 1024ULL;
+
+    switch (cat) {
+    case DIJUN_CAT_DISPLAY:
+        collect_single_file_safe(root_fd, "data/vendor/display/display_color_runtime.state",
+                                 "vendor_display/display_color_runtime.state", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/display/ambient_cct.state",
+                                 "vendor_display/ambient_cct.state", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/display/mi_disp_policy.conf",
+                                 "vendor_display/mi_disp_policy.conf", diag_cap, 0, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/display/dijun-vdi-wait.state",
+                                 "vendor_display/dijun-vdi-wait.state", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/ambient_cct.state",
+                                 "vendor_dijun/ambient_cct.state", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/mi_disp_policy.conf",
+                                 "vendor_dijun/mi_disp_policy.conf", diag_cap, 0, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/ltpo_phaseb.state",
+                                 "vendor_dijun/ltpo_phaseb.state", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/aod.conf",
+                                 "vendor_dijun/aod.conf", diag_cap, 0, 0, out);
+        walk_dir_safe(root_fd, "data/vendor/display", "vendor_display", 1, 0, 0, max_f, out);
+        break;
+    case DIJUN_CAT_AUDIO:
+        collect_single_file_safe(root_fd, "data/vendor/audio_vdi_diag.log",
+                                 "vendor_audio/audio_vdi_diag.log", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/dijun-sidecar/data_vendor/audio_vdi_diag.log",
+                                 "sidecar_vendor/audio_vdi_diag.log", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/audio_runtime.state",
+                                 "vendor_dijun/audio_runtime.state", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/audio_profile.conf",
+                                 "vendor_dijun/audio_profile.conf", diag_cap, 0, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/audio_pnp.state",
+                                 "vendor_dijun/audio_pnp.state", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/dp_audio.state",
+                                 "vendor_dijun/dp_audio.state", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/audio_effects.conf",
+                                 "vendor_dijun/audio_effects.conf", diag_cap, 0, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/haptics_cs40l26.conf",
+                                 "vendor_dijun/haptics_cs40l26.conf", diag_cap, 0, 0, out);
+        break;
+    case DIJUN_CAT_CAMERA:
+        collect_single_file_safe(root_fd, "data/vendor/dijun/cam_aidl_backend_diag.txt",
+                                 "vendor_dijun/cam_aidl_backend_diag.txt", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/cam_host_summary.txt",
+                                 "vendor_dijun/cam_host_summary.txt", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/camera_active.state",
+                                 "vendor_dijun/camera_active.state", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/dijun-sidecar/data_vendor/xring_cam_host.log",
+                                 "sidecar_vendor/xring_cam_host.log", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd,
+                                 "data/dijun-sidecar/data_vendor/camera/offlinelog/MiCam_Debug_MiviErrorInfoDump.txt",
+                                 "sidecar_camera/offlinelog/MiCam_Debug_MiviErrorInfoDump.txt",
+                                 1024ULL * 1024ULL, 1, 0, out);
+        walk_sidecar_camera_subdir(root_fd, "offlinelog", "sidecar_camera/offlinelog", 8U, diag_cap, out);
+        walk_sidecar_camera_subdir(root_fd, "EdrLog", "sidecar_camera/EdrLog", 8U, diag_cap, out);
+        walk_sidecar_camera_subdir(root_fd, "debugDump", "sidecar_camera/debugDump", 8U, diag_cap, out);
+        break;
+    case DIJUN_CAT_GNSS:
+        collect_single_file_safe(root_fd, "data/vendor/sensor_bridge_diag.log",
+                                 "vendor_gnss/sensor_bridge_diag.log", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/dijun-sidecar/data_vendor/sensor_bridge_diag.log",
+                                 "sidecar_vendor/sensor_bridge_diag.log", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/dijun-sidecar/data_vendor/sensor_calib_runner.log",
+                                 "sidecar_vendor/sensor_calib_runner.log", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/sensor_bridge_supervisor.status",
+                                 "vendor_dijun/sensor_bridge_supervisor.status", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/sensors_rebind.status",
+                                 "vendor_dijun/sensors_rebind.status", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/gnss_bridge.status",
+                                 "vendor_dijun/gnss_bridge.status", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/location_engine.status",
+                                 "vendor_dijun/location_engine.status", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/nlp_privacy.conf",
+                                 "vendor_dijun/nlp_privacy.conf", diag_cap, 0, 0, out);
+        /* Safe walk of data/vendor/gnss: location_keys* & local_nlp_cache.json hard-denied */
+        walk_dir_safe(root_fd, "data/vendor/gnss", "vendor_gnss", 1, 0, 0, max_f, out);
+        break;
+    case DIJUN_CAT_NETWORK:
+        collect_single_file_safe(root_fd, "data/vendor/dijun/ril_bridge.status",
+                                 "vendor_dijun/ril_bridge.status", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/privacy_state.conf",
+                                 "vendor_dijun/privacy_state.conf", diag_cap, 0, 0, out);
+        collect_single_file_safe(root_fd, "data/dijun-sidecar/data_vendor/nfc_bridge_diag.log",
+                                 "sidecar_vendor/nfc_bridge_diag.log", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/dijun-sidecar/data_vendor/ese_bridge_diag.log",
+                                 "sidecar_vendor/ese_bridge_diag.log", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/dijun-sidecar/data_vendor/sidecar_diag.log",
+                                 "sidecar_vendor/sidecar_diag.log", diag_cap, 1, 0, out);
+        break;
+    case DIJUN_CAT_BATTERY:
+        collect_single_file_safe(root_fd, "data/vendor/dijun/charge_policy.state",
+                                 "vendor_dijun/charge_policy.state", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/charging_policy.conf",
+                                 "vendor_dijun/charging_policy.conf", diag_cap, 0, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/perf_daemon.status",
+                                 "vendor_dijun/perf_daemon.status", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/dijun-sidecar/data_vendor/dijun_suspend_stub.log",
+                                 "sidecar_vendor/dijun_suspend_stub.log", diag_cap, 1, 0, out);
+        break;
+    case DIJUN_CAT_CRASH: {
+        cand_list_t fl = {0};
+        walk_dir_safe(root_fd, "data/log/faultlog/faultlogger", "faultlogger", 1, 0, 1, max_f, &fl);
+        out->skipped += fl.skipped; out->sym_rejected += fl.sym_rejected; out->deny_rejected += fl.deny_rejected;
+        if (fl.count > 1U) qsort(fl.items, fl.count, sizeof(file_cand_t), cmp_cand_mtime_desc);
+        for (size_t i = 0U; i < fl.count && i < 24U; ++i) {
+            fl.items[i].max_bytes = 1024ULL * 1024ULL;
+            (void)cand_list_push(out, &fl.items[i]);
+        }
+        cand_list_free(&fl);
+        walk_dir_safe(root_fd, "sys/fs/pstore", "pstore", 1, 0, 1, max_f, out);
+        walk_dir_safe(root_fd, "data/log/selinux_audit", "selinux_audit/system", 1, 1, 1, max_f, out);
+        walk_dir_safe(root_fd, "data/vendor/dijun/selinux_audit", "selinux_audit/vendor", 1, 1, 1, max_f, out);
+        collect_single_file_safe(root_fd, "data/dijun-sidecar/data_vendor/sidecar_diag.log",
+                                 "sidecar_vendor/sidecar_diag.log", diag_cap, 1, 0, out);
+        break;
+    }
+    case DIJUN_CAT_ANCO:
+        collect_single_file_safe(root_fd, "data/vendor/dijun/anco_native_status.json",
+                                 "vendor_dijun/anco_native_status.json", diag_cap, 0, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/anco_freezer_status.json",
+                                 "vendor_dijun/anco_freezer_status.json", diag_cap, 0, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/dijun/anco_gms_overlay_status.json",
+                                 "vendor_dijun/anco_gms_overlay_status.json", diag_cap, 0, 0, out);
+        collect_single_file_safe(root_fd, "data/dijun-sidecar/data_vendor/vpu_bridge_diag.log",
+                                 "sidecar_vendor/vpu_bridge_diag.log", diag_cap, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/dijun-sidecar/data_vendor/sidecar_diag.log",
+                                 "sidecar_vendor/sidecar_diag.log", diag_cap, 1, 0, out);
+        break;
+    default:
+        break;
+    }
+}
+
 static void gather_candidates_for_tier(const dijun_collector_cfg_t *cfg, int root_fd,
-                                       dijun_log_tier_t tier, const record_session_t *rs,
+                                       dijun_log_tier_t tier, dijun_log_cat_t cat,
+                                       const record_session_t *rs,
                                        cand_list_t *out) {
     memset(out, 0, sizeof(*out));
     uint32_t max_f = cfg->max_files ? cfg->max_files : 4096U;
@@ -1744,8 +2910,19 @@ static void gather_candidates_for_tier(const dijun_collector_cfg_t *cfg, int roo
         walk_dir_safe(root_fd, "data/log/selinux_audit", "selinux_audit/system", 2, 1, 1, max_f, out);
         walk_dir_safe(root_fd, "data/vendor/dijun/selinux_audit", "selinux_audit/vendor", 2, 1, 1, max_f, out);
         walk_dir_safe(root_fd, "data/vendor/dijun", "vendor_dijun", 3, 1, 0, max_f, out);
+        walk_dir_safe(root_fd, "data/vendor/display", "vendor_display", 2, 1, 0, max_f, out);
+        walk_dir_safe(root_fd, "data/vendor/gnss", "vendor_gnss", 2, 1, 0, max_f, out);
         walk_dir_safe(root_fd, "data/dijun-sidecar/data_vendor", "sidecar_vendor", 3, 1, 0, max_f, out);
+        collect_single_file_safe(root_fd, "data/vendor/audio_vdi_diag.log",
+                                 "vendor_audio/audio_vdi_diag.log", 2ULL * 1024ULL * 1024ULL, 1, 0, out);
+        collect_single_file_safe(root_fd, "data/vendor/sensor_bridge_diag.log",
+                                 "vendor_gnss/sensor_bridge_diag.log", 2ULL * 1024ULL * 1024ULL, 1, 0, out);
+        walk_sidecar_camera_subdir(root_fd, "offlinelog", "sidecar_camera/offlinelog", 8U, 1024ULL * 1024ULL, out);
+        walk_sidecar_camera_subdir(root_fd, "EdrLog", "sidecar_camera/EdrLog", 8U, 512ULL * 1024ULL, out);
+        walk_sidecar_camera_subdir(root_fd, "debugDump", "sidecar_camera/debugDump", 8U, 512ULL * 1024ULL, out);
     }
+
+    gather_candidates_for_category(root_fd, cat, max_f, out);
 
     if (out->count > 1U) {
         qsort(out->items, out->count, sizeof(file_cand_t), cmp_cand_path_asc);
@@ -1789,12 +2966,14 @@ static void compute_state_diff(const char *start_s, const char *end_s, char *out
     }
 }
 
-int dijun_collector_estimate(const dijun_collector_cfg_t *cfg,
-                             dijun_log_tier_t tier,
-                             dijun_estimate_res_t *res) {
+int dijun_collector_estimate_ex(const dijun_collector_cfg_t *cfg,
+                                dijun_log_tier_t tier,
+                                dijun_log_cat_t category,
+                                dijun_estimate_res_t *res) {
     if (!cfg || !res) return -EINVAL;
     memset(res, 0, sizeof(*res));
     res->tier = tier;
+    res->category = category;
     res->min_free_bytes = cfg->min_free_bytes;
 
     int rfd = open_fs_root(cfg);
@@ -1803,13 +2982,17 @@ int dijun_collector_estimate(const dijun_collector_cfg_t *cfg,
     record_session_t rs;
     memset(&rs, 0, sizeof(rs));
     int has_rs = (tier == DIJUN_TIER_RECORD && load_record_session(cfg, &rs) == 0);
+    if (has_rs && category == DIJUN_CAT_GENERAL && rs.category != DIJUN_CAT_GENERAL) {
+        category = rs.category;
+        res->category = category;
+    }
 
     cand_list_t cands = {0};
     if (tier == DIJUN_TIER_RECORD && !has_rs) {
         /* Estimate baseline minimal window when no recording active yet */
-        gather_candidates_for_tier(cfg, rfd, DIJUN_TIER_MINIMAL, NULL, &cands);
+        gather_candidates_for_tier(cfg, rfd, DIJUN_TIER_MINIMAL, category, NULL, &cands);
     } else {
-        gather_candidates_for_tier(cfg, rfd, tier, has_rs ? &rs : NULL, &cands);
+        gather_candidates_for_tier(cfg, rfd, tier, category, has_rs ? &rs : NULL, &cands);
     }
 
     uint64_t raw_tot = 0U;
@@ -1846,7 +3029,7 @@ int dijun_collector_estimate(const dijun_collector_cfg_t *cfg,
 
     res->raw_bytes = raw_tot;
     res->est_archive_bytes = est_tot;
-    res->file_count = (uint32_t)cands.count + 4U; /* +dmesg, core-status, summary, preview */
+    res->file_count = (uint32_t)cands.count + 5U; /* +dmesg, core-status, summary.txt, sanitize-summary, preview */
     res->skipped_count = cands.skipped;
     res->symlink_rejected = cands.sym_rejected;
     res->denied_rejected = cands.deny_rejected;
@@ -1864,6 +3047,158 @@ int dijun_collector_estimate(const dijun_collector_cfg_t *cfg,
     return 0;
 }
 
+int dijun_collector_estimate(const dijun_collector_cfg_t *cfg,
+                             dijun_log_tier_t tier,
+                             dijun_estimate_res_t *res) {
+    return dijun_collector_estimate_ex(cfg, tier, DIJUN_CAT_GENERAL, res);
+}
+
+/* Scan local faultlogger / pstore / selinux_audit fast overview (millisecond bounded). */
+static void scan_local_health_overview(const dijun_collector_cfg_t *cfg, int root_fd,
+                                       dijun_health_summary_t *hs) {
+    memset(hs, 0, sizeof(*hs));
+    dijun_collector_read_rom_version(cfg, hs->rom_version, sizeof(hs->rom_version));
+    read_kernel_version_short(root_fd, hs->kernel_version, sizeof(hs->kernel_version));
+    read_selinux_mode_str(root_fd, hs->selinux_mode, sizeof(hs->selinux_mode));
+
+    cand_list_t ps = {0};
+    walk_dir_safe(root_fd, "sys/fs/pstore", "pstore", 1, 0, 1, 64U, &ps);
+    hs->pstore_count = (uint32_t)ps.count;
+    for (size_t i = 0U; i < ps.count; ++i) {
+        if (ps.items[i].mtime > hs->latest_pstore_epoch) {
+            hs->latest_pstore_epoch = ps.items[i].mtime;
+        }
+    }
+    cand_list_free(&ps);
+
+    cand_list_t fl = {0};
+    walk_dir_safe(root_fd, "data/log/faultlog/faultlogger", "faultlogger", 1, 0, 1, 256U, &fl);
+    hs->faultlogger_count = (uint32_t)fl.count;
+    if (fl.count > 1U) qsort(fl.items, fl.count, sizeof(file_cand_t), cmp_cand_mtime_desc);
+    for (size_t i = 0U; i < fl.count; ++i) {
+        if (fl.items[i].mtime > hs->latest_fault_epoch) {
+            hs->latest_fault_epoch = fl.items[i].mtime;
+        }
+        if (hs->recent_fault_proc_count < DIJUN_MAX_HEALTH_PROCS) {
+            const char *base = strrchr(fl.items[i].rel_path, '/');
+            base = base ? (base + 1) : fl.items[i].rel_path;
+            char proc[64];
+            extract_fault_proc_name(base, proc, sizeof(proc));
+            int dup = 0;
+            for (uint32_t k = 0U; k < hs->recent_fault_proc_count; ++k) {
+                if (strcmp(hs->recent_fault_procs[k], proc) == 0) { dup = 1; break; }
+            }
+            if (!dup && proc[0]) {
+                snprintf(hs->recent_fault_procs[hs->recent_fault_proc_count++],
+                         sizeof(hs->recent_fault_procs[0]), "%s", proc);
+            }
+        }
+    }
+    cand_list_free(&fl);
+
+    /* Bounded fast AVC denied count from local audit logs (max 8 files, 512 KiB total) */
+    cand_list_t au = {0};
+    walk_dir_safe(root_fd, "data/log/selinux_audit", "selinux_audit/system", 1, 0, 1, 8U, &au);
+    walk_dir_safe(root_fd, "data/vendor/dijun/selinux_audit", "selinux_audit/vendor", 1, 0, 1, 8U, &au);
+    if (au.count > 1U) qsort(au.items, au.count, sizeof(file_cand_t), cmp_cand_mtime_desc);
+    size_t scan_budget = 512U * 1024U;
+    uint8_t *sbuf = (au.count > 0U) ? (uint8_t *)malloc(65536U) : NULL;
+    if (sbuf) {
+        for (size_t i = 0U; i < au.count && i < 8U && scan_budget > 0U; ++i) {
+            int fd = open_reg_nofollow_rel(root_fd, au.items[i].rel_path, 1, NULL, NULL, NULL);
+            if (fd < 0) continue;
+            size_t file_rem = (scan_budget < 65536U) ? scan_budget : 65536U;
+            ssize_t n = read(fd, sbuf, file_rem);
+            close(fd);
+            if (n > 0) {
+                hs->avc_denied_count += count_avc_denied_in_buf(sbuf, (size_t)n);
+                scan_budget -= (size_t)n;
+            }
+        }
+        free(sbuf);
+    }
+    cand_list_free(&au);
+
+    if (dijun_collector_resolve_out_dir(cfg, hs->out_dir, sizeof(hs->out_dir), 0) == 0) {
+        (void)query_free_bytes(cfg, hs->out_dir, &hs->free_bytes);
+    }
+}
+
+static size_t build_summary_txt(const dijun_export_res_t *res,
+                                const dijun_health_summary_t *hs,
+                                uint32_t dmesg_avc_count,
+                                int64_t wall_sec,
+                                char *out, size_t cap) {
+    uint32_t total_avc = hs->avc_denied_count + dmesg_avc_count;
+    char procs_str[384] = "(none)";
+    if (hs->recent_fault_proc_count > 0U) {
+        size_t pp = 0U;
+        procs_str[0] = '\0';
+        for (uint32_t i = 0U; i < hs->recent_fault_proc_count; ++i) {
+            int w = snprintf(procs_str + pp, sizeof(procs_str) - pp, "%s%s",
+                             i ? ", " : "", hs->recent_fault_procs[i]);
+            if (w > 0 && pp + (size_t)w < sizeof(procs_str)) pp += (size_t)w;
+        }
+    }
+
+    size_t pos = 0U;
+    int w = snprintf(
+        out + pos, cap - pos,
+        "# PaeoniaOS / dijun 诊断日志包总览 (SUMMARY.txt)\n"
+        "# 纯离线本地生成，全部日志已执行 22 类强制脱敏，绝不含原始个人凭据\n\n"
+        "rom_build_id=%s\n"
+        "kernel_version=%s\n"
+        "selinux_mode=%s\n"
+        "collection_tier=%s\n"
+        "problem_category=%s\n"
+        "generated_wall_epoch=%lld\n"
+        "pstore_ramoops_files=%u\n"
+        "pstore_abnormal_reboot=%s\n"
+        "faultlogger_recent_count=%u\n"
+        "faultlogger_top_procs=%s\n"
+        "selinux_avc_denied_count=%u\n"
+        "packed_files=%u\n"
+        "skipped_count=%u\n"
+        "symlink_rejected=%u\n"
+        "denied_path_rejected=%u\n"
+        "sanitize_total_redactions=%llu\n\n"
+        "[Sanitize Hits By Category]\n",
+        res->rom_version,
+        hs->kernel_version,
+        hs->selinux_mode,
+        dijun_tier_to_str(res->tier),
+        dijun_cat_to_str(res->category),
+        (long long)wall_sec,
+        hs->pstore_count,
+        (hs->pstore_count > 0U) ? "detected" : "none",
+        hs->faultlogger_count,
+        procs_str,
+        total_avc,
+        res->file_count + 3U,
+        res->skipped_count,
+        res->symlink_rejected,
+        res->denied_rejected,
+        (unsigned long long)res->san.total_redactions);
+    if (w < 0) return 0U;
+    pos = ((size_t)w >= cap) ? (cap - 1U) : (size_t)w;
+
+    int any_hit = 0;
+    for (unsigned c = 0U; c < (unsigned)SAN_CAT_COUNT && pos + 64U < cap; ++c) {
+        if (res->san.counts[c] > 0U) {
+            w = snprintf(out + pos, cap - pos, "  %s=%llu\n",
+                         dijun_san_cat_key((dijun_san_cat_t)c),
+                         (unsigned long long)res->san.counts[c]);
+            if (w > 0 && pos + (size_t)w < cap) pos += (size_t)w;
+            any_hit = 1;
+        }
+    }
+    if (!any_hit && pos + 32U < cap) {
+        w = snprintf(out + pos, cap - pos, "  (none)\n");
+        if (w > 0 && pos + (size_t)w < cap) pos += (size_t)w;
+    }
+    return pos;
+}
+
 typedef struct {
     char     tar_path[192];
     uint64_t san_bytes;
@@ -1876,28 +3211,38 @@ typedef struct {
 
 static int export_internal(const dijun_collector_cfg_t *cfg,
                            dijun_log_tier_t tier,
+                           dijun_log_cat_t category,
                            const record_session_t *rs,
                            int rec_auto_stopped,
                            uint32_t rec_elapsed_sec,
                            dijun_export_res_t *res) {
     memset(res, 0, sizeof(*res));
     res->tier = tier;
+    res->category = category;
     res->record_auto_stopped = rec_auto_stopped;
     res->record_elapsed_sec = rec_elapsed_sec;
     dijun_san_stats_init(&res->san);
     dijun_collector_read_rom_version(cfg, res->rom_version, sizeof(res->rom_version));
 
     char out_dir[256];
-    int rc = dijun_collector_resolve_out_dir(cfg, out_dir, sizeof(out_dir), 1);
+    dijun_out_dir_diag_t out_diag;
+    memset(&out_diag, 0, sizeof(out_diag));
+    int rc = dijun_collector_resolve_out_dir_diag(cfg, out_dir, sizeof(out_dir), 1, &out_diag);
     if (rc != 0) {
-        snprintf(res->err_msg, sizeof(res->err_msg),
-                 "无法打开或创建 Download/DijunLogs 输出目录 (rc=%d)", rc);
+        char diag_str[128] = "";
+        if (dijun_format_out_dir_diag(&out_diag, diag_str, sizeof(diag_str)) == 0 && diag_str[0]) {
+            snprintf(res->err_msg, sizeof(res->err_msg),
+                     "无法打开或创建 Download/DijunLogs 输出目录 (rc=%d, %s)", rc, diag_str);
+        } else {
+            snprintf(res->err_msg, sizeof(res->err_msg),
+                     "无法打开或创建 Download/DijunLogs 输出目录 (rc=%d)", rc);
+        }
         return rc;
     }
 
     /* Pre-check estimated size & disk free space BEFORE creating any archive */
     dijun_estimate_res_t est;
-    rc = dijun_collector_estimate(cfg, tier, &est);
+    rc = dijun_collector_estimate_ex(cfg, tier, category, &est);
     if (rc != 0) {
         snprintf(res->err_msg, sizeof(res->err_msg), "日志体积预估失败 (rc=%d)", rc);
         return rc;
@@ -1970,10 +3315,14 @@ static int export_internal(const dijun_collector_cfg_t *cfg,
     }
 
     cand_list_t cands = {0};
-    gather_candidates_for_tier(cfg, root_fd, tier, rs, &cands);
+    gather_candidates_for_tier(cfg, root_fd, tier, category, rs, &cands);
     res->skipped_count = cands.skipped;
     res->symlink_rejected = cands.sym_rejected;
     res->denied_rejected = cands.deny_rejected;
+
+    dijun_health_summary_t health_snap;
+    scan_local_health_overview(cfg, root_fd, &health_snap);
+    uint32_t dmesg_avc_count = 0U;
 
     manifest_item_t *manifest = (manifest_item_t *)calloc(MANIFEST_MAX_ENTRIES, sizeof(manifest_item_t));
     skip_item_t *skips = (skip_item_t *)calloc(SKIP_LOG_MAX_ENTRIES, sizeof(skip_item_t));
@@ -1999,7 +3348,8 @@ static int export_internal(const dijun_collector_cfg_t *cfg,
             res->file_count++;
             if (m_cnt < MANIFEST_MAX_ENTRIES) {
                 snprintf(manifest[m_cnt].tar_path, sizeof(manifest[m_cnt].tar_path),
-                         "%s", cands.items[i].tar_path);
+                         "%.*s", (int)(sizeof(manifest[m_cnt].tar_path) - 1U),
+                         cands.items[i].tar_path);
                 manifest[m_cnt].san_bytes = ssz;
                 m_cnt++;
             }
@@ -2009,7 +3359,8 @@ static int export_internal(const dijun_collector_cfg_t *cfg,
         } else {
             res->skipped_count++;
             if (s_cnt < SKIP_LOG_MAX_ENTRIES) {
-                snprintf(skips[s_cnt].path, sizeof(skips[s_cnt].path), "%s", cands.items[i].rel_path);
+                snprintf(skips[s_cnt].path, sizeof(skips[s_cnt].path), "%.*s",
+                         (int)(sizeof(skips[s_cnt].path) - 1U), cands.items[i].rel_path);
                 snprintf(skips[s_cnt].reason, sizeof(skips[s_cnt].reason), "%s",
                          sreason[0] ? sreason : "skipped");
                 s_cnt++;
@@ -2040,6 +3391,7 @@ static int export_internal(const dijun_collector_cfg_t *cfg,
                 }
             }
             raw_accum += slen;
+            dmesg_avc_count = count_avc_denied_in_buf(slice, slen);
             rc = pack_sanitized_buffer(&tw, "dmesg.txt", slice, slen, wall, &res->san, &dsz);
             free(dm);
         } else {
@@ -2125,7 +3477,23 @@ static int export_internal(const dijun_collector_cfg_t *cfg,
         }
     }
 
-    /* 4. Pack PREVIEW-EXCERPT.txt (contains ONLY already-sanitized lines + rule tags!) */
+    /* 4. Pack readable top-level SUMMARY.txt */
+    if (rc == 0) {
+        char sum_txt[4096];
+        size_t slen = build_summary_txt(res, &health_snap, dmesg_avc_count, wall,
+                                        sum_txt, sizeof(sum_txt));
+        rc = targz_add_buffer(&tw, "SUMMARY.txt", (const uint8_t *)sum_txt, slen, wall);
+        if (rc == 0) {
+            res->file_count++;
+            if (m_cnt < MANIFEST_MAX_ENTRIES) {
+                snprintf(manifest[m_cnt].tar_path, sizeof(manifest[m_cnt].tar_path), "SUMMARY.txt");
+                manifest[m_cnt].san_bytes = (uint64_t)slen;
+                m_cnt++;
+            }
+        }
+    }
+
+    /* 5. Pack PREVIEW-EXCERPT.txt (contains ONLY already-sanitized lines + rule tags!) */
     if (rc == 0) {
         size_t pcap = 12288U;
         char *ptxt = (char *)malloc(pcap);
@@ -2140,14 +3508,14 @@ static int export_internal(const dijun_collector_cfg_t *cfg,
         }
     }
 
-    /* 5. Pack SANITIZE-SUMMARY.json */
+    /* 6. Pack SANITIZE-SUMMARY.json */
     if (rc == 0) {
         size_t jcap = 32768U;
         char *jbuf = (char *)malloc(jcap);
         if (!jbuf) {
             rc = -ENOMEM;
         } else {
-            char cnt_json[512];
+            char cnt_json[1024];
             (void)dijun_san_counts_to_json(&res->san, cnt_json, sizeof(cnt_json));
             char rom_esc[256];
             dijun_json_escape(res->rom_version, rom_esc, sizeof(rom_esc));
@@ -2163,6 +3531,7 @@ static int export_internal(const dijun_collector_cfg_t *cfg,
                 "  \"bypassPossible\": false,\n"
                 "  \"offlineOnly\": true,\n"
                 "  \"tier\": \"%s\",\n"
+                "  \"category\": \"%s\",\n"
                 "  \"romVersion\": \"%s\",\n"
                 "  \"generatedWallSec\": %lld,\n"
                 "  \"rawBytesProcessed\": %llu,\n"
@@ -2174,9 +3543,9 @@ static int export_internal(const dijun_collector_cfg_t *cfg,
                 "  \"symlinkRejected\": %u,\n"
                 "  \"deniedPathRejected\": %u,\n"
                 "  \"excludedNotice\": \"%s\",\n"
-                "  \"excludedCategories\": [\"sms\",\"contacts\",\"photos\",\"media_library\",\"third_party_app_private\",\"huks_keystore\",\"raw_calibration_partitions\"],\n"
+                "  \"excludedCategories\": [\"sms\",\"contacts\",\"photos\",\"media_library\",\"third_party_app_private\",\"location_keys\",\"huks_keystore\",\"biometric_private\",\"raw_calibration_partitions\"],\n"
                 "  \"files\": [",
-                dijun_tier_to_str(tier), rom_esc, (long long)wall,
+                dijun_tier_to_str(tier), dijun_cat_to_str(category), rom_esc, (long long)wall,
                 (unsigned long long)res->san.bytes_in,
                 (unsigned long long)res->san.bytes_out,
                 (unsigned long long)res->san.total_redactions,
@@ -2268,19 +3637,27 @@ static int export_internal(const dijun_collector_cfg_t *cfg,
     return rc;
 }
 
-int dijun_collector_export(const dijun_collector_cfg_t *cfg,
-                           dijun_log_tier_t tier,
-                           dijun_export_res_t *res) {
+int dijun_collector_export_ex(const dijun_collector_cfg_t *cfg,
+                              dijun_log_tier_t tier,
+                              dijun_log_cat_t category,
+                              dijun_export_res_t *res) {
     if (!cfg || !res) return -EINVAL;
     if (tier == DIJUN_TIER_RECORD) {
         return dijun_collector_stop_and_pack(cfg, res);
     }
-    return export_internal(cfg, tier, NULL, 0, 0U, res);
+    return export_internal(cfg, tier, category, NULL, 0, 0U, res);
 }
 
-int dijun_collector_start_record(const dijun_collector_cfg_t *cfg,
-                                 dijun_record_status_t *out_st,
-                                 char *err_msg, size_t err_cap) {
+int dijun_collector_export(const dijun_collector_cfg_t *cfg,
+                           dijun_log_tier_t tier,
+                           dijun_export_res_t *res) {
+    return dijun_collector_export_ex(cfg, tier, DIJUN_CAT_GENERAL, res);
+}
+
+int dijun_collector_start_record_ex(const dijun_collector_cfg_t *cfg,
+                                    dijun_log_cat_t category,
+                                    dijun_record_status_t *out_st,
+                                    char *err_msg, size_t err_cap) {
     if (!cfg) return -EINVAL;
     if (err_msg && err_cap > 0U) err_msg[0] = '\0';
 
@@ -2295,6 +3672,7 @@ int dijun_collector_start_record(const dijun_collector_cfg_t *cfg,
     rs.start_mono_sec = get_mono_sec(cfg);
     rs.start_wall_sec = get_wall_sec(cfg);
     rs.max_duration_sec = cfg->record_max_sec ? cfg->record_max_sec : DIJUN_LOG_RECORD_MAX_SEC;
+    rs.category = category;
 
     char rom[128];
     dijun_collector_read_rom_version(cfg, rom, sizeof(rom));
@@ -2354,6 +3732,7 @@ int dijun_collector_start_record(const dijun_collector_cfg_t *cfg,
         memset(out_st, 0, sizeof(*out_st));
         out_st->active = 1;
         out_st->auto_stopped = 0;
+        out_st->category = rs.category;
         out_st->start_wall_sec = rs.start_wall_sec;
         out_st->start_mono_sec = rs.start_mono_sec;
         out_st->elapsed_sec = 0U;
@@ -2364,6 +3743,12 @@ int dijun_collector_start_record(const dijun_collector_cfg_t *cfg,
     }
     record_session_free(&rs);
     return 0;
+}
+
+int dijun_collector_start_record(const dijun_collector_cfg_t *cfg,
+                                 dijun_record_status_t *out_st,
+                                 char *err_msg, size_t err_cap) {
+    return dijun_collector_start_record_ex(cfg, DIJUN_CAT_GENERAL, out_st, err_msg, err_cap);
 }
 
 int dijun_collector_record_status(const dijun_collector_cfg_t *cfg,
@@ -2379,6 +3764,7 @@ int dijun_collector_record_status(const dijun_collector_cfg_t *cfg,
     int64_t now_m = get_mono_sec(cfg);
     int64_t delta = (now_m >= rs.start_mono_sec) ? (now_m - rs.start_mono_sec) : 0;
     out_st->active = 1;
+    out_st->category = rs.category;
     out_st->start_wall_sec = rs.start_wall_sec;
     out_st->start_mono_sec = rs.start_mono_sec;
     out_st->max_sec = rs.max_duration_sec;
@@ -2399,7 +3785,7 @@ int dijun_collector_record_status(const dijun_collector_cfg_t *cfg,
 
 int dijun_collector_cancel_record(const dijun_collector_cfg_t *cfg) {
     if (!cfg) return -EINVAL;
-    int sfd = open(cfg->state_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int sfd = open(cfg->state_dir, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (sfd < 0) return (errno == ENOENT) ? 0 : -errno;
     int rc = (unlinkat(sfd, "record_session.state", 0) == 0 || errno == ENOENT) ? 0 : -errno;
     close(sfd);
@@ -2430,12 +3816,227 @@ int dijun_collector_stop_and_pack(const dijun_collector_cfg_t *cfg,
         elapsed = (uint32_t)delta;
     }
 
-    rc = export_internal(cfg, DIJUN_TIER_RECORD, &rs, auto_stopped, elapsed, res);
+    rc = export_internal(cfg, DIJUN_TIER_RECORD, rs.category, &rs, auto_stopped, elapsed, res);
     record_session_free(&rs);
     if (rc == 0) {
         (void)dijun_collector_cancel_record(cfg);
     }
     return rc;
+}
+
+static int is_valid_export_archive_name(const char *name) {
+    if (!name || !name[0]) return 0;
+    size_t len = strlen(name);
+    if (len < 19U || len > 120U) return 0;
+    if (name[0] == '.') return 0;
+    if (strchr(name, '/') != NULL || strchr(name, '\\') != NULL) return 0;
+    if (strstr(name, "..") != NULL) return 0;
+    if (!(strncmp(name, "dijun-logs-", 11U) == 0 ||
+          strncmp(name, "paeonia-logs-", 13U) == 0)) {
+        return 0;
+    }
+    if (!ends_with_ci(name, ".tar.gz")) return 0;
+    for (size_t i = 0U; i < len; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int cmp_export_item_desc(const void *a, const void *b) {
+    const dijun_export_item_t *ea = (const dijun_export_item_t *)a;
+    const dijun_export_item_t *eb = (const dijun_export_item_t *)b;
+    if (eb->mtime_epoch > ea->mtime_epoch) return 1;
+    if (eb->mtime_epoch < ea->mtime_epoch) return -1;
+    return strcmp(eb->name, ea->name);
+}
+
+int dijun_collector_health_summary(const dijun_collector_cfg_t *cfg,
+                                   dijun_health_summary_t *out_hs) {
+    if (!cfg || !out_hs) return -EINVAL;
+    int rfd = open_fs_root(cfg);
+    if (rfd < 0) return rfd;
+    scan_local_health_overview(cfg, rfd, out_hs);
+    close(rfd);
+    return 0;
+}
+
+int dijun_collector_list_exports(const dijun_collector_cfg_t *cfg,
+                                 dijun_export_list_t *out_list) {
+    if (!cfg || !out_list) return -EINVAL;
+    memset(out_list, 0, sizeof(*out_list));
+
+    int rc = dijun_collector_resolve_out_dir(cfg, out_list->out_dir, sizeof(out_list->out_dir), 0);
+    if (rc != 0) {
+        return (rc == -ENOENT) ? 0 : rc;
+    }
+    (void)query_free_bytes(cfg, out_list->out_dir, &out_list->free_bytes);
+
+    int dfd = open_or_create_leaf_dir_ex(out_list->out_dir, 0, 0755, 1, 0);
+    if (dfd < 0) {
+        return (dfd == -ENOENT) ? 0 : dfd;
+    }
+    DIR *dp = fdopendir(dfd);
+    if (!dp) {
+        int e = errno;
+        close(dfd);
+        return -e;
+    }
+
+    size_t cap = 32U;
+    size_t cnt = 0U;
+    dijun_export_item_t *all = (dijun_export_item_t *)calloc(cap, sizeof(*all));
+    if (!all) {
+        closedir(dp);
+        return -ENOMEM;
+    }
+
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *name = de->d_name;
+        if (!is_valid_export_archive_name(name)) continue;
+        struct stat lst;
+        if (fstatat(dirfd(dp), name, &lst, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (!S_ISREG(lst.st_mode)) continue;
+        if (cnt == cap) {
+            if (cap >= 512U) break;
+            size_t ncap = cap * 2U;
+            dijun_export_item_t *np = (dijun_export_item_t *)realloc(all, ncap * sizeof(*all));
+            if (!np) break;
+            all = np;
+            cap = ncap;
+        }
+        memset(&all[cnt], 0, sizeof(all[cnt]));
+        snprintf(all[cnt].name, sizeof(all[cnt].name), "%.*s",
+                 (int)(sizeof(all[cnt].name) - 1U), name);
+        all[cnt].bytes = (lst.st_size > 0) ? (uint64_t)lst.st_size : 0ULL;
+        all[cnt].mtime_epoch = (int64_t)lst.st_mtime;
+        cnt++;
+    }
+    closedir(dp);
+
+    if (cnt > 1U) {
+        qsort(all, cnt, sizeof(dijun_export_item_t), cmp_export_item_desc);
+    }
+    out_list->total_count = (uint32_t)cnt;
+    uint32_t take = (cnt > DIJUN_MAX_LIST_EXPORTS) ? DIJUN_MAX_LIST_EXPORTS : (uint32_t)cnt;
+    out_list->count = take;
+    for (uint32_t i = 0U; i < take; ++i) {
+        out_list->items[i] = all[i];
+    }
+    free(all);
+    return 0;
+}
+
+int dijun_collector_delete_export(const dijun_collector_cfg_t *cfg,
+                                  const char *req_payload,
+                                  dijun_delete_export_res_t *out_res) {
+    if (!cfg || !out_res) return -EINVAL;
+    memset(out_res, 0, sizeof(*out_res));
+    if (!req_payload || !req_payload[0]) {
+        snprintf(out_res->err_msg, sizeof(out_res->err_msg), "缺少要删除的日志包文件名");
+        return -EINVAL;
+    }
+
+    char fname[160] = "";
+    const char *p = req_payload;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '{') {
+        if (!extract_json_str_field(p, "name", fname, sizeof(fname))) {
+            snprintf(out_res->err_msg, sizeof(out_res->err_msg), "删除请求缺少 name 字段");
+            return -EINVAL;
+        }
+    } else {
+        /* Reject any embedded CR/LF/dirty tail or oversized plain-text filename */
+        size_t fl = 0U;
+        while (p[fl] != '\0') {
+            if (p[fl] == '\r' || p[fl] == '\n') {
+                snprintf(out_res->err_msg, sizeof(out_res->err_msg),
+                         "拒绝删除: 文件名包含非法换行或脏尾");
+                return -EINVAL;
+            }
+            if (fl + 1U >= sizeof(fname)) {
+                snprintf(out_res->err_msg, sizeof(out_res->err_msg),
+                         "拒绝删除: 文件名超出长度上限");
+                return -EINVAL;
+            }
+            fname[fl] = p[fl];
+            fl++;
+        }
+        while (fl > 0U && (fname[fl - 1U] == ' ' || fname[fl - 1U] == '\t')) fl--;
+        fname[fl] = '\0';
+    }
+
+    if (!is_valid_export_archive_name(fname)) {
+        snprintf(out_res->err_msg, sizeof(out_res->err_msg),
+                 "拒绝删除: 仅允许删除 Download/DijunLogs 下单层 dijun-logs-*.tar.gz 归档");
+        return -EINVAL;
+    }
+
+    dijun_out_dir_diag_t out_diag;
+    memset(&out_diag, 0, sizeof(out_diag));
+    int rc = dijun_collector_resolve_out_dir_diag(cfg, out_res->out_dir, sizeof(out_res->out_dir), 0, &out_diag);
+    if (rc != 0) {
+        char diag_str[128] = "";
+        if (dijun_format_out_dir_diag(&out_diag, diag_str, sizeof(diag_str)) == 0 && diag_str[0]) {
+            snprintf(out_res->err_msg, sizeof(out_res->err_msg),
+                     "无法定位日志输出目录 (rc=%d, %s)", rc, diag_str);
+        } else {
+            snprintf(out_res->err_msg, sizeof(out_res->err_msg),
+                     "无法定位日志输出目录 (rc=%d)", rc);
+        }
+        return rc;
+    }
+
+    int dfd = open_or_create_leaf_dir(out_res->out_dir, 0, 0755);
+    if (dfd < 0) {
+        snprintf(out_res->err_msg, sizeof(out_res->err_msg), "日志目录校验失败 (rc=%d)", dfd);
+        return dfd;
+    }
+
+    int tfd = openat(dfd, fname, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (tfd < 0) {
+        int e = errno;
+        close(dfd);
+        snprintf(out_res->err_msg, sizeof(out_res->err_msg),
+                 (e == ELOOP) ? "拒绝删除符号链接目标" : "目标日志包不存在或无权访问");
+        return -e;
+    }
+
+    struct stat st;
+    if (fstat(tfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(tfd);
+        close(dfd);
+        snprintf(out_res->err_msg, sizeof(out_res->err_msg), "拒绝删除非常规文件");
+        return -EACCES;
+    }
+    struct stat lst;
+    if (fstatat(dfd, fname, &lst, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISREG(lst.st_mode) || lst.st_ino != st.st_ino || lst.st_dev != st.st_dev) {
+        close(tfd);
+        close(dfd);
+        snprintf(out_res->err_msg, sizeof(out_res->err_msg), "目标文件状态校验不一致，已取消删除");
+        return -EACCES;
+    }
+    uint64_t fsz = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+    close(tfd);
+
+    if (unlinkat(dfd, fname, 0) != 0) {
+        int e = errno;
+        close(dfd);
+        snprintf(out_res->err_msg, sizeof(out_res->err_msg), "删除文件失败 (errno=%d)", e);
+        return -e;
+    }
+    close(dfd);
+
+    snprintf(out_res->deleted_name, sizeof(out_res->deleted_name), "%.*s",
+             (int)(sizeof(out_res->deleted_name) - 1U), fname);
+    out_res->freed_bytes = fsz;
+    (void)query_free_bytes(cfg, out_res->out_dir, &out_res->free_bytes);
+    return 0;
 }
 
 int dijun_estimate_to_json(const dijun_estimate_res_t *res, char *out, size_t cap) {
@@ -2448,12 +4049,13 @@ int dijun_estimate_to_json(const dijun_estimate_res_t *res, char *out, size_t ca
     double min_mb = (double)res->min_free_bytes / (1024.0 * 1024.0);
     int n = snprintf(
         out, cap,
-        "{\"ok\":true,\"tier\":\"%s\",\"rawBytes\":%llu,\"rawMb\":\"%.2f\","
+        "{\"ok\":true,\"tier\":\"%s\",\"category\":\"%s\",\"rawBytes\":%llu,\"rawMb\":\"%.2f\","
         "\"estArchiveBytes\":%llu,\"estMb\":\"%.2f\",\"fileCount\":%u,"
         "\"skippedCount\":%u,\"symlinkRejected\":%u,\"deniedRejected\":%u,"
         "\"freeBytes\":%llu,\"freeMb\":\"%.1f\",\"minFreeBytes\":%llu,"
         "\"minFreeMb\":\"%.1f\",\"enoughSpace\":%s,\"outDir\":\"%s\"}",
         dijun_tier_to_str(res->tier),
+        dijun_cat_to_str(res->category),
         (unsigned long long)res->raw_bytes, raw_mb,
         (unsigned long long)res->est_archive_bytes, est_mb,
         res->file_count, res->skipped_count,
@@ -2469,11 +4071,12 @@ int dijun_record_status_to_json(const dijun_record_status_t *st, char *out, size
     if (!st || !out || cap < 96U) return -EINVAL;
     int n = snprintf(
         out, cap,
-        "{\"ok\":true,\"active\":%s,\"autoStopped\":%s,\"startWallSec\":%lld,"
+        "{\"ok\":true,\"active\":%s,\"autoStopped\":%s,\"category\":\"%s\",\"startWallSec\":%lld,"
         "\"elapsedSec\":%u,\"maxSec\":%u,\"remainingSec\":%u,"
         "\"baselineHilog\":%u,\"baselineFault\":%u}",
         st->active ? "true" : "false",
         st->auto_stopped ? "true" : "false",
+        dijun_cat_to_str(st->category),
         (long long)st->start_wall_sec,
         st->elapsed_sec, st->max_sec, st->remaining_sec,
         st->baseline_hilog_count, st->baseline_fault_count);
@@ -2483,7 +4086,7 @@ int dijun_record_status_to_json(const dijun_record_status_t *st, char *out, size
 int dijun_export_to_json(const dijun_export_res_t *res, char *out, size_t cap) {
     if (!res || !out || cap < 512U) return -EINVAL;
     char name_esc[256], path_esc[768], rom_esc[256], excl_esc[512];
-    char cnt_json[512];
+    char cnt_json[1024];
     dijun_json_escape(res->archive_name, name_esc, sizeof(name_esc));
     dijun_json_escape(res->archive_path, path_esc, sizeof(path_esc));
     dijun_json_escape(res->rom_version, rom_esc, sizeof(rom_esc));
@@ -2499,7 +4102,7 @@ int dijun_export_to_json(const dijun_export_res_t *res, char *out, size_t cap) {
     double arch_mb = (double)res->archive_bytes / (1024.0 * 1024.0);
     int n = snprintf(
         out, cap,
-        "{\"ok\":true,\"tier\":\"%s\",\"archiveName\":\"%s\",\"archivePath\":\"%s\","
+        "{\"ok\":true,\"tier\":\"%s\",\"category\":\"%s\",\"archiveName\":\"%s\",\"archivePath\":\"%s\","
         "\"archiveBytes\":%llu,\"archiveMb\":\"%.2f\",\"rawBytes\":%llu,"
         "\"fileCount\":%u,\"skippedCount\":%u,\"symlinkRejected\":%u,"
         "\"deniedRejected\":%u,\"romVersion\":\"%s\","
@@ -2508,6 +4111,7 @@ int dijun_export_to_json(const dijun_export_res_t *res, char *out, size_t cap) {
         "\"sanitizeCounts\":%s,\"excludedNotice\":\"%s\","
         "\"previewExcerpt\":\"%s\"}",
         dijun_tier_to_str(res->tier),
+        dijun_cat_to_str(res->category),
         name_esc, path_esc,
         (unsigned long long)res->archive_bytes, arch_mb,
         (unsigned long long)res->raw_bytes,
@@ -2518,5 +4122,89 @@ int dijun_export_to_json(const dijun_export_res_t *res, char *out, size_t cap) {
         res->record_elapsed_sec,
         (unsigned long long)res->san.total_redactions,
         cnt_json, excl_esc, pesc);
+    return (n > 0 && (size_t)n < cap) ? 0 : -ENOSPC;
+}
+
+int dijun_health_summary_to_json(const dijun_health_summary_t *hs, char *out, size_t cap) {
+    if (!hs || !out || cap < 256U) return -EINVAL;
+    char rom_esc[256], ker_esc[384], se_esc[64], dir_esc[512];
+    dijun_json_escape(hs->rom_version, rom_esc, sizeof(rom_esc));
+    dijun_json_escape(hs->kernel_version, ker_esc, sizeof(ker_esc));
+    dijun_json_escape(hs->selinux_mode, se_esc, sizeof(se_esc));
+    dijun_json_escape(hs->out_dir, dir_esc, sizeof(dir_esc));
+
+    double free_mb = (double)hs->free_bytes / (1024.0 * 1024.0);
+    size_t pos = 0U;
+    int n = snprintf(
+        out + pos, cap - pos,
+        "{\"ok\":true,\"romVersion\":\"%s\",\"kernelVersion\":\"%s\","
+        "\"selinuxMode\":\"%s\",\"pstoreCount\":%u,\"faultloggerCount\":%u,"
+        "\"latestFaultEpoch\":%lld,\"latestPstoreEpoch\":%lld,"
+        "\"avcDeniedCount\":%u,\"outDir\":\"%s\","
+        "\"freeBytes\":%llu,\"freeMb\":\"%.1f\",\"recentFaultProcs\":[",
+        rom_esc, ker_esc, se_esc,
+        hs->pstore_count, hs->faultlogger_count,
+        (long long)hs->latest_fault_epoch, (long long)hs->latest_pstore_epoch,
+        hs->avc_denied_count, dir_esc,
+        (unsigned long long)hs->free_bytes, free_mb);
+    if (n < 0 || pos + (size_t)n >= cap) return -ENOSPC;
+    pos += (size_t)n;
+
+    for (uint32_t i = 0U; i < hs->recent_fault_proc_count; ++i) {
+        char pesc[128];
+        dijun_json_escape(hs->recent_fault_procs[i], pesc, sizeof(pesc));
+        n = snprintf(out + pos, cap - pos, "%s\"%s\"", i ? "," : "", pesc);
+        if (n < 0 || pos + (size_t)n >= cap - 4U) return -ENOSPC;
+        pos += (size_t)n;
+    }
+    n = snprintf(out + pos, cap - pos, "]}");
+    if (n < 0 || pos + (size_t)n >= cap) return -ENOSPC;
+    return 0;
+}
+
+int dijun_export_list_to_json(const dijun_export_list_t *list, char *out, size_t cap) {
+    if (!list || !out || cap < 256U) return -EINVAL;
+    char dir_esc[512];
+    dijun_json_escape(list->out_dir, dir_esc, sizeof(dir_esc));
+    double free_mb = (double)list->free_bytes / (1024.0 * 1024.0);
+    size_t pos = 0U;
+    int n = snprintf(
+        out + pos, cap - pos,
+        "{\"ok\":true,\"outDir\":\"%s\",\"freeBytes\":%llu,\"freeMb\":\"%.1f\","
+        "\"count\":%u,\"totalCount\":%u,\"items\":[",
+        dir_esc, (unsigned long long)list->free_bytes, free_mb,
+        list->count, list->total_count);
+    if (n < 0 || pos + (size_t)n >= cap) return -ENOSPC;
+    pos += (size_t)n;
+
+    for (uint32_t i = 0U; i < list->count; ++i) {
+        char nesc[256];
+        dijun_json_escape(list->items[i].name, nesc, sizeof(nesc));
+        double mb = (double)list->items[i].bytes / (1024.0 * 1024.0);
+        n = snprintf(out + pos, cap - pos,
+                     "%s{\"name\":\"%s\",\"bytes\":%llu,\"sizeMb\":\"%.2f\",\"mtimeEpoch\":%lld}",
+                     i ? "," : "", nesc,
+                     (unsigned long long)list->items[i].bytes, mb,
+                     (long long)list->items[i].mtime_epoch);
+        if (n < 0 || pos + (size_t)n >= cap - 4U) return -ENOSPC;
+        pos += (size_t)n;
+    }
+    n = snprintf(out + pos, cap - pos, "]}");
+    if (n < 0 || pos + (size_t)n >= cap) return -ENOSPC;
+    return 0;
+}
+
+int dijun_delete_export_to_json(const dijun_delete_export_res_t *res, char *out, size_t cap) {
+    if (!res || !out || cap < 192U) return -EINVAL;
+    char nesc[256], dir_esc[512];
+    dijun_json_escape(res->deleted_name, nesc, sizeof(nesc));
+    dijun_json_escape(res->out_dir, dir_esc, sizeof(dir_esc));
+    double free_mb = (double)res->free_bytes / (1024.0 * 1024.0);
+    int n = snprintf(
+        out, cap,
+        "{\"ok\":true,\"deletedName\":\"%s\",\"freedBytes\":%llu,"
+        "\"freeBytes\":%llu,\"freeMb\":\"%.1f\",\"outDir\":\"%s\"}",
+        nesc, (unsigned long long)res->freed_bytes,
+        (unsigned long long)res->free_bytes, free_mb, dir_esc);
     return (n > 0 && (size_t)n < cap) ? 0 : -ENOSPC;
 }

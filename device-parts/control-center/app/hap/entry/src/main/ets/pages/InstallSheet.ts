@@ -2,8 +2,12 @@
  * InstallSheet.ts - Native HarmonyOS 7.0 package installation confirmation sheet.
  * Preserves P1-19 immutable per-page requestId / LocalStorage isolation.
  */
+import fileIo from "@ohos:file.fs";
+import hilog from "@ohos:hilog";
 import { ControlBridge } from "../model/ControlBridge";
+import type { InstallPackageResult } from "../model/ControlBridge";
 import {
+  MAX_INSTALL_STAGE_MODULES,
   claimPendingRequest,
   releaseClaimedForWindowRecreate,
   beginInstallRequestSubmission,
@@ -37,6 +41,7 @@ import {
 } from "../model/NativeUiKit";
 
 declare const ViewPU: any;
+declare const LocalStorage: any;
 declare const ObservedPropertySimplePU: any;
 declare const SubscriberManager: any;
 declare const Column: any;
@@ -71,6 +76,89 @@ function isApkPath(uri: string): boolean {
   return s.length > 4 && s.substring(s.length - 4) === ".apk";
 }
 
+function hasSupportedPkgSuffix(name: string, multiModule: boolean): boolean {
+  const low = String(name || "").trim().toLowerCase();
+  if (low.length < 5) return false;
+  const ext = low.substring(low.length - 4);
+  if (multiModule) {
+    return ext === ".hap" || ext === ".hsp";
+  }
+  return ext === ".hap" || ext === ".hsp" || ext === ".app" || ext === ".apk";
+}
+
+function isSafeStagedFilename(name: string, multiModule: boolean): boolean {
+  if (!name || name.length < 5 || name.length > 180 || name[0] === ".") return false;
+  if (name.indexOf("..") >= 0 || name.indexOf("/") >= 0 || name.indexOf("\\") >= 0) return false;
+  for (let i = 0; i < name.length; ++i) {
+    const c = name.charCodeAt(i);
+    const ok = (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) ||
+      (c >= 0x30 && c <= 0x39) || c === 0x2e || c === 0x5f || c === 0x2d;
+    if (!ok) return false;
+  }
+  return hasSupportedPkgSuffix(name, multiModule);
+}
+
+function decodeUriBasename(uri: string): string {
+  const s = String(uri || "").trim();
+  const idx = s.lastIndexOf("/");
+  const raw = idx >= 0 && idx + 1 < s.length ? s.substring(idx + 1) : s;
+  try {
+    return decodeURIComponent(raw);
+  } catch (_e) {
+    return raw;
+  }
+}
+
+export function isAuthorizedSandboxFileUri(uri: string): boolean {
+  const s = String(uri || "").trim();
+  if (s.length <= 8 || s.substring(0, 7).toLowerCase() !== "file://") return false;
+  /* Explicitly exclude empty-authority file:///... (e.g. file:///storage/...) so native
+   * control_bridge & AnCoFusionBridge paths continue handling local storage .hap/.apk files. */
+  if (s.charCodeAt(7) === 0x2f) return false;
+  const slashIdx = s.indexOf("/", 7);
+  if (slashIdx <= 7 || slashIdx + 1 >= s.length) return false;
+  const authority = s.substring(7, slashIdx).trim().toLowerCase();
+  if (authority.length === 0 || authority === "docs" || authority === "media") return false;
+  return true;
+}
+
+function shouldUseFdStagedInstall(rec: InstallRequestRecord): boolean {
+  if (rec.streamUriConflict || rec.urisOverflow || rec.orderedFilesOverflow) return true;
+  if (rec.isMultiModule) return true;
+  if (Array.isArray(rec.uris) && (rec.uris.length > 1 || rec.uris.length > MAX_INSTALL_STAGE_MODULES)) return true;
+  if (Array.isArray(rec.orderedFiles) && rec.orderedFiles.length > MAX_INSTALL_STAGE_MODULES) return true;
+  if (isAuthorizedSandboxFileUri(rec.uri)) return true;
+  if (Array.isArray(rec.uris)) {
+    for (let i = 0; i < rec.uris.length; ++i) {
+      if (isAuthorizedSandboxFileUri(rec.uris[i])) return true;
+    }
+  }
+  return false;
+}
+
+function storageHasKey(ls: any, key: string): boolean {
+  if (!ls || typeof ls !== "object") return false;
+  if (typeof ls.has === "function") {
+    try {
+      return Boolean(ls.has(key));
+    } catch (_eHas) {
+    }
+  }
+  if (typeof ls.get === "function") {
+    try {
+      return ls.get(key) !== undefined;
+    } catch (_eGet) {
+    }
+  }
+  return false;
+}
+
+function storageHasInstallBindingKey(ls: any): boolean {
+  return storageHasKey(ls, "boundInstallRequestId") ||
+    storageHasKey(ls, "boundInstallAbilityId") ||
+    storageHasKey(ls, "abilityInstanceId");
+}
+
 export class InstallSheet extends ViewPU {
   private bridge: ControlBridge;
   private obsList: any[];
@@ -82,6 +170,9 @@ export class InstallSheet extends ViewPU {
   private readonly boundUri: string;
   private readonly boundFileName: string;
   private readonly boundSource: string;
+  private readonly boundIsMulti: boolean;
+  private readonly boundModuleCount: number;
+  private readonly hasValidRequest: boolean;
   private explicitlyCancelled: boolean = false;
   private safeAreaListener: ((topVp: number, botVp: number, leftVp: number, rightVp: number) => void) | undefined = undefined;
   private darkModeListener: ((dark: boolean) => void) | undefined = undefined;
@@ -110,16 +201,68 @@ export class InstallSheet extends ViewPU {
 
     /* P1-19: Strict deterministic per-page binding priority:
      * 1) Explicit params.requestId -> atomic claim by ID
-     * 2) Per-Ability LocalStorage ("boundInstallRequestId") -> atomic claim by ID
-     * 3) Production zero-arg route factory -> atomic FIFO claimPendingRequest() (consumed on claim) */
+     * 2) Probe [argStorage, params?.localStorage, ctxSharedStorage, LocalStorage.getShared(), this.localStorage_]
+     *    in order: skip completely empty default storages lacking install-binding keys,
+     *    but STOP immediately (Fail-Closed, NEVER fall back further or to FIFO!) on the first
+     *    storage that explicitly contains boundInstallRequestId / boundInstallAbilityId / abilityInstanceId.
+     * 3) Only when NO candidate storage declares any install-binding key -> atomic FIFO claimPendingRequest(). */
+    let ctxSharedStorage: any = undefined;
+    try {
+      if (typeof (this as any).getUIContext === "function") {
+        const uiCtx = (this as any).getUIContext();
+        if (uiCtx && typeof uiCtx.getSharedLocalStorage === "function") {
+          ctxSharedStorage = uiCtx.getSharedLocalStorage();
+        }
+      }
+    } catch (_eCtxLs) {
+    }
+    let globalSharedStorage: any = undefined;
+    try {
+      if (typeof LocalStorage !== "undefined" && typeof LocalStorage.getShared === "function") {
+        globalSharedStorage = LocalStorage.getShared();
+      }
+    } catch (_eSharedLs) {
+    }
+    const candidates: Array<{ tag: string; ls: any }> = [
+      { tag: "arg", ls: localStorage },
+      { tag: "params", ls: params && params.localStorage },
+      { tag: "ctx", ls: ctxSharedStorage },
+      { tag: "shared", ls: globalSharedStorage },
+      { tag: "self", ls: (this as any).localStorage_ }
+    ];
+    let selectedStorage: any = undefined;
+    let selectedTag = "none";
+    const seenStorages: any[] = [];
+    for (let i = 0; i < candidates.length; ++i) {
+      const cand = candidates[i].ls;
+      if (!cand || typeof cand !== "object") continue;
+      if (seenStorages.indexOf(cand) >= 0) continue;
+      seenStorages.push(cand);
+      if (storageHasInstallBindingKey(cand)) {
+        selectedStorage = cand;
+        selectedTag = candidates[i].tag;
+        break;
+      }
+    }
     let boundRec: InstallRequestRecord | undefined = undefined;
-    const storage = localStorage || (params && params.localStorage) || (this as any).localStorage_;
     const explicit = params && typeof params.requestId === "string" ? params.requestId.trim() : undefined;
-    if (storage) {
-      const id = typeof storage.get === "function" ? storage.get("boundInstallRequestId") : undefined;
-      const owner = typeof storage.get === "function" ? storage.get("abilityInstanceId") : undefined;
+    let hasReqIdInStorage = false;
+    if (selectedStorage) {
+      let id: any = undefined;
+      let owner: any = undefined;
+      try {
+        id = typeof selectedStorage.get === "function" ? selectedStorage.get("boundInstallRequestId") : undefined;
+      } catch (_eId) {
+      }
+      try {
+        owner = typeof selectedStorage.get === "function"
+          ? (selectedStorage.get("abilityInstanceId") ?? selectedStorage.get("boundInstallAbilityId"))
+          : undefined;
+      } catch (_eOwner) {
+      }
+      hasReqIdInStorage = (typeof id === "string" && id.trim().length > 0);
       if (typeof id === "string" && (explicit === undefined || explicit === id)) {
-        boundRec = claimPendingRequest(id, owner);
+        boundRec = claimPendingRequest(id, typeof owner === "string" ? owner : undefined);
       }
     } else {
       boundRec = claimPendingRequest(explicit);
@@ -130,17 +273,59 @@ export class InstallSheet extends ViewPU {
     this.boundUri = boundRec ? boundRec.uri : "";
     this.boundFileName = boundRec ? boundRec.fileName : extractFileName(this.boundUri);
     this.boundSource = boundRec ? boundRec.source : "未知来源";
+    this.boundIsMulti = Boolean(boundRec && boundRec.isMultiModule);
+    const ordLen = (boundRec && Array.isArray(boundRec.orderedFiles)) ? boundRec.orderedFiles.length : 0;
+    const uriLen = (boundRec && Array.isArray(boundRec.uris)) ? boundRec.uris.length : 0;
+    const hasPrecheckConflict = Boolean(boundRec && boundRec.streamUriConflict);
+    const hasPrecheckOverflow = Boolean(
+      boundRec && (
+        boundRec.urisOverflow ||
+        boundRec.orderedFilesOverflow ||
+        uriLen > MAX_INSTALL_STAGE_MODULES ||
+        ordLen > MAX_INSTALL_STAGE_MODULES
+      )
+    );
+    this.boundModuleCount = ordLen > 0 ? ordLen : uriLen;
+    this.hasValidRequest = (
+      this.boundRequestId.length > 0 &&
+      this.boundUri.length > 0 &&
+      !hasPrecheckConflict &&
+      !hasPrecheckOverflow
+    );
+    try {
+      hilog.info(
+        0xD148,
+        "DeviceServices",
+        "InstallSheet bind src=%{public}s hasArg=%{public}d hasCtxLs=%{public}d hasSharedLs=%{public}d hasReqId=%{public}d bound=%{public}d multi=%{public}d",
+        selectedTag,
+        localStorage ? 1 : 0,
+        ctxSharedStorage ? 1 : 0,
+        globalSharedStorage ? 1 : 0,
+        hasReqIdInStorage ? 1 : 0,
+        this.hasValidRequest ? 1 : 0,
+        this.boundIsMulti ? 1 : 0
+      );
+    } catch (_eLog) {
+    }
 
     this.__requestIdLabel = this.mkObs(this.boundRequestId.length > 0 ? this.boundRequestId : "未绑定请求");
     this.__pkgSource = this.mkObs(this.boundSource);
-    this.__pkgUri = this.mkObs(this.boundUri.length > 0 ? this.boundUri : "等待选择安装包文件");
+    this.__pkgUri = this.mkObs(this.boundUri.length > 0 ? this.boundUri : "未接收到安装包，请返回重试");
     this.__pkgName = this.mkObs(this.boundFileName);
     this.__busy = this.mkObs(false);
-    this.__isError = this.mkObs(false);
+    this.__isError = this.mkObs(!this.hasValidRequest);
     this.__statusMsg = this.mkObs(
-      this.boundUri.length > 0
-        ? "请核对来源与文件名后，点击下方按钮确认安装"
-        : "支持安装 .hap、.hsp、.app 与 .apk 格式的应用安装包"
+      hasPrecheckConflict
+        ? "安装包主文件与授权列表不一致，已中止"
+        : (hasPrecheckOverflow
+          ? "单次安装模块数量超过上限，已中止"
+          : (this.hasValidRequest
+            ? (this.boundIsMulti
+              ? (this.boundModuleCount > 0
+                ? "检测到多模块安装包（共 " + String(this.boundModuleCount) + " 个模块），请核对来源后点击确认安装"
+                : "检测到多模块安装包，请核对来源后点击确认安装")
+              : "请核对来源与文件名后，点击下方按钮确认安装")
+            : "未接收到安装包，请返回重试"))
     );
     this.safeAreaListener = (topVp: number, botVp: number, leftVp: number, rightVp: number) => {
       if (!this.disposed) {
@@ -230,13 +415,111 @@ export class InstallSheet extends ViewPU {
     return this.boundUri;
   }
 
+  isConfirmEnabled(): boolean {
+    return this.hasValidRequest && !Boolean(this.__busy.get());
+  }
+
+  private async runFdStagedInstallAsync(rec: InstallRequestRecord): Promise<InstallPackageResult> {
+    if (rec.streamUriConflict) {
+      return { ok: false, code: -22, message: "安装包主文件与授权列表不一致，已中止" };
+    }
+    const orderedFiles = Array.isArray(rec.orderedFiles) ? rec.orderedFiles : [];
+    const uris: string[] = (Array.isArray(rec.uris) && rec.uris.length > 0)
+      ? rec.uris.slice()
+      : (rec.uri && hasSupportedPkgSuffix(decodeUriBasename(rec.uri), rec.isMultiModule) ? [rec.uri] : []);
+    if (rec.urisOverflow || rec.orderedFilesOverflow ||
+        uris.length > MAX_INSTALL_STAGE_MODULES ||
+        orderedFiles.length > MAX_INSTALL_STAGE_MODULES) {
+      return { ok: false, code: -22, message: "单次安装模块数量超过上限，已中止" };
+    }
+    if (uris.length === 0) {
+      return { ok: false, code: -22, message: "缺少逐文件读取授权，请更新来源应用后重试" };
+    }
+    if (orderedFiles.length > 0 && orderedFiles.length !== uris.length) {
+      return { ok: false, code: -22, message: "安装包模块清单与授权文件数量不一致，已中止" };
+    }
+    const isMultiBatch = uris.length > 1 || rec.isMultiModule;
+    const filenames: string[] = [];
+    const seenLower: Set<string> = new Set();
+    for (let i = 0; i < uris.length; ++i) {
+      const base = decodeUriBasename(uris[i]);
+      const expected = orderedFiles.length === uris.length ? orderedFiles[i] : base;
+      if (!expected || !isSafeStagedFilename(expected, isMultiBatch) || (base.length > 0 && base !== expected)) {
+        return { ok: false, code: -22, message: "安装包文件名校验未通过，已中止" };
+      }
+      const low = expected.toLowerCase();
+      if (seenLower.has(low)) {
+        return { ok: false, code: -17, message: "安装包列表中存在重复模块文件，已中止" };
+      }
+      seenLower.add(low);
+      filenames.push(expected);
+    }
+
+    if (!fileIo || typeof fileIo.openSync !== "function") {
+      return { ok: false, code: -38, message: "系统文件授权读取能力不可用，无法打开安装包" };
+    }
+    const readOnlyMode = (fileIo.OpenMode && typeof fileIo.OpenMode.READ_ONLY === "number")
+      ? fileIo.OpenMode.READ_ONLY
+      : 0;
+    const openedFiles: any[] = [];
+    const fds: number[] = [];
+    try {
+      for (let i = 0; i < uris.length; ++i) {
+        let opened: any = undefined;
+        try {
+          opened = fileIo.openSync(uris[i], readOnlyMode);
+        } catch (openErr: any) {
+          const ec = (openErr && typeof openErr.code === "number") ? openErr.code : -13;
+          try {
+            hilog.error(
+              0xD148,
+              "DeviceServices",
+              "InstallSheet openSync failed idx=%{public}d total=%{public}d code=%{public}d",
+              i,
+              uris.length,
+              Number(ec)
+            );
+          } catch (_eLog) {
+          }
+          return {
+            ok: false,
+            code: ec,
+            message: "无法读取已授权的安装包文件，请确认文件存在且已授予读取权限"
+          };
+        }
+        const fdVal = (opened && typeof opened.fd === "number") ? opened.fd : -1;
+        if (fdVal < 0) {
+          if (opened !== undefined) {
+            try {
+              if (typeof fileIo.closeSync === "function") fileIo.closeSync(opened);
+            } catch (_eC) {
+            }
+          }
+          return { ok: false, code: -9, message: "打开授权安装包返回无效文件句柄，已中止" };
+        }
+        openedFiles.push(opened);
+        fds.push(fdVal);
+      }
+      return await this.bridge.installStagedFdsAsync(fds, filenames);
+    } finally {
+      for (let i = openedFiles.length - 1; i >= 0; --i) {
+        try {
+          if (fileIo && typeof fileIo.closeSync === "function") {
+            fileIo.closeSync(openedFiles[i]);
+          }
+        } catch (_eClose) {
+        }
+      }
+    }
+  }
+
   private confirmInstallAsync(): void {
     if (this.__busy.get()) return;
     /* P1-19: Atomically verify & lock single-submission state by boundRequestId. */
     const guard = beginInstallRequestSubmission(this.boundRequestId);
     if (!guard.ok || !guard.record || guard.record.uri.length === 0) {
       this.__isError.set(true);
-      this.__statusMsg.set(sanitizeUserMessage(guard.reason || "", "未检测到有效的安装请求，已自动拒绝"));
+      this.__statusMsg.set(sanitizeUserMessage(guard.reason || "", "未接收到安装包，请返回重试"));
       return;
     }
     const targetUri = guard.record.uri;
@@ -246,9 +529,11 @@ export class InstallSheet extends ViewPU {
     this.__isError.set(false);
     this.__statusMsg.set("正在提交安装请求并校验文件，请稍候...");
 
-    const p = isApkPath(targetUri)
-      ? this.bridge.getAnCoFusionBridge().installApkAsync(targetUri, { requestId: this.boundRequestId })
-      : this.bridge.installPackageAsync(targetUri);
+    const p = shouldUseFdStagedInstall(guard.record)
+      ? this.runFdStagedInstallAsync(guard.record)
+      : (isApkPath(targetUri)
+        ? this.bridge.getAnCoFusionBridge().installApkAsync(targetUri, { requestId: this.boundRequestId })
+        : this.bridge.installPackageAsync(targetUri));
 
     p.then((res) => {
       if (this.boundRequestId.length > 0) {
@@ -475,23 +760,26 @@ export class InstallSheet extends ViewPU {
     this.observeComponentCreation2(() => {
       const th = getThemePalette(getDark());
       const busy = Boolean(this.__busy.get());
-      Button.createWithChild({ type: ButtonType.Normal, stateEffect: !busy });
+      const canConfirm = this.hasValidRequest && !busy;
+      Button.createWithChild({ type: ButtonType.Normal, stateEffect: canConfirm });
+      Button.enabled(canConfirm);
       Button.width("100%");
       Button.constraintSize({ minHeight: 44 });
       Button.padding({ left: 16, right: 16, top: 10, bottom: 10 });
-      Button.backgroundColor(busy ? th.disabledBg : th.accent);
+      Button.backgroundColor(canConfirm ? th.accentSolidBg : th.disabledBg);
       Button.borderRadius(CARD_RADIUS);
       Button.onClick(() => { this.confirmInstallAsync(); });
     }, Button);
     this.observeComponentCreation2(() => {
       const th = getThemePalette(getDark());
       const busy = Boolean(this.__busy.get());
+      const canConfirm = this.hasValidRequest && !busy;
       Text.create(busy ? "正在提交校验..." : "确认执行校验与安装");
       Text.width("100%");
       Text.fontSize(TITLE_FP);
       Text.maxFontScale(MAX_FONT_SCALE);
       Text.fontWeight(FontWeight.Medium);
-      Text.fontColor(busy ? th.disabledText : "#FFFFFF");
+      Text.fontColor(canConfirm ? "#FFFFFF" : th.disabledText);
       Text.textAlign(TextAlign.Center);
       Text.maxLines(2);
       Text.textOverflow({ overflow: TextOverflow.Ellipsis });
@@ -533,7 +821,7 @@ export class InstallSheet extends ViewPU {
 }
 
 registerNamedRoute((localStorage?: any) => new InstallSheet(undefined, {}, localStorage), "", {
-  bundleName: "org.uniohos.device.services",
+  bundleName: "org.paeoniaos.device.services",
   moduleName: "entry",
   pagePath: "pages/InstallSheet",
   pageFullPath: "entry/src/main/ets/pages/InstallSheet",

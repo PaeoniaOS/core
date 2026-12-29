@@ -153,7 +153,7 @@ static int spat_sync_dax3_mutex(struct dijun_spat_worker *w,
         return -EBUSY;
     }
     if (!bypass_dax3 && w->dax3_mutex_held) {
-        /* Fail-Closed (R4P10-r3 P1-1): peer refused to clear DAX3 bypass -> drop link
+        /* Fail-Closed (R4P10-r3 P1-1): peer refused to clear spatial audio effect bypass -> drop link
          * so bridge SessionReaper can also reclaim on EOF, and propagate -EBUSY! */
         if (w->audio_mutex_fd >= 0) {
             close(w->audio_mutex_fd);
@@ -318,7 +318,7 @@ static void spat_handle_client_msg(struct dijun_spat_worker *w, int cfd)
                                creq.enable_head_track != 0u);
         struct dijun_spat_state_resp st;
         xr_spat_get_state(&w->eng, &st);
-        /* Fail-Closed (W6 P1-03): NEVER acquire or retain DAX3 bypass unless brand is verified
+        /* Fail-Closed (W6 P1-03): NEVER acquire or retain spatial audio effect bypass unless brand is verified
          * AND real libswspatializeraidl engine is active (never in PASSTHROUGH_FALLBACK/init error). */
         bool engine_ready = (rc == 0) &&
                             (st.brand_verified != 0u) &&
@@ -330,7 +330,7 @@ static void spat_handle_client_msg(struct dijun_spat_worker *w, int cfd)
                                            want_bypass && (creq.enable_head_track != 0u),
                                            want_bypass ? creq.bt_codec_type : DIJUN_BT_CODEC_UNKNOWN);
             if (mrc != 0) {
-                /* Fail-Closed (R4P10-r3 P1-1): NEVER leave spatializer active on DAX3 mutex
+                /* Fail-Closed (R4P10-r3 P1-1): NEVER leave spatializer active on spatial audio effect mutex
                  * acquire OR release failure; keep safe disabled state and return error! */
                 (void)xr_spat_configure(&w->eng, creq.sample_rate_hz, creq.input_channels,
                                         creq.bt_codec_type, false, false);
@@ -385,7 +385,7 @@ static void spat_handle_client_msg(struct dijun_spat_worker *w, int cfd)
                                            want_bypass ? st.bt_codec_type : DIJUN_BT_CODEC_UNKNOWN);
             if (mrc != 0) {
                 /* Fail-Closed (R4P10-r3 P1-1): keep spatializer safely disabled and propagate
-                 * explicit negative error whether DAX3 mutex acquire OR release failed! */
+                 * explicit negative error whether spatial audio effect mutex acquire OR release failed! */
                 (void)xr_spat_configure(&w->eng, pre_st.sample_rate_hz, pre_st.input_channels,
                                         pre_st.bt_codec_type, false, false);
                 if (rc == 0) rc = mrc;
@@ -420,7 +420,7 @@ static void spat_handle_client_msg(struct dijun_spat_worker *w, int cfd)
             struct dijun_spat_state_resp st;
             xr_spat_get_state(&w->eng, &st);
             if (w->dax3_mutex_held && st.engine_state != XR_SPAT_STATE_LIBSWSPATIALIZERAIDL) {
-                /* Engine degraded to PASSTHROUGH_FALLBACK mid-stream -> release DAX3 bypass immediately */
+                /* Engine degraded to PASSTHROUGH_FALLBACK mid-stream -> release spatial audio effect bypass immediately */
                 (void)spat_sync_dax3_mutex(w, false, false, DIJUN_BT_CODEC_UNKNOWN);
             }
             orh.frames          = phdr.frames;

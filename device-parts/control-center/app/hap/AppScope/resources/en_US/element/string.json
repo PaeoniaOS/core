@@ -2,7 +2,15 @@
   "string": [
     {
       "name": "app_name",
-      "value": "Device Services"
+      "value": "PaeoniaOS Device Services"
+    },
+    {
+      "name": "LocalBackup_label",
+      "value": "Local Encrypted Backup & Restore"
+    },
+    {
+      "name": "LocalBackup_summary",
+      "value": "AES-256-GCM chunked authenticated encryption for HDC, OTG USB drives, and LAN fnOS NAS"
     }
   ]
 }

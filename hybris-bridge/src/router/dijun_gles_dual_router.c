@@ -79,6 +79,20 @@ static uintptr_t gles_noop_stub(void) {
     return 0U;
 }
 
+static void publish_gles_table_unlocked(void *const tmp[DIJUN_GLES_DUAL_SYM_COUNT]) {
+    for (size_t i = 0; i < DIJUN_GLES_DUAL_SYM_COUNT; ++i) {
+        __atomic_store_n(&g_dijun_gles_targets[i],
+                         tmp[i] ? tmp[i] : (void *)gles_noop_stub,
+                         __ATOMIC_RELEASE);
+    }
+}
+
+static void publish_gles_noop_unlocked(void) {
+    for (size_t i = 0; i < DIJUN_GLES_DUAL_SYM_COUNT; ++i) {
+        __atomic_store_n(&g_dijun_gles_targets[i], (void *)gles_noop_stub, __ATOMIC_RELEASE);
+    }
+}
+
 static void load_fallback_gles_unlocked(dijun_router_decision_t *dec, int gles_ver, const char *why) {
     if (why && why[0]) {
         dijun_router_mark_fallback(dec, why);
@@ -103,17 +117,48 @@ static void load_fallback_gles_unlocked(dijun_router_decision_t *dec, int gles_v
             env_sec, data_sec, sb_sec, ven_sec, "dijun_gles_ensure_slot", (const void *)dijun_gles_ensure_slot);
     }
     if (!h) {
-        dijun_trace_logf("GLES_FB", -1, "dlopen fallback GLESv%d failed: %s", gles_ver, dlerror());
-        for (size_t i = 0; i < DIJUN_GLES_DUAL_SYM_COUNT; ++i) {
-            __atomic_store_n(&g_dijun_gles_targets[i], (void *)gles_noop_stub, __ATOMIC_RELEASE);
-        }
+        dijun_trace_logf("GLES_FB", -1, "dlopen fallback GLESv%d unavailable", gles_ver);
+        publish_gles_noop_unlocked();
         return;
     }
     g_fb_gles_hdl = h;
+    void *tmp[DIJUN_GLES_DUAL_SYM_COUNT];
     for (size_t i = 0; i < DIJUN_GLES_DUAL_SYM_COUNT; ++i) {
-        void *fn = dlsym(h, g_dijun_gles_sym_names[i]);
-        __atomic_store_n(&g_dijun_gles_targets[i], fn ? fn : (void *)gles_noop_stub, __ATOMIC_RELEASE);
+        tmp[i] = dlsym(h, g_dijun_gles_sym_names[i]);
     }
+    publish_gles_table_unlocked(tmp);
+}
+
+static int load_angle_gles_unlocked(int auto_fallback_allowed, char *reason_out, size_t reason_cap) {
+    void *vk_h = NULL;
+    void *gles_h = NULL;
+    void *egl_h = NULL;
+    /* P0-2: Share the exact process-level atomic triad latch (validates VK+GLES+EGL). */
+    int st = dijun_angle_triad_resolve_once(auto_fallback_allowed,
+                                            "dijun_gles_ensure_slot",
+                                            (const void *)dijun_gles_ensure_slot,
+                                            &vk_h, &gles_h, &egl_h,
+                                            reason_out, reason_cap);
+    if (st != DIJUN_ANGLE_TRIAD_READY || !gles_h) {
+        return st;
+    }
+    /* P0-5: Stage all 358 lookups locally BEFORE publishing to g_dijun_gles_targets[]. */
+    void *tmp[DIJUN_GLES_DUAL_SYM_COUNT];
+    size_t resolved = 0U;
+    for (size_t i = 0; i < DIJUN_GLES_DUAL_SYM_COUNT; ++i) {
+        tmp[i] = dlsym(gles_h, g_dijun_gles_sym_names[i]);
+        if (tmp[i]) resolved++;
+    }
+    if (resolved == 0U) {
+        if (reason_out && reason_cap) {
+            snprintf(reason_out, reason_cap, "angle_gles_syms_missing");
+        }
+        return auto_fallback_allowed
+            ? DIJUN_ANGLE_TRIAD_FALLBACK_MALI
+            : DIJUN_ANGLE_TRIAD_FAIL_CLOSED;
+    }
+    publish_gles_table_unlocked(tmp);
+    return DIJUN_ANGLE_TRIAD_READY;
 }
 
 static void init_gles_dual_unlocked(int gles_ver) {
@@ -127,34 +172,63 @@ static void init_gles_dual_unlocked(int gles_ver) {
 
     if (dec.selected_engine == DIJUN_ENGINE_PANVK_FALLBACK) {
         load_fallback_gles_unlocked(&dec, gles_ver, NULL);
-        g_gles_inited = 1;
+        __atomic_store_n(&g_gles_inited, 1, __ATOMIC_RELEASE);
         return;
+    }
+
+    if (dec.selected_engine == DIJUN_ENGINE_ANGLE_PANVK) {
+        char areason[64] = {0};
+        int ast = load_angle_gles_unlocked(dec.auto_fallback_allowed, areason, sizeof(areason));
+        if (ast == DIJUN_ANGLE_TRIAD_READY) {
+            dijun_trace_logf("GLES_INIT", (int32_t)DIJUN_ENGINE_ANGLE_PANVK,
+                             "ver=%d angle_panvk_ready", gles_ver);
+            __atomic_store_n(&g_gles_inited, 1, __ATOMIC_RELEASE);
+            return;
+        }
+        if (ast == DIJUN_ANGLE_TRIAD_FALLBACK_MALI || dec.auto_fallback_allowed) {
+            dijun_router_mark_mali_fallback(&dec, areason[0] ? areason : "angle_load_failed");
+            dec.auto_fallback_allowed = 0; /* single-hop angle -> mali only */
+            /* Fall through directly into Mali initialization below */
+        } else {
+            dijun_trace_logf("GLES_ANGLE_FAIL", -1, "ver=%d reason=%s action=fail_closed",
+                             gles_ver, areason[0] ? areason : "angle_load_failed");
+            publish_gles_noop_unlocked();
+            __atomic_store_n(&g_gles_inited, 1, __ATOMIC_RELEASE);
+            return;
+        }
     }
 
     if (dijun_router_begin_mali_init(&dec) != 0) {
         load_fallback_gles_unlocked(&dec, gles_ver, NULL);
-        g_gles_inited = 1;
+        __atomic_store_n(&g_gles_inited, 1, __ATOMIC_RELEASE);
         return;
     }
 
     char err[256] = {};
     dijun_mali_runtime_t *rt = dijun_mali_runtime_acquire(err, sizeof(err));
     if (!rt) {
+        dijun_trace_logf("GLES_INIT", -1, "ver=%d mali_runtime_acquire failed: %s",
+                         gles_ver, err[0] ? err : "mali_runtime_acquire_failed");
+        if (dec.fallback_triggered) {
+            dijun_trace_logf("GLES_ANGLE_FB", -1, "ver=%d mali_fallback_acquire_failed action=fail_closed", gles_ver);
+            publish_gles_noop_unlocked();
+            __atomic_store_n(&g_gles_inited, 1, __ATOMIC_RELEASE);
+            return;
+        }
         if (dec.auto_fallback_allowed) {
             dijun_router_end_mali_init(&dec, 0, err[0] ? err : "mali_runtime_acquire_failed");
             load_fallback_gles_unlocked(&dec, gles_ver, NULL);
         } else {
             dijun_router_end_mali_init(&dec, 0, "mali_only_acquire_failed");
-            for (size_t i = 0; i < DIJUN_GLES_DUAL_SYM_COUNT; ++i) {
-                __atomic_store_n(&g_dijun_gles_targets[i], (void *)gles_noop_stub, __ATOMIC_RELEASE);
-            }
+            publish_gles_noop_unlocked();
         }
-        g_gles_inited = 1;
+        __atomic_store_n(&g_gles_inited, 1, __ATOMIC_RELEASE);
         return;
     }
 
     typedef void *(*gpa_fn_t)(const char *);
     gpa_fn_t fn_gpa = (gpa_fn_t)dijun_bionic_ns_dlsym_wrapped(rt->ns, rt->mali_dso, "eglGetProcAddress");
+    void *tmp[DIJUN_GLES_DUAL_SYM_COUNT];
     size_t resolved = 0;
     for (size_t i = 0; i < DIJUN_GLES_DUAL_SYM_COUNT; ++i) {
         const char *nm = g_dijun_gles_sym_names[i];
@@ -173,34 +247,38 @@ static void init_gles_dual_unlocked(int gles_ver) {
                 w = (void *)dijun_gles_wrap_debug_message_callback_khr;
             }
         }
-        __atomic_store_n(&g_dijun_gles_targets[i], w ? w : (void *)gles_noop_stub, __ATOMIC_RELEASE);
+        tmp[i] = w;
     }
 
     if (resolved == 0) {
         if (dec.auto_fallback_allowed) {
             dijun_router_end_mali_init(&dec, 0, "mali_gles_symbols_missing");
             load_fallback_gles_unlocked(&dec, gles_ver, NULL);
-            g_gles_inited = 1;
+            __atomic_store_n(&g_gles_inited, 1, __ATOMIC_RELEASE);
             return;
         }
     }
 
+    publish_gles_table_unlocked(tmp);
     dijun_router_end_mali_init(&dec, 1, NULL);
-    g_gles_inited = 1;
+    __atomic_store_n(&g_gles_inited, 1, __ATOMIC_RELEASE);
 }
 
 void *dijun_gles_ensure_slot(uint32_t slot_idx, int gles_ver) {
     if (slot_idx >= DIJUN_GLES_DUAL_SYM_COUNT) {
         return (void *)gles_noop_stub;
     }
-    void *cur = __atomic_load_n(&g_dijun_gles_targets[slot_idx], __ATOMIC_ACQUIRE);
-    if (cur) return cur;
+    /* P0-5: NEVER read g_dijun_gles_targets[] lock-free before g_gles_inited is released! */
+    if (__atomic_load_n(&g_gles_inited, __ATOMIC_ACQUIRE) != 0) {
+        void *cur = __atomic_load_n(&g_dijun_gles_targets[slot_idx], __ATOMIC_ACQUIRE);
+        if (cur) return cur;
+    }
 
     pthread_mutex_lock(&g_gles_lock);
-    if (!g_gles_inited) {
+    if (__atomic_load_n(&g_gles_inited, __ATOMIC_RELAXED) == 0) {
         init_gles_dual_unlocked(gles_ver);
     }
-    cur = __atomic_load_n(&g_dijun_gles_targets[slot_idx], __ATOMIC_RELAXED);
+    void *cur = __atomic_load_n(&g_dijun_gles_targets[slot_idx], __ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_gles_lock);
     return cur ? cur : (void *)gles_noop_stub;
 }
@@ -219,11 +297,12 @@ void dijun_gles_reset_for_test(void) {
         dlclose(g_fb_gles_hdl);
         g_fb_gles_hdl = NULL;
     }
+    dijun_angle_triad_reset_for_test();
     __atomic_store_n(&g_mali_gles_debug_cb_core, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_mali_gles_debug_cb_khr, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_gles_test_wrap_host_override, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_gles_test_wrap_host_hook, NULL, __ATOMIC_RELEASE);
-    g_gles_inited = 0;
+    __atomic_store_n(&g_gles_inited, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_gles_lock);
 }
 
@@ -246,7 +325,7 @@ void dijun_gles_test_bind_mali_debug_mock(
     __atomic_store_n(&g_mali_gles_debug_cb_khr, raw_khr, __ATOMIC_RELEASE);
     __atomic_store_n(&g_gles_test_wrap_host_hook, wrap_host_hook, __ATOMIC_RELEASE);
     __atomic_store_n(&g_gles_test_wrap_host_override, override_wrap_host ? 1 : 0, __ATOMIC_RELEASE);
-    g_gles_inited = (raw_core || raw_khr) ? 1 : 0;
+    __atomic_store_n(&g_gles_inited, (raw_core || raw_khr) ? 1 : 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_gles_lock);
 }
 

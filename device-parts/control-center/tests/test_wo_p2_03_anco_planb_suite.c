@@ -308,7 +308,7 @@ static void test_suite2_zip_magic_and_pkg_name(const char *tmp_root) {
     CHECK(anco_validate_android_pkg_name("com..bad", err, sizeof(err)) == -EINVAL, "S2 reject .. in pkg");
     CHECK(anco_validate_android_pkg_name("com.evil;id", err, sizeof(err)) == -EINVAL, "S2 reject shell meta in pkg");
     CHECK(anco_validate_android_pkg_name("com.android.systemui", err, sizeof(err)) == -EPERM, "S2 deny protected systemui");
-    CHECK(anco_validate_android_pkg_name("org.uniohos.device.services", err, sizeof(err)) == -EPERM, "S2 deny protected control app");
+    CHECK(anco_validate_android_pkg_name("org.paeoniaos.device.services", err, sizeof(err)) == -EPERM, "S2 deny protected control app");
 
     /* JSON structural validator */
     CHECK(anco_is_valid_json_object_bounded("{\"ok\":true,\"a\":[1,2]}", 21U) == 1, "S2 valid JSON object");

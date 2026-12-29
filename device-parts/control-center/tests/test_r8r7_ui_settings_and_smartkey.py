@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """R8-r7 C-1 standalone offline regression test suite:
   1. Static UI & metadata contract (zero createWithLabel, zero old brand,
-     zero U+00B7/U+30FB, versionCode 3000001 / versionName 3.0.1,
+     zero U+00B7/U+30FB, versionCode 3000003 / versionName 3.0.3,
      action.settings.search.path + searchPage.json cross-locale $string keys).
   2. Node 26 native TypeScript checks:
      - SectionBus + Index.onBackPress() state machine (hub, multi-hop history,
@@ -39,9 +39,9 @@ PATCH_SCRIPT = TOOLS_DIR / "patch_and_resign_settings_r8r7.py"
 LEGACY_BUNDLE = "com." + "dijun." + "control"
 OLD_BRAND_ZH = "\u7384\u6212"
 FORBIDDEN_MIDDOTS = ("\u00b7", "\u30fb")
-EXPECTED_VERSION_CODE = 3000001
-EXPECTED_VERSION_NAME = "3.0.1"
-EXPECTED_UODS_OWNER_ID = "1709834500321156967"
+EXPECTED_VERSION_CODE = 3000004
+EXPECTED_VERSION_NAME = "3.0.4"
+EXPECTED_UODS_OWNER_ID = "5978396612949849338"
 EXPECTED_SETTINGS_OWNER_ID = "5765880207852919475"
 
 
@@ -56,7 +56,7 @@ def load_patcher_module():
 def test_static_contracts() -> int:
     checks = 0
     pages = sorted((ETS_DIR / "pages").glob("*.ts"))
-    assert len(pages) == 6, f"Expected 6 pages, got {[p.name for p in pages]}"
+    assert len(pages) == 7, f"Expected 7 pages, got {[p.name for p in pages]}"
     checks += 1
     for p in pages:
         txt = p.read_text(encoding="utf-8")
@@ -103,12 +103,27 @@ def test_static_contracts() -> int:
     ), f"Missing action.settings.search.path metadata: {metas}"
     checks += 1
 
+    # PF-UI1: preserve all 14 extensionAbilities, launcher hidden metadata, zero launcher icon, and 3 page routes
+    ext_list = mod_j["module"].get("extensionAbilities", [])
+    assert len(ext_list) == 14, f"Expected 14 extensionAbilities, got {len(ext_list)}"
+    lb_ext = next(e for e in ext_list if e["name"] == "LocalBackupExtAbility")
+    assert any(
+        m.get("name") == "metadata.launcher.hidden" and m.get("value") == "true"
+        for m in lb_ext.get("metadata", [])
+    ), "LocalBackupExtAbility missing metadata.launcher.hidden=true"
+    mod_txt = json.dumps(mod_j, ensure_ascii=False)
+    assert "entity.system.home" not in mod_txt and "ohos.want.action.home" not in mod_txt
+    mp_j = json.loads((HAP_ROOT / "entry/src/main/resources/base/profile/main_pages.json").read_text(encoding="utf-8"))
+    for req_route in ("ota/SoftwareUpdatePage", "pages/LocalBackupPage", "euicc/EuiccManagerPage"):
+        assert req_route in mp_j.get("src", []), f"Missing route {req_route} in main_pages.json"
+    checks += 6
+
     # searchPage.json + $string cross-locale validation
     sp_path = HAP_ROOT / "entry/src/main/resources/rawfile/searchConfig/searchPage.json"
     sp = json.loads(sp_path.read_text(encoding="utf-8"))
     assert sp.get("version", {}).get("curVersion")
     spages = sp.get("searchPages", [])
-    assert len(spages) == 7, f"Expected 7 searchPages (hub + 6), got {len(spages)}"
+    assert len(spages) == 7, f"Expected 7 independent Stage B searchPages, got {len(spages)}"
     base_str = {
         e["name"]: e["value"]
         for e in json.loads((HAP_ROOT / "entry/src/main/resources/base/element/string.json").read_text(encoding="utf-8"))["string"]
@@ -117,9 +132,18 @@ def test_static_contracts() -> int:
         e["name"]: e["value"]
         for e in json.loads((HAP_ROOT / "entry/src/main/resources/en_US/element/string.json").read_text(encoding="utf-8"))["string"]
     }
+    expected_ek_map = {
+        "display_color": "forced_landscape",
+        "battery": "system_ai_models",
+        "audio_haptics": "virtual_touchpad_entry",
+        "touch_assist": "accessibility_text_call",
+        "privacy_purify": "emergency_rescue_reminder_entry",
+        "android_compat": "eid_detail_entry",
+        "system_tools": "multi_screen_collaboration_entry",
+    }
     seen_params = set()
     for pg in spages:
-        expected_ek = "accessibility_text_call" if pg["params"] == "touch_assist" else "car_rescue_assist_entry"
+        expected_ek = expected_ek_map[pg["params"]]
         assert pg["entryKey"] == expected_ek, f"Unexpected entryKey {pg['entryKey']} for {pg['params']}"
         seen_params.add(pg["params"])
         refs = [pg["pageTitle"], pg["pageDescription"], *pg["path"]]
@@ -131,7 +155,7 @@ def test_static_contracts() -> int:
                 assert key in base_str and base_str[key], f"Missing base string {key}"
                 assert key in en_str and en_str[key], f"Missing en_US string {key}"
                 checks += 1
-    assert seen_params == {"", "battery", "audio_haptics", "touch_assist", "privacy_purify", "android_compat", "system_tools"}
+    assert seen_params == set(expected_ek_map.keys())
     checks += 1
     return checks
 
@@ -203,7 +227,7 @@ globalThis.__mockRouter = {
 
 module.registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === "@app:org.uniohos.device.services/entry/dijuncontrolnapi") {
+    if (specifier === "@app:org.paeoniaos.device.services/entry/dijuncontrolnapi") {
       return { shortCircuit: true, url: "mock://native" };
     }
     if (specifier.startsWith("@ohos:")) {
@@ -259,13 +283,15 @@ function makeComp(name, isLeaf = false) {
     lastNode = stack[stack.length - 1];
   };
   const methods = [
-    "width", "height", "padding", "margin", "backgroundColor", "borderRadius", "border", "backdropBlur",
+    "width", "height", "padding", "margin", "backgroundColor", "backgroundBlurStyle", "borderRadius", "border", "backdropBlur",
     "justifyContent", "alignItems", "layoutWeight", "flexShrink", "constraintSize",
     "fontSize", "maxFontScale", "fontWeight", "fontColor", "textAlign", "maxLines",
     "textOverflow", "wordBreak", "visibility", "onClick", "trackThickness", "selectedColor",
     "switchPointColor", "trackColor", "blockColor", "showSteps", "onChange", "align",
-    "clip", "scrollBar", "edgeEffect", "strokeWidth", "color", "vertical", "checked",
-    "draggable", "accessibilityText", "enabled"
+    "clip", "scrollBar", "scrollBarWidth", "onDidScroll", "onScroll", "onScrollEdge",
+    "edgeEffect", "strokeWidth", "color", "vertical", "checked",
+    "draggable", "accessibilityText", "enabled", "linearGradient", "shadow", "onTouch",
+    "hitTestBehavior", "opacity", "objectFit"
   ];
   for (const m of methods) {
     fn[m] = (v) => { if (lastNode && lastNode.type === name) lastNode.props[m] = v; };
@@ -288,9 +314,12 @@ globalThis.ObservedPropertySimplePU = class {
   aboutToBeDeleted() {}
 };
 globalThis.SubscriberManager = { Get: () => ({ delete() {} }) };
+globalThis.Stack = makeComp("Stack");
 globalThis.Column = makeComp("Column");
 globalThis.Row = makeComp("Row");
 globalThis.Scroll = makeComp("Scroll");
+globalThis.Image = makeComp("Image", true);
+globalThis.ImageFit = { Contain: 0, Cover: 1, Auto: 2, Fill: 3 };
 globalThis.Text = makeComp("Text");
 globalThis.Button = makeComp("Button");
 globalThis.Toggle = makeComp("Toggle");
@@ -300,13 +329,16 @@ globalThis.Divider = makeComp("Divider", true);
 globalThis.SymbolGlyph = makeComp("SymbolGlyph", true);
 globalThis.ButtonType = { Normal: 0, Capsule: 1 };
 globalThis.ToggleType = { Checkbox: 0, Switch: 1, Button: 2 };
-globalThis.SliderStyle = { InSet: 1 };
+globalThis.SliderStyle = { OutSet: 0, InSet: 1 };
 globalThis.SliderChangeMode = { Begin: 0, Moving: 1, End: 2, Click: 3 };
 globalThis.Axis = { Vertical: 0, Horizontal: 1 };
 globalThis.HorizontalAlign = { Start: 0, Center: 1 };
 globalThis.VerticalAlign = { Center: 1 };
-globalThis.Alignment = { TopStart: 0, Center: 4 };
-globalThis.FlexAlign = { Center: 1, SpaceBetween: 3 };
+globalThis.Alignment = { TopStart: 0, Center: 4, Bottom: 7 };
+globalThis.FlexAlign = { Start: 0, Center: 1, End: 2, SpaceBetween: 3, SpaceEvenly: 5 };
+globalThis.GradientDirection = { Left: 0, Top: 1, Right: 2, Bottom: 3 };
+globalThis.TouchType = { Down: 0, Up: 1, Move: 2, Cancel: 3 };
+globalThis.HitTestMode = { Default: 0, Block: 1, Transparent: 2, None: 3 };
 globalThis.FontWeight = { Normal: 400, Medium: 500, Bold: 700 };
 globalThis.TextAlign = { Center: 1 };
 globalThis.TextOverflow = { Ellipsis: 1 };
@@ -428,7 +460,7 @@ idx.aboutToBeDeleted();
 idxEmb.aboutToBeDeleted();
 
 /* B. Layout geometry & anti-truncation checks */
-for (const section of ["hub", "battery", "audio_haptics", "touch_assist", "privacy_purify", "android_compat", "system_tools"]) {
+for (const section of ["hub", "display_color", "battery", "audio_haptics", "touch_assist", "privacy_purify", "android_compat", "system_tools"]) {
   resetTree();
   sec.initSectionEntry(section);
   const v = new Index(undefined, {});
@@ -486,6 +518,48 @@ for (const section of ["hub", "battery", "audio_haptics", "touch_assist", "priva
     }
   });
   ok(scrollOk, `Index(${section}) has Scroll`);
+  if (section === "system_tools") {
+    const pfUi1Targets = [
+      ["软件更新", "在线检查、本地安装包校验与系统更新", "ota/SoftwareUpdatePage"],
+      ["本地加密备份与恢复", "加密备份、恢复与外置存储迁移", "pages/LocalBackupPage"],
+      ["eSIM 实体卡管理", "扫码写卡、双卡槽状态与号码管理", "euicc/EuiccManagerPage"]
+    ];
+    for (const [titleTxt, subTxt, expectedUrl] of pfUi1Targets) {
+      let matchedBtn = null;
+      walkNodes(treeRoot, (n) => {
+        if (n.type === "Button" && typeof n.props.onClick === "function") {
+          const texts = [];
+          walkNodes(n, (c) => { if (c.type === "Text") texts.push(String(c.arg ?? "")); });
+          if (texts.includes(titleTxt)) {
+            ok(texts.includes(subTxt), `PF-UI1 ${titleTxt} subtitle matches`);
+            matchedBtn = n;
+          }
+        }
+      });
+      ok(matchedBtn !== null, `PF-UI1 nav row present: ${titleTxt}`);
+      globalThis.__routerPushed.length = 0;
+      matchedBtn.props.onClick();
+      ok(globalThis.__routerPushed.length === 1 && globalThis.__routerPushed[0] === expectedUrl,
+         `PF-UI1 ${titleTxt} routes to ${expectedUrl}, got ${JSON.stringify(globalThis.__routerPushed)}`);
+    }
+    const origPush = globalThis.__mockRouter.pushUrl;
+    globalThis.__mockRouter.pushUrl = () => { throw new Error("mock push err"); };
+    try {
+      let otaBtn = null;
+      walkNodes(treeRoot, (n) => {
+        if (n.type === "Button" && typeof n.props.onClick === "function") {
+          const texts = [];
+          walkNodes(n, (c) => { if (c.type === "Text") texts.push(String(c.arg ?? "")); });
+          if (texts.includes("软件更新")) otaBtn = n;
+        }
+      });
+      otaBtn.props.onClick();
+      ok(v.__bannerIsError.get() === true && v.__bannerNote.get() === "打开软件更新页面失败",
+         "PF-UI1 router failure shows safe Chinese toast");
+    } finally {
+      globalThis.__mockRouter.pushUrl = origPush;
+    }
+  }
   v.aboutToBeDeleted();
 }
 
@@ -609,7 +683,7 @@ def test_settings_patcher_synthetic() -> int:
         "externalInfos": [
             {"bundleName": "com.huawei.hmos.hwquickaccessmenu", "moduleName": "HwQuickAccessMenu_phone", "entryKey": ["fingerprint_key_shortcuts_settings"]},
             {"bundleName": "com.huawei.hmos.hwquickaccessmenu", "moduleName": "HwQuickAccessMenu_pad", "entryKey": ["fingerprint_key_shortcuts_settings"]},
-            {"bundleName": "org.uniohos.device.services", "moduleName": "entry", "entryKey": ["car_rescue_assist_entry"]},
+            {"bundleName": "org.paeoniaos.device.services", "moduleName": "entry", "entryKey": ["car_rescue_assist_entry"]},
         ]
     }).encode("utf-8")
     ext1, er1 = mod.patch_external_info_json(ext_in, allow_idempotent=False)
@@ -648,7 +722,7 @@ def verify_built_artifacts(settings_hap: Path | None, uods_hap: Path | None) -> 
             mj = json.loads(zf.read("module.json").decode("utf-8"))
             assert mj["app"]["versionCode"] == EXPECTED_VERSION_CODE
             assert mj["app"]["versionName"] == EXPECTED_VERSION_NAME
-            assert mj["app"]["bundleName"] == "org.uniohos.device.services"
+            assert mj["app"]["bundleName"] == "org.paeoniaos.device.services"
             for fn in ("ets/modules.abc", "resources.index"):
                 zi = zf.getinfo(fn)
                 fl, el = struct.unpack_from("<HH", raw, zi.header_offset + 26)
@@ -671,10 +745,13 @@ def verify_built_artifacts(settings_hap: Path | None, uods_hap: Path | None) -> 
             assert zf.testzip() is None
             ext = json.loads(zf.read("resources/rawfile/searchConfig/externalInfo.json").decode("utf-8"))
             assert not any(it.get("bundleName") == "com.huawei.hmos.hwquickaccessmenu" for it in ext["externalInfos"])
-            assert len(ext["externalInfos"]) == 55
+            assert not any(it.get("bundleName") == "com.huawei.hmos.callaiservice" for it in ext["externalInfos"])
+            assert len(ext["externalInfos"]) == 54
             pg = json.loads(zf.read("resources/rawfile/searchConfig/pageInfo.json").decode("utf-8"))
             sk = [it for it in pg["pageInfos"] if it.get("entryKey") == "fingerprint_key_shortcuts_settings"]
             assert len(sk) == 1 and sk[0]["isVisible"] is False
+            car = [it for it in pg["pageInfos"] if it.get("entryKey") == "car_rescue_assist_entry"]
+            assert len(car) == 1 and car[0]["isVisible"] is False
             for zi in zf.infolist():
                 d = zf.read(zi.filename)
                 assert OLD_BRAND_ZH.encode("utf-8") not in d, f"Old brand in Settings {zi.filename}"

@@ -7,8 +7,10 @@
 #include "paeonia_uobp.h"
 
 #include <fcntl.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -74,43 +76,33 @@ static int qoi_rgb_decode(const uint8_t *in, size_t in_len, uint8_t *rgb, size_t
     return 0;
 }
 
-#define PAEONIA_UOBP_MAX_FILE_BYTES (128u * 1024u * 1024u)
-
 int paeonia_uobp_load(const char *path, paeonia_uobp_pack_t *out)
 {
     if (!path || !path[0] || !out) return -1;
     memset(out, 0, sizeof(*out));
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return -1;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 32 ||
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32 ||
         (uint64_t)st.st_size > (uint64_t)PAEONIA_UOBP_MAX_FILE_BYTES) {
         close(fd);
         return -1;
     }
     size_t flen = (size_t)st.st_size;
-    uint8_t *buf = (uint8_t *)malloc(flen);
-    if (!buf) {
-        close(fd);
+    void *mapped = mmap(NULL, flen, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) {
         return -1;
     }
-
-    size_t got = 0;
-    while (got < flen) {
-        ssize_t n = read(fd, buf + got, flen - got);
-        if (n <= 0) {
-            free(buf);
-            close(fd);
-            return -1;
-        }
-        got += (size_t)n;
-    }
-    close(fd);
+#ifdef MADV_SEQUENTIAL
+    (void)madvise(mapped, flen, MADV_SEQUENTIAL);
+#endif
+    uint8_t *buf = (uint8_t *)mapped;
 
     if (memcmp(buf, "UOB1", 4u) != 0) {
-        free(buf);
+        (void)munmap(mapped, flen);
         return -1;
     }
 
@@ -126,25 +118,31 @@ int paeonia_uobp_load(const char *path, paeonia_uobp_pack_t *out)
 
     if (cw == 0 || ch == 0 || fps == 0 || nframe == 0 || nframe > 100000u ||
         max_tw == 0 || max_th == 0 || max_tw > 4096u || max_th > 4096u) {
-        free(buf);
+        (void)munmap(mapped, flen);
         return -1;
     }
     size_t dir_end = 32u + (size_t)nframe * 16u;
     if (dir_end > flen) {
-        free(buf);
+        (void)munmap(mapped, flen);
         return -1;
     }
     if (lstart >= nframe) lstart = nframe - 1u;
 
-    size_t scratch_cap = (size_t)max_tw * (size_t)max_th * 3u;
+    uint64_t scratch_cap64 = (uint64_t)max_tw * (uint64_t)max_th * 3ull;
+    if (scratch_cap64 == 0ull || scratch_cap64 > (uint64_t)PAEONIA_UOBP_MAX_SCRATCH_BYTES) {
+        (void)munmap(mapped, flen);
+        return -1;
+    }
+    size_t scratch_cap = (size_t)scratch_cap64;
     uint8_t *scratch = (uint8_t *)malloc(scratch_cap);
     if (!scratch) {
-        free(buf);
+        (void)munmap(mapped, flen);
         return -1;
     }
 
     out->file_buf        = buf;
     out->file_len        = flen;
+    out->is_mmap         = 1;
     out->canvas_w        = cw;
     out->canvas_h        = ch;
     out->fps             = fps;
@@ -173,7 +171,12 @@ int paeonia_uobp_load(const char *path, paeonia_uobp_pack_t *out)
             paeonia_uobp_free(out);
             return -1;
         }
-        size_t snpx = (size_t)sw * (size_t)sh;
+        uint64_t snpx64 = (uint64_t)sw * (uint64_t)sh;
+        if (snpx64 == 0ull || snpx64 * 3ull > (uint64_t)PAEONIA_UOBP_MAX_SCRATCH_BYTES) {
+            paeonia_uobp_free(out);
+            return -1;
+        }
+        size_t snpx = (size_t)snpx64;
         uint8_t *srgb = (uint8_t *)malloc(snpx * 3u);
         if (!srgb || qoi_rgb_decode(sp + 12u, slen, srgb, snpx) != 0) {
             free(srgb);
@@ -230,28 +233,61 @@ void paeonia_uobp_free(paeonia_uobp_pack_t *pack)
     if (!pack) return;
     free(pack->static_rgb);
     free(pack->scratch_rgb);
-    free(pack->file_buf);
+    if (pack->file_buf) {
+        if (pack->is_mmap && pack->file_len > 0u) {
+            (void)munmap(pack->file_buf, pack->file_len);
+        } else {
+            free(pack->file_buf);
+        }
+    }
     memset(pack, 0, sizeof(*pack));
 }
 
 uint32_t paeonia_uobp_map_time(const paeonia_uobp_pack_t *pack, double sec, int *finished_out)
 {
     if (finished_out) *finished_out = 0;
-    if (!pack || pack->total_frames == 0) return 0;
-    if (sec <= 0.0) return 0;
+    if (!pack || pack->total_frames == 0u || pack->fps == 0u) return 0u;
+    if (!(pack->flags & 1u) && isinf(sec) && sec > 0.0) {
+        if (finished_out) *finished_out = 1;
+        return pack->total_frames - 1u;
+    }
+    if (!isfinite(sec) || !(sec > 0.0)) return 0u;
 
-    uint64_t raw_idx = (uint64_t)(sec * (double)pack->fps);
-    if (raw_idx < (uint64_t)pack->total_frames) {
-        return (uint32_t)raw_idx;
+    const double fps_d = (double)pack->fps;
+    const double total_dur = (double)pack->total_frames / fps_d;
+
+    if (!(pack->flags & 1u)) {
+        if (sec >= total_dur) {
+            if (finished_out) *finished_out = 1;
+            return pack->total_frames - 1u;
+        }
+        double idx_d = sec * fps_d + 1e-6;
+        if (!isfinite(idx_d) || !(idx_d >= 0.0)) return 0u;
+        if (idx_d >= (double)pack->total_frames) {
+            if (finished_out) *finished_out = 1;
+            return pack->total_frames - 1u;
+        }
+        return (uint32_t)idx_d;
     }
-    if (pack->flags & 1u) {
-        uint32_t span = pack->total_frames - pack->loop_start;
-        if (span <= 1u) return pack->loop_start;
-        uint64_t over = raw_idx - (uint64_t)pack->loop_start;
-        return pack->loop_start + (uint32_t)(over % (uint64_t)span);
+
+    if (sec < total_dur) {
+        double idx_d = sec * fps_d + 1e-6;
+        if (!isfinite(idx_d) || !(idx_d >= 0.0)) return 0u;
+        if (idx_d >= (double)pack->total_frames) return pack->total_frames - 1u;
+        return (uint32_t)idx_d;
     }
-    if (finished_out) *finished_out = 1;
-    return pack->total_frames - 1u;
+
+    uint32_t lstart = (pack->loop_start < pack->total_frames) ? pack->loop_start : (pack->total_frames - 1u);
+    uint32_t span = pack->total_frames - lstart;
+    if (span <= 1u) return lstart;
+    const double loop_base_d = (double)lstart / fps_d;
+    const double loop_dur = (double)span / fps_d;
+    double rem = fmod(sec - loop_base_d, loop_dur);
+    if (!isfinite(rem) || rem < 0.0) rem = 0.0;
+    double off_d = rem * fps_d + 1e-6;
+    if (!isfinite(off_d) || !(off_d >= 0.0)) off_d = 0.0;
+    if (off_d >= (double)span) return lstart + span - 1u;
+    return lstart + (uint32_t)off_d;
 }
 
 int paeonia_uobp_get_frame(paeonia_uobp_pack_t *pack,

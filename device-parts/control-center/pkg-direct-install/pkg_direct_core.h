@@ -15,6 +15,7 @@ extern "C" {
 
 /* P1-20: Unified 4095 MiB (4,293,918,720 B) upper bound across all APK/HAP validators */
 #define PKG_DIRECT_MAX_APK_BYTES (4095ULL * 1024ULL * 1024ULL)
+#define PKG_DIRECT_MAX_APP_CHILDREN (64U)
 #define PKG_DIRECT_ERR_CONTAINER_NOT_RUNNING (-35)
 #define PKG_DIRECT_EXIT_CONTAINER_STOPPED    (4)
 
@@ -96,9 +97,17 @@ typedef struct {
     uint32_t        opt1_timeout_ms; /* zero selects the 110 s production deadline */
 } pkg_direct_cfg_t;
 
+/* Bounded streaming copy enforcing max_bytes; unlinks .tmp on any error or overflow. */
+int pkg_direct_stream_copy_fd_bounded(int sfd, const char *dst_path, uint64_t max_bytes);
+
 int pkg_direct_inspect(const char *pkg_path, const char *cert_dir_opt,
                        pkg_direct_info_t *out_info,
                        char *err_buf, size_t err_cap);
+
+/* Caller retains ownership of pkg_fd (never closed by callee). */
+int pkg_direct_inspect_fd(int pkg_fd, const char *display_path, const char *cert_dir_opt,
+                          pkg_direct_info_t *out_info,
+                          char *err_buf, size_t err_cap);
 
 /* Repack a ZIP/HAP/HSP so all .so and ets/modules.abc are ZIP_STORED and 4096-byte aligned,
  * stripping any stale signing block so fresh v3.2 CodeSign succeeds cleanly. */
@@ -112,10 +121,48 @@ int pkg_direct_sign_hmos_module(const char *aligned_in_path, const char *signed_
                                 const char *signing_time_utc,
                                 char *err_buf, size_t err_cap);
 
+typedef struct {
+    char     engine[48];
+    char     compat_binary[64];
+    char     device_profile[64];
+    uint32_t max_native_libs;
+    uint64_t max_archive_bytes;
+    uint8_t  supports_in_dir;
+    uint8_t  supports_on_device_resign;
+    char     cert_dir[512];
+    uint8_t  local_certs_ready;
+    uint32_t missing_cert_count;
+} pkg_direct_caps_t;
+
+/* Probe multi-device runtime capabilities and local signing cert readiness */
+int pkg_direct_probe_caps(const char *cert_dir_opt, pkg_direct_caps_t *out_caps);
+
 /* Full end-to-end one-tap smart package installation router */
 int pkg_direct_install_file(const pkg_direct_cfg_t *cfg, const char *pkg_path,
                             pkg_direct_result_t *out_res,
                             char *err_buf, size_t err_cap);
+
+/* Pinned regular-file fd installer (caller retains ownership of pkg_fd). */
+int pkg_direct_install_fd(const pkg_direct_cfg_t *cfg, int pkg_fd, const char *display_path,
+                          pkg_direct_result_t *out_res,
+                          char *err_buf, size_t err_cap);
+
+/* Restricted multi-module directory installation (--in-dir <stage_dir>):
+ *   - Accepts ONLY regular .hap/.hsp files (0 symlinks, 0 subdirs, 0 illegal suffixes)
+ *   - Enforces single bundleName across all non-shared modules (inter-app shared HSPs allowed)
+ *   - Phase 1: Full pre-flight inspection (rejects codeProtect/corrupt/duplicate/mixed-bundle)
+ *              + verbatim stage of commercial pre-signed modules / 4K-align + v3.2 sign unsigned
+ *              into work_root (data_service_el1_file readable by bm/foundation/installs)
+ *   - Phase 2: Atomic bm install -r -s <shared_hsp> first, then bm install -r -p <bucket_dir>
+ *   - Guaranteed staging file unlink cleanup on all success/error paths. */
+int pkg_direct_install_dir(const pkg_direct_cfg_t *cfg, const char *in_dir,
+                           pkg_direct_result_t *out_res,
+                           char *err_buf, size_t err_cap);
+
+/* Pinned directory fd installer (caller retains ownership of dir_fd). */
+int pkg_direct_install_dir_fd(const pkg_direct_cfg_t *cfg, int dir_fd, const char *display_path,
+                              pkg_direct_result_t *out_res,
+                              char *err_buf, size_t err_cap);
 
 #ifdef __cplusplus
 }
