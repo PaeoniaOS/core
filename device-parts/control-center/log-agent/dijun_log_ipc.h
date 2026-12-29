@@ -36,6 +36,15 @@ extern "C" {
 #define DIJUN_IPC_MAX_REQ_PAYLOAD    (16U * 1024U)
 #define DIJUN_IPC_MAX_RESP_PAYLOAD   (128U * 1024U)
 
+/* Bounded streaming package staging limits (DIJUN_OP_STAGE_PKG_* over AF_UNIX) */
+#define DIJUN_IPC_MAX_STAGE_CHUNK_BYTES (256U * 1024U)
+#define DIJUN_IPC_STAGE_MAX_FILES       64U
+#define DIJUN_IPC_STAGE_MAX_FILE_BYTES  (2ULL * 1024ULL * 1024ULL * 1024ULL)
+#define DIJUN_IPC_STAGE_MAX_BATCH_BYTES (4ULL * 1024ULL * 1024ULL * 1024ULL)
+
+/* Lossless 5-stage controlled switch config & snapshot size ceiling (64 KiB) */
+#define DIJUN_5STAGE_MAX_CONF_BYTES     65536U
+
 /* Default agent idle auto-exit timeout (seconds) for zero resident polling */
 #define DIJUN_LOG_DEFAULT_IDLE_SEC   30U
 
@@ -64,7 +73,27 @@ typedef enum {
     DIJUN_OP_ANCO_CTL         = 15U,
     DIJUN_OP_SET_TORCH        = 16U,
     DIJUN_OP_POWER_ACTION     = 17U,
-    DIJUN_OP_GAME_BRIDGE_SYNC = 18U
+    DIJUN_OP_GAME_BRIDGE_SYNC = 18U,
+    DIJUN_OP_WAVE_H2_DISPLAY  = 19U,
+
+    /* Read-only local health & strictly scoped export history management */
+    DIJUN_OP_HEALTH_SUMMARY   = 20U,
+    DIJUN_OP_LIST_EXPORTS     = 21U,
+    DIJUN_OP_DELETE_EXPORT    = 22U,
+
+    /* Bounded streaming package staging opcodes (privileged control agent ONLY;
+     * strictly rejected -ENOTSUP by read-only dijun_log_collector_agent). */
+    DIJUN_OP_STAGE_PKG_BEGIN  = 23U,
+    DIJUN_OP_STAGE_PKG_FILE   = 24U,
+    DIJUN_OP_STAGE_PKG_CHUNK  = 25U,
+    DIJUN_OP_STAGE_PKG_COMMIT = 26U,
+    DIJUN_OP_STAGE_PKG_ABORT  = 27U,
+
+    /* Step 3 five-stage controlled allowlist switches & lossless snapshot rollback
+     * (privileged dijun_ctrl_agent ONLY; strictly rejected -ENOTSUP by log agent). */
+    DIJUN_OP_GET_5STAGE_STATE  = 28U,
+    DIJUN_OP_SET_5STAGE_SWITCH = 29U,
+    DIJUN_OP_ROLLBACK_5STAGE   = 30U
 } dijun_ipc_opcode_t;
 
 typedef struct {

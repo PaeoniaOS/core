@@ -17,7 +17,7 @@ Third-Party Components, Notices, and Attributions:
 
 3. LZ4 Format Specification
    License: BSD-2-Clause (specification reference)
-   Scope: Lightweight block compression format reference used by clean-room LZ4 implementations
+   Scope: Lightweight block compression format reference used by independent LZ4 implementations
    (early-bringup/stage1-init/common/lz4_tiny.{c,h}, device-parts/bootanimation/native-player/src/paeonia_lz4.{c,h}).
 
 4. Mesa 3D (PanVK / Turnip / Zink / Gallium)

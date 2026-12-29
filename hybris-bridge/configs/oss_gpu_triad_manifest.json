@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "stage": "P3-2C",
+  "description": "R2-verified open-source GPU triad manifest for dijun (XRING O1 / Immortalis-G925 MC16). No binary .so files are stored in Git.",
+  "default_policy": {
+    "config_path_vendor": "/vendor/etc/dijun/gpu_engine.conf",
+    "config_path_data": "/data/vendor/dijun/gpu_engine.conf",
+    "default": "mali",
+    "auto_fallback": 0,
+    "trace": 0
+  },
+  "recommended_env_for_angle_ab": {
+    "DIJUN_ANGLE_DIRECT_PANVK": "1",
+    "DIJUN_ANGLE_VULKAN_LIB": "/vendor/lib64/mali_hybris/fallback/libvulkan_panfrost_fallback.so",
+    "DIJUN_PANVK_ALLOW_AFBC": "1"
+  },
+  "path_collision_guard": "/vendor/lib64/libvulkan_panfrost.so is occupied by the dual-engine Vulkan router libvulkan_dijun_dual.so and MUST NOT be overwritten by the real PanVK ICD.",
+  "artifacts": [
+    {
+      "name": "libvulkan_panfrost.so",
+      "component": "P3-2A Mesa 27.0 + Rust Kraid PanVK-on-kbase Vulkan 1.4 ICD",
+      "source_bundle": "<OUTPUTS>/local-build/u2d-mesa27-kraid-build-20261224",
+      "source_ref": "local/xring-o1-kbase-ohos@d376eca",
+      "size_bytes": 14563264,
+      "sha256": "eab2c3276e98b6c9d920fc17f3c0638cf63f47b761ea66d7a3f6f3c7a5f9eacc",
+      "build_id_sha1": "4fa0a0be864db073a5b35185ec94bd664526f139",
+      "soname": "libvulkan_panfrost.so",
+      "dt_needed": ["libsurface.z.so", "libc++.so", "libc.so"],
+      "install_paths": [
+        "/vendor/lib64/mali_hybris/fallback/libvulkan_panfrost_fallback.so"
+      ],
+      "hotbind_path": "/data/vendor/dijun/mali_hybris/fallback/libvulkan_panfrost_fallback.so"
+    },
+    {
+      "name": "libEGL_angle.so",
+      "component": "P3-2B native musl ANGLE-on-PanVK EGL 1.5 frontend",
+      "source_bundle": "<OUTPUTS>/local-build/u2d-angle-panvk-build-20261224",
+      "source_ref": "local/ohos-panvk-gles32@ab64cef",
+      "size_bytes": 38568,
+      "sha256": "01db4dbbf97bc3b46198b6aab0bb25b02d16ceb8086c0a714555461e392b90f7",
+      "build_id_sha1": "a5ee811c54e91478c7e5fe5d596b72bb6b97d1b0",
+      "soname": "libEGL_angle.so",
+      "dt_needed": ["libc++.so", "libc.so"],
+      "install_paths": [
+        "/vendor/lib64/angle/libEGL_angle.so"
+      ],
+      "hotbind_path": "/data/vendor/dijun/mali_hybris/angle/libEGL_angle.so"
+    },
+    {
+      "name": "libGLESv2_angle.so",
+      "component": "P3-2B native musl ANGLE-on-PanVK GLES 3.2 backend (3.1 conformant on current PanVK v13)",
+      "source_bundle": "<OUTPUTS>/local-build/u2d-angle-panvk-build-20261224",
+      "source_ref": "local/ohos-panvk-gles32@ab64cef",
+      "size_bytes": 6215752,
+      "sha256": "cc3bbced41b56b8b93bdbc4fc174027b1167de8aabd1a55deb5e652394707f97",
+      "build_id_sha1": "e3d71ef27f1a44aa06df74d9a6a3aa115d204eb0",
+      "soname": "libGLESv2_angle.so",
+      "dt_needed": ["libc++.so", "libc.so"],
+      "install_paths": [
+        "/vendor/lib64/angle/libGLESv2_angle.so"
+      ],
+      "hotbind_path": "/data/vendor/dijun/mali_hybris/angle/libGLESv2_angle.so"
+    }
+  ]
+}

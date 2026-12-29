@@ -188,7 +188,7 @@ registerHooks({
   load(url, _ctx, nextLoad) {
     if (!url.startsWith("mock://")) return nextLoad(url, _ctx);
     const spec = decodeURIComponent(url.slice("mock://".length));
-    if (spec === "@app:org.uniohos.device.services/entry/dijuncontrolnapi") {
+    if (spec === "@app:org.paeoniaos.device.services/entry/dijuncontrolnapi") {
       return { format: "module", shortCircuit: true, source: "export default globalThis.__mockNative;" };
     }
     if (spec === "@ohos:systemParameterEnhance") {
@@ -475,35 +475,49 @@ class TestR8R10Stage3CReqLaneF010AndSlots(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"Node harness failed:\n{r.stdout}\n{r.stderr}")
             self.assertIn("REQ_LANEF_010_NODE_MATRIX=PASS", r.stdout)
 
-    def test_02_settings_external_slots_schema_1_3_bytecode_audit(self) -> None:
+    def test_02_settings_external_slots_schema_1_4_bytecode_audit(self) -> None:
         raw = SLOTS_JSON.read_text(encoding="utf-8")
         self.assertNotIn("\u00b7", raw)
         self.assertNotIn("\u30fb", raw)
         self.assertNotIn(BANNED_OLD_TERM, raw)
         doc = json.loads(raw)
-        self.assertEqual(doc["schema_version"], "1.3")
-        self.assertEqual(doc["bundleName"], "org.uniohos.device.services")
+        self.assertEqual(doc["schema_version"], "2.0")
+        self.assertEqual(doc["bundleName"], "org.paeoniaos.device.services")
+        self.assertTrue(doc["car_rescue_assist_entry_hidden"])
         audit = doc["settings_hap_audit"]
         self.assertEqual(audit["total_uiextension_modules_scanned"], 138)
         self.assertEqual(audit["external_info_entries"], 54)
         self.assertEqual(audit["page_info_entries"], 301)
-        self.assertEqual(audit["wired_native_slots"], 1)
-        self.assertEqual(audit["retained_hub_slots_with_search_deeplink"], 3)
+        self.assertEqual(audit["wired_native_slots"], 7)
+        self.assertEqual(audit["retained_hub_slots_with_search_deeplink"], 0)
+        self.assertTrue(audit["car_rescue_assist_entry_hidden"])
         self.assertTrue(audit["settings_hap_signature_and_4k_align_intact"])
+        self.assertFalse(audit["external_menu_manager_dynamic_parent_injection"])
 
+        dec = doc["decoupled_section_abilities"]
+        self.assertEqual(set(dec.keys()), {
+            "display_color", "battery", "audio_haptics", "touch_assist",
+            "privacy_purify", "android_compat", "system_tools",
+        })
         by_sec = {s["section"]: s for s in doc["sections"]}
         self.assertEqual(set(by_sec.keys()), {
-            "battery", "audio_haptics", "touch_assist", "privacy_purify", "android_compat", "system_tools"
+            "display_color", "battery", "audio_haptics", "touch_assist",
+            "privacy_purify", "android_compat", "system_tools",
         })
-        self.assertEqual(by_sec["touch_assist"]["status"], "wired_dedicated_slot")
-        self.assertEqual(by_sec["touch_assist"]["active_entry_key"], "accessibility_text_call")
-        for sec_id in ("battery", "audio_haptics", "android_compat"):
+        expected_keys = {
+            "display_color": "forced_landscape",
+            "battery": "system_ai_models",
+            "audio_haptics": "virtual_touchpad_entry",
+            "touch_assist": "accessibility_text_call",
+            "privacy_purify": "emergency_rescue_reminder_entry",
+            "android_compat": "eid_detail_entry",
+            "system_tools": "multi_screen_collaboration_entry",
+        }
+        for sec_id, exp_ek in expected_keys.items():
             s = by_sec[sec_id]
-            self.assertEqual(s["status"], "retained_in_hub")
-            self.assertEqual(s["active_entry_key"], "car_rescue_assist_entry")
+            self.assertEqual(s["status"], "wired_dedicated_slot")
+            self.assertEqual(s["active_entry_key"], exp_ek)
             self.assertTrue(s["search_deeplink_enabled"])
-            self.assertGreaterEqual(len(s["uiextension_modules_found"]), 2)
-            self.assertGreaterEqual(len(s["standard_pages_found"]), 2)
 
     def test_03_search_page_enriched_aliases_and_hygiene(self) -> None:
         raw = SEARCH_JSON.read_text(encoding="utf-8")
@@ -512,6 +526,8 @@ class TestR8R10Stage3CReqLaneF010AndSlots(unittest.TestCase):
         self.assertNotIn(BANNED_OLD_TERM, raw)
         doc = json.loads(raw)
         by_param = {p["params"]: p for p in doc["searchPages"]}
+        self.assertIn("多屏同色", by_param["display_color"]["searchItems"][0]["alias"])
+        self.assertIn("CIE 2015", by_param["display_color"]["searchItems"][0]["alias"])
         self.assertIn("电池", by_param["battery"]["searchItems"][0]["alias"])
         self.assertIn("50W", by_param["battery"]["searchItems"][0]["alias"])
         self.assertIn("声音", by_param["audio_haptics"]["searchItems"][0]["alias"])

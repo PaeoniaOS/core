@@ -356,7 +356,7 @@ static inline int anco_validate_android_pkg_name(const char *pkg,
         "com.android.providers.settings",
         "com.android.providers.media",
         "com.huawei.hmos.settings",
-        "org.uniohos.device.services"
+        "org.paeoniaos.device.services"
     };
     for (size_t i = 0U; i < sizeof(kProtectedPkgs) / sizeof(kProtectedPkgs[0]); ++i) {
         if (strcmp(pkg, kProtectedPkgs[i]) == 0) {

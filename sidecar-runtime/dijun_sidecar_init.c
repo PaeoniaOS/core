@@ -4,7 +4,7 @@
  *
  * Architectural invariants (方案-dijun通用Bionic_Sidecar底座-20261118.md §1.2 & §4.1):
  *   1. Shares init_user_ns + init_net + init_pid_ns (NEVER CLONE_NEWUSER/NEWNET/NEWPID).
- *   2. Enrolls in host v1 /dev/frz/dijun_sidecar & /dev/pids/dijun_sidecar (pids.max=512).
+ *   2. Enrolls in host v1 /dev/frz/dijun_sidecar & /dev/pids/dijun_sidecar (pids.max=2048, cam_provider=640).
  *   3. unshare(CLONE_NEWNS) + MS_REC|MS_SLAVE + private cgroup2 + BPF_CGROUP_DEVICE
  *      (hard-blocking /dev/dri/card0 226:0 and dangerous GPT partitions).
  *   4. Unattended fast-charge guard: batterysecret (W2) is NEVER started unless
@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 #include "dijun_bpf_devcg.h"
 #include "dijun_prop_area.h"
+#include "dijun_seaaudio_protocol.h"
 #include "dijun_sidecar_mounts.h"
 #include "dijun_sidecar_protocol.h"
 #include "dijun_sidecar_vpu_reap.h"
@@ -40,6 +41,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -67,6 +69,22 @@
 #define SIDECAR_MISA_PROBE_UID         0u
 #define SIDECAR_MISA_PROBE_GID         1000u
 #define SIDECAR_MISA_PROBE_CAPS        ((1ull << CAP_CHOWN) | (1ull << CAP_SYS_NICE))
+#define SIDECAR_OCR_WORKER_BIN         "/vendor/bin/dijun_ocr_bionic_worker"
+#define SIDECAR_OCR_API_LIB_PATH       "/odm/lib64/libocr_api.so"
+#define SIDECAR_OCR_MODEL_PRIMARY      "/odm/etc/camera/ocr_aio"
+#define SIDECAR_OCR_MODEL_VENDOR       "/vendor/etc/dijun_ocr/models/ocr_aio"
+#define SIDECAR_OCR_MODEL_SHARED       "/data/vendor/dijun/ocr_models/ocr_aio"
+#define SIDECAR_OCR_CACHE_DIR          "/data/vendor/dijun/ocr_cache"
+#define SIDECAR_OCR_SOCK_PATH          DIJUN_SC_SOCK_DIR "/ocr.v1"
+#define SIDECAR_OCR_LISTEN_FD_ENV      "DIJUN_OCR_LISTEN_FD"
+#define SIDECAR_OCR_IDLE_MS_STR        "15000"
+#define SIDECAR_OCR_WORKER_SECON       "u:r:dijun_sidecar_bridge:s0"
+#define SIDECAR_OCR_WORKER_UID         0u
+#define SIDECAR_OCR_WORKER_GID         1000u
+#define SIDECAR_OCR_WORKER_CAPS        (1ull << CAP_SYS_NICE)
+#define DIJUN_SIDECAR_SELINUX_SHIM_SO  "/system/lib64/libsidecar_selinux_shim.so"
+#define DIJUN_SIDECAR_NOTRACE_SHIM_SYS "/system/lib64/libdijun_sidecar_notrace_shim.so"
+#define DIJUN_SIDECAR_NOTRACE_SHIM_VND "/vendor/lib64/libdijun_sidecar_notrace_shim.so"
 
 static uint64_t sc_monotonic_ms(void);
 
@@ -115,12 +133,47 @@ static const char k_ld_config_txt[] =
     "namespace.system.search.paths = /apex/com.android.runtime/lib64/bionic:/apex/com.android.i18n/lib64:/system/lib64:/system_ext/lib64\n"
     "namespace.system.permitted.paths = /system:/system_ext:/apex\n"
     "namespace.system.links = default\n"
+    "namespace.system.link.default.shared_libs = libc.so:libm.so:libdl.so\n"
+    "\n"
+    "[system]\n"
+    "additional.namespaces = sphal\n"
+    "namespace.default.isolated = true\n"
+    "namespace.default.search.paths = /apex/com.android.runtime/lib64/bionic:/apex/com.android.i18n/lib64:/system/lib64:/system_ext/lib64\n"
+    "namespace.default.permitted.paths = /system:/system_ext:/apex:/data\n"
+    "namespace.default.links = sphal\n"
+    "namespace.default.link.sphal.shared_libs = libc.so:libm.so:libdl.so\n"
+    "\n"
+    "namespace.sphal.isolated = true\n"
+    "namespace.sphal.visible = true\n"
+    "namespace.sphal.search.paths = /odm/lib64:/odm/lib64/hw:/vendor/lib64:/vendor/lib64/hw:/vendor/lib64/egl:/vendor/lib64/mali_hybris\n"
+    "namespace.sphal.permitted.paths = /odm:/vendor:/system/vendor\n"
+    "namespace.sphal.links = default\n"
+    "namespace.sphal.link.default.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so:liblog.so:libvndksupport.so:libnativewindow.so:libsync.so\n";
+
+/* Legacy fallback ld.config.txt used ONLY when camera_os4050_assets_mivi.erofs is NOT mounted
+ * (so /system/lib64/{libhidlbase,libaconfig_storage_read_api_cc}.so are absent for libEGL). */
+static const char k_ld_config_txt_legacy_sys_fallback[] =
+    "dir.vendor = /vendor/bin/\n"
+    "dir.vendor = /odm/bin/\n"
+    "dir.system = /system/bin/\n"
+    "dir.system = /system_ext/bin/\n"
+    "dir.system = /apex/com.android.runtime/bin/\n"
+    "\n"
+    "[vendor]\n"
+    "additional.namespaces = system\n"
+    "namespace.default.isolated = true\n"
+    "namespace.default.visible = true\n"
+    "namespace.default.search.paths = /odm/lib64:/odm/lib64/hw:/odm/lib64/camera:/odm/lib64/camera/suite:/odm/lib64/camera/node:/odm/lib64/camera/plugins:/odm/lib64/camera/plugins/common:/odm/lib64/camera/zsl:/vendor/lib64:/vendor/lib64/hw:/vendor/lib64/camera:/vendor/lib64/camera/suite:/vendor/lib64/camera/node:/vendor/lib64/egl:/vendor/lib64/mali_hybris:/vendor/lib64/soundfx:/vendor/lib64/vndk\n"
+    "namespace.default.permitted.paths = /odm:/vendor:/system/vendor:/data/vendor:/mnt/vendor\n"
+    "namespace.default.links = system\n"
+    "namespace.default.link.system.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so:liblog.so:libbinder_ndk.so:libvendorsupport.so:libvndksupport.so:libapexsupport.so:libnativewindow.so:libsync.so:libEGL.so:libGLESv1_CM.so:libGLESv2.so:libGLESv3.so:libvulkan.so:libcamera_metadata.so:libmediandk.so:libselinux.so:libcgrouprc.so:libandroid_net.so:libft2.so:libnpumanager.so:libwrapfd.so:libandroidicu.so:libstdc++.so:liblhdcv5.so\n"
+    "\n"
+    "namespace.system.isolated = true\n"
+    "namespace.system.search.paths = /apex/com.android.runtime/lib64/bionic:/apex/com.android.i18n/lib64:/system/lib64:/system_ext/lib64\n"
+    "namespace.system.permitted.paths = /system:/system_ext:/apex\n"
+    "namespace.system.links = default\n"
     "namespace.system.link.default.shared_libs = libc.so:libm.so:libdl.so:"
-    "libhidlbase.so:libaconfig_storage_read_api_cc.so:android.hardware.common-V2-ndk.so:"
-    "android.hardware.common.fmq-V1-ndk.so:android.hidl.safe_union@1.0.so:"
-    "libaudioutils.so:libcrypto.so:libdmabufheap.so:libexpat.so:libfmq.so:"
-    "libhardware.so:libjsoncpp.so:libmedia_helper.so:libstagefright_foundation.so:"
-    "libutilscallstack.so:server_configurable_flags.so\n"
+    "libhidlbase.so:libaconfig_storage_read_api_cc.so\n"
     "\n"
     "[system]\n"
     "additional.namespaces = sphal\n"
@@ -209,6 +262,32 @@ static int write_text_file(const char *path, const char *s) {
 static int write_existing_pseudo_file(const char *path, const char *s) {
     if (!path || !path[0] || !s) return -EINVAL;
     int fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    size_t len = strlen(s);
+    size_t off = 0u;
+    int rc = 0;
+    while (off < len) {
+        ssize_t w = write(fd, s + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            rc = -errno;
+            break;
+        }
+        if (w == 0) {
+            rc = -EIO;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (close(fd) != 0 && rc == 0) {
+        rc = -errno;
+    }
+    return rc;
+}
+
+static int write_existing_pseudo_file_at(int dirfd, const char *rel_name, const char *s) {
+    if (dirfd < 0 || !rel_name || !rel_name[0] || !s) return -EINVAL;
+    int fd = openat(dirfd, rel_name, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -errno;
     size_t len = strlen(s);
     size_t off = 0u;
@@ -417,6 +496,109 @@ static void detect_slot_suffix(char *out, size_t cap) {
     }
 }
 
+#define SIDECAR_PIDS_CGROUP_DIR      "/dev/pids/dijun_sidecar"
+#define SIDECAR_PIDS_MAX_DEFAULT     2048u
+#define SIDECAR_PIDS_MAX_STR         "2048\n"
+#define SIDECAR_CAM_PIDS_CGROUP_DIR  "/dev/pids/dijun_sidecar/cam_provider"
+#define SIDECAR_CAM_PIDS_MAX_DEFAULT 640u
+#define SIDECAR_CAM_PIDS_MAX_STR     "640\n"
+#define SIDECAR_CAM_PIDS_PROCS_PATH  "/dev/pids/dijun_sidecar/cam_provider/cgroup.procs"
+
+static int g_cam_prov_cgroup_dirfd = -1;
+static uint64_t g_cam_prov_cgroup_enroll_err_count = 0ULL;
+
+static int setup_sidecar_pids_cgroups_with_dirfd(const char *pids_root,
+                                                 pid_t self_pid,
+                                                 int *out_cam_dirfd) {
+    if (!pids_root || !pids_root[0] || self_pid <= 0) return -EINVAL;
+    char pid_str[32];
+    snprintf(pid_str, sizeof(pid_str), "%d\n", (int)self_pid);
+
+    int ret = 0;
+    if (mkdir(pids_root, 0755) == 0 || errno == EEXIST) {
+        char max_p[320], procs_p[320], cam_dir[320], cam_max_p[352];
+        int n1 = snprintf(max_p, sizeof(max_p), "%s/pids.max", pids_root);
+        int n2 = snprintf(procs_p, sizeof(procs_p), "%s/cgroup.procs", pids_root);
+        int n3 = snprintf(cam_dir, sizeof(cam_dir), "%s/cam_provider", pids_root);
+        int n4 = snprintf(cam_max_p, sizeof(cam_max_p), "%s/cam_provider/pids.max", pids_root);
+        if (n1 <= 0 || (size_t)n1 >= sizeof(max_p) ||
+            n2 <= 0 || (size_t)n2 >= sizeof(procs_p) ||
+            n3 <= 0 || (size_t)n3 >= sizeof(cam_dir) ||
+            n4 <= 0 || (size_t)n4 >= sizeof(cam_max_p)) {
+            return -ENAMETOOLONG;
+        }
+        int mrc = write_existing_pseudo_file(max_p, SIDECAR_PIDS_MAX_STR);
+        if (mrc != 0) {
+            sc_log("step1: set %s failed rc=%d", max_p, mrc);
+            ret = mrc;
+        }
+        int prc = write_existing_pseudo_file(procs_p, pid_str);
+        if (prc != 0) {
+            sc_log("step1: enroll %s failed rc=%d", procs_p, prc);
+            if (ret == 0) ret = prc;
+        }
+        if (mkdir(cam_dir, 0755) == 0 || errno == EEXIST) {
+            int cmrc = write_existing_pseudo_file(cam_max_p, SIDECAR_CAM_PIDS_MAX_STR);
+            if (cmrc != 0) {
+                sc_log("step1: set %s failed rc=%d", cam_max_p, cmrc);
+                if (ret == 0) ret = cmrc;
+            }
+            if (out_cam_dirfd) {
+                int cdir_fd = open(cam_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (cdir_fd < 0) {
+                    int oerr = -errno;
+                    sc_log("step1: ERROR pin dirfd %s failed rc=%d", cam_dir, oerr);
+                    if (ret == 0) ret = oerr;
+                } else {
+                    if (*out_cam_dirfd >= 0) close(*out_cam_dirfd);
+                    *out_cam_dirfd = cdir_fd;
+                    sc_log("step1: pinned cam_provider cgroup dirfd=%d (%s)", cdir_fd, cam_dir);
+                }
+            }
+        } else {
+            int cerr = -errno;
+            sc_log("step1: mkdir %s failed rc=%d", cam_dir, cerr);
+            if (ret == 0) ret = cerr;
+        }
+    } else {
+        ret = -errno;
+    }
+    return ret;
+}
+
+static int setup_sidecar_pids_cgroups_in(const char *pids_root, pid_t self_pid) {
+    return setup_sidecar_pids_cgroups_with_dirfd(pids_root, self_pid, NULL);
+}
+
+static int enroll_cam_provider_cgroup_pid(int dirfd,
+                                          const char *procs_path,
+                                          pid_t pid,
+                                          bool track_err) {
+    if (pid <= 1) return -EINVAL;
+    char pid_str[32];
+    snprintf(pid_str, sizeof(pid_str), "%d\n", (int)pid);
+    int rc = -ENOENT;
+    if (dirfd >= 0) {
+        rc = write_existing_pseudo_file_at(dirfd, "cgroup.procs", pid_str);
+    } else if (procs_path && procs_path[0]) {
+        rc = write_existing_pseudo_file(procs_path, pid_str);
+    }
+    if (rc != 0 && rc != -ESRCH) {
+        if (track_err) {
+            uint64_t errs = __atomic_add_fetch(&g_cam_prov_cgroup_enroll_err_count, 1ULL, __ATOMIC_RELAXED);
+            sc_log("cam_s1: ERROR enroll cam_provider cgroup.procs pid=%d failed rc=%d dirfd=%d path=%s (enroll_errs=%llu)",
+                   (int)pid, rc, dirfd,
+                   (procs_path && procs_path[0]) ? procs_path : "(none)",
+                   (unsigned long long)errs);
+        } else {
+            sc_log("cam_s1: ERROR child enroll cam_provider cgroup.procs pid=%d failed rc=%d dirfd=%d path=%s",
+                   (int)pid, rc, dirfd,
+                   (procs_path && procs_path[0]) ? procs_path : "(none)");
+        }
+    }
+    return rc;
+}
+
 /* Step 1: Host v1 cgroups (/dev/frz & /dev/pids) + unshare(CLONE_NEWNS) + MS_SLAVE */
 static int step1_cgroup_v1_and_mount_ns(void) {
     char pid_str[32];
@@ -428,16 +610,8 @@ static int step1_cgroup_v1_and_mount_ns(void) {
             sc_log("step1: enroll /dev/frz/dijun_sidecar/cgroup.procs failed rc=%d", frc);
         }
     }
-    if (mkdir("/dev/pids/dijun_sidecar", 0755) == 0 || errno == EEXIST) {
-        int mrc = write_existing_pseudo_file("/dev/pids/dijun_sidecar/pids.max", "512\n");
-        if (mrc != 0) {
-            sc_log("step1: set /dev/pids/dijun_sidecar/pids.max failed rc=%d", mrc);
-        }
-        int prc = write_existing_pseudo_file("/dev/pids/dijun_sidecar/cgroup.procs", pid_str);
-        if (prc != 0) {
-            sc_log("step1: enroll /dev/pids/dijun_sidecar/cgroup.procs failed rc=%d", prc);
-        }
-    }
+    (void)setup_sidecar_pids_cgroups_with_dirfd(SIDECAR_PIDS_CGROUP_DIR, getpid(),
+                                                &g_cam_prov_cgroup_dirfd);
 
     if (unshare(CLONE_NEWNS) != 0) {
         sc_log("step1: unshare(CLONE_NEWNS) failed errno=%d", errno);
@@ -626,8 +800,12 @@ static int step2_cgroup2_bpf_guard(uint32_t binderfs_major, bool enable_nfc_brid
         "/dev/xring_audio_cal", "/dev/xring_audio_tool",
         "/dev/vi530x", "/dev/stmvl53l8", "/dev/camlog", "/dev/cameralog", "/dev/ois",
         "/dev/xrisp-manager", "/dev/xrisp-reg", "/dev/xrisp-rproc", "/dev/xrisp_ramlog",
-        "/dev/xvp_queue", "/dev/xvp", "/dev/graphics/dpu_iommu",
+        "/dev/xvp_queue", "/dev/xvp",
+        "/dev/graphics/dpu_iommu", "/dev/graphics/dpu_iommu_dev",
+        "/dev/graphics/gcb_wb", "/dev/graphics/cmdlist",
+        "/dev/dpu_iommu_dev", "/dev/gcb_wb", "/dev/cmdlist",
         "/dev/wwan_pwrctl", "/dev/wwanD0AUD", "/dev/wwanD0Speech", "/dev/wwanD0MIPC6",
+        "/dev/gps2scp",
         "/dev/xiaomi-fp", "/dev/mifp_id", "/dev/mi_display/disp_feature", "/dev/xiaomi-touch",
         "/dev/mali0", "/dev/xr_dmabuf_helper", "/dev/xr_meminfo",
         "/dev/xring_vdec", "/dev/xring_venc", "/dev/xring_vpu_memmap", "/dev/memalloc",
@@ -722,9 +900,12 @@ static int step2_cgroup2_bpf_guard(uint32_t binderfs_major, bool enable_nfc_brid
                     sc_log("step2: BPF allow %s char major=%u", cam_drv_names[k], dmaj);
                 }
             }
-            /* Pre-authorize dedicated SensorHub app_router char major (NEVER misc major 10 or DRM 226)
-             * so late-probing /dev/app_router_hal hot-synced after Step 2 is never blocked by BPF. */
-            static const char *const shub_drv_names[] = { "app_router_hal", "shub_app_router" };
+            /* Pre-authorize dedicated SensorHub app_router and GNSS gps_scp char majors
+             * (NEVER misc major 10 or DRM 226) so late-probing nodes hot-synced after Step 2
+             * are never blocked by BPF. */
+            static const char *const shub_drv_names[] = {
+                "app_router_hal", "shub_app_router", "gps_scp", "gps2scp"
+            };
             for (size_t k = 0; k < sizeof(shub_drv_names) / sizeof(shub_drv_names[0]); k++) {
                 uint32_t smaj = 0;
                 if (dijun_parse_proc_devices_major(pdev_buf, shub_drv_names[k], &smaj) == 0 &&
@@ -899,10 +1080,14 @@ static int mount_erofs_ro(const char *img_path, const char *target, const char *
     return (mrc == 0) ? 0 : -merr;
 }
 
-static void bind_dev_node_if_safe(const char *host_path, const char *root_dir,
-                                  mode_t fallback_mode, uid_t uid, gid_t gid) {
+static void bind_dev_node_alias_if_safe(const char *host_path, const char *guest_path,
+                                        const char *root_dir, mode_t fallback_mode,
+                                        uid_t uid, gid_t gid) {
     /* HARD REDLINE (§4.2): NEVER materialize /dev/dri/card0, /dev/rpmb0, or dangerous GPT block nodes */
-    if (is_forbidden_dev_path(host_path)) return;
+    if (!host_path || !guest_path || !root_dir || guest_path[0] != '/') return;
+    if (is_forbidden_dev_path(host_path) || is_forbidden_dev_path(guest_path)) return;
+    if (strstr(guest_path, "..") != NULL) return;
+    if (strcmp(host_path, "/dev/ptmx") == 0 || strcmp(guest_path, "/dev/ptmx") == 0) return;
 
     struct stat st;
     if (stat(host_path, &st) != 0) return;
@@ -910,7 +1095,8 @@ static void bind_dev_node_if_safe(const char *host_path, const char *root_dir,
     if (!S_ISCHR(st.st_mode) && !S_ISBLK(st.st_mode)) return;
 
     char dst[384];
-    snprintf(dst, sizeof(dst), "%s%s", root_dir, host_path);
+    int dn = snprintf(dst, sizeof(dst), "%s%s", root_dir, guest_path);
+    if (dn <= 0 || (size_t)dn >= sizeof(dst)) return;
     char parent[384];
     snprintf(parent, sizeof(parent), "%s", dst);
     char *slash = strrchr(parent, '/');
@@ -925,7 +1111,6 @@ static void bind_dev_node_if_safe(const char *host_path, const char *root_dir,
         return;
     }
 
-    /* Prefer MS_BIND over mknod so host devtmpfs major/minor and permissions stay intact */
     int ph_fd = open(dst, O_CREAT | O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (ph_fd >= 0) {
         close(ph_fd);
@@ -940,6 +1125,130 @@ static void bind_dev_node_if_safe(const char *host_path, const char *root_dir,
         (void)chmod(dst, fallback_mode);
     }
 }
+
+static void bind_dev_node_if_safe(const char *host_path, const char *root_dir,
+                                  mode_t fallback_mode, uid_t uid, gid_t gid) {
+    bind_dev_node_alias_if_safe(host_path, host_path, root_dir, fallback_mode, uid, gid);
+}
+
+struct sidecar_ptmx_ops {
+    int (*lstat_fn)(const char *path, struct stat *st);
+    int (*open_create_fn)(const char *path, mode_t mode);
+    int (*mount_bind_fn)(const char *src, const char *dst);
+    int (*unlink_fn)(const char *path);
+    int (*symlink_fn)(const char *target, const char *linkpath);
+};
+
+static int sc_ptmx_open_create_default(const char *path, mode_t mode) {
+    int fd = open(path, O_CREAT | O_RDONLY | O_NOFOLLOW | O_CLOEXEC, mode);
+    if (fd < 0) return -1;
+    close(fd);
+    return 0;
+}
+
+static int sc_ptmx_mount_bind_default(const char *src, const char *dst) {
+    return mount(src, dst, NULL, MS_BIND, NULL);
+}
+
+/* Wire R/dev/ptmx from Sidecar's own private devpts mount (R/dev/pts/ptmx).
+ * Single-file MS_BIND of host tmpfs /dev/ptmx fails devpts_acquire()->path_pts()
+ * on Linux 6.18.67 with -ENOENT, whereas binding R/dev/pts/ptmx keeps
+ * s_magic == DEVPTS_SUPER_MAGIC (skips path_pts in devpts_acquire, follow_up
+ * resolves R/dev/pts in devpts_mntget) and stays devpts:chr_file (has_x=0,
+ * TIOCGPTN 0x5430 & TIOCSPTLCK 0x5431 allowed for all dijun_sidecar_domain).
+ * Falls back to symlink("pts/ptmx", R/dev/ptmx) only if MS_BIND fails
+ * (dijun_sidecar_tmpfs:lnk_file -> devpts:chr_file, also allowed).
+ * Returns: 0 = bind ok or valid c 5:2 reused; 1 = symlink fallback; <0 = -errno. */
+static int setup_sidecar_ptmx_ops(const char *root_dir, int devpts_mounted,
+                                  const struct sidecar_ptmx_ops *ops) {
+    static const struct sidecar_ptmx_ops k_default_ops = {
+        .lstat_fn = lstat,
+        .open_create_fn = sc_ptmx_open_create_default,
+        .mount_bind_fn = sc_ptmx_mount_bind_default,
+        .unlink_fn = unlink,
+        .symlink_fn = symlink,
+    };
+    const struct sidecar_ptmx_ops *op = ops ? ops : &k_default_ops;
+    char pts_ptmx[384], dst[384];
+    struct stat pst, dst_st;
+
+    if (!root_dir || !root_dir[0]) return -EINVAL;
+    if (!devpts_mounted) {
+        sc_log("step4: sidecar ptmx skipped: private devpts not mounted");
+        return -ENODEV;
+    }
+    if (snprintf(pts_ptmx, sizeof(pts_ptmx), "%s/dev/pts/ptmx", root_dir) >= (int)sizeof(pts_ptmx) ||
+        snprintf(dst, sizeof(dst), "%s/dev/ptmx", root_dir) >= (int)sizeof(dst)) {
+        return -ENAMETOOLONG;
+    }
+    errno = 0;
+    if (op->lstat_fn(pts_ptmx, &pst) != 0) {
+        int err = errno ? errno : ENOENT;
+        sc_log("step4: sidecar ptmx source %s missing errno=%d", pts_ptmx, err);
+        return -err;
+    }
+    if (!S_ISCHR(pst.st_mode) || major(pst.st_rdev) != 5 || minor(pst.st_rdev) != 2) {
+        sc_log("step4: sidecar ptmx source %s invalid mode=0%o dev=%u:%u",
+               pts_ptmx, (unsigned)pst.st_mode,
+               (unsigned)major(pst.st_rdev), (unsigned)minor(pst.st_rdev));
+        return -ENODEV;
+    }
+    errno = 0;
+    if (op->lstat_fn(dst, &dst_st) == 0) {
+        if (S_ISCHR(dst_st.st_mode) && major(dst_st.st_rdev) == 5 && minor(dst_st.st_rdev) == 2) {
+            return 0;
+        }
+        errno = 0;
+        if (op->unlink_fn(dst) != 0) {
+            int uerr = errno ? errno : EIO;
+            sc_log("step4: sidecar ptmx unlink stale %s failed errno=%d", dst, uerr);
+            return -uerr;
+        }
+    } else if (errno != ENOENT) {
+        int lerr = errno;
+        sc_log("step4: sidecar ptmx lstat %s failed errno=%d", dst, lerr);
+        return -lerr;
+    }
+
+    errno = 0;
+    if (op->open_create_fn(dst, 0600) == 0) {
+        errno = 0;
+        if (op->mount_bind_fn(pts_ptmx, dst) == 0) {
+            sc_log("step4: sidecar ptmx MS_BIND %s -> %s ok (private devpts)", pts_ptmx, dst);
+            return 0;
+        }
+        int berr = errno;
+        (void)op->unlink_fn(dst);
+        errno = 0;
+        if (op->symlink_fn("pts/ptmx", dst) == 0) {
+            sc_log("step4: sidecar ptmx MS_BIND failed errno=%d, symlink pts/ptmx fallback ok", berr);
+            return 1;
+        }
+        int serr = errno ? errno : berr;
+        sc_log("step4: sidecar ptmx bind=%d symlink=%d failed", berr, serr);
+        return -serr;
+    }
+    int oerr = errno ? errno : EIO;
+    errno = 0;
+    if (op->symlink_fn("pts/ptmx", dst) == 0) {
+        sc_log("step4: sidecar ptmx placeholder open failed errno=%d, symlink pts/ptmx fallback ok", oerr);
+        return 1;
+    }
+    int serr = errno ? errno : oerr;
+    sc_log("step4: sidecar ptmx placeholder=%d symlink=%d failed", oerr, serr);
+    return -serr;
+}
+
+#ifdef DIJUN_SIDECAR_INIT_HOST_TEST
+int dijun_sidecar_setup_ptmx_for_test(const char *root_dir, int devpts_mounted,
+                                      const struct sidecar_ptmx_ops *ops) {
+    return setup_sidecar_ptmx_ops(root_dir, devpts_mounted, ops);
+}
+void dijun_sidecar_bind_dev_node_for_test(const char *host_path, const char *root_dir,
+                                          mode_t fallback_mode, uid_t uid, gid_t gid) {
+    bind_dev_node_if_safe(host_path, root_dir, fallback_mode, uid, gid);
+}
+#endif
 
 static void create_empty_file_p(const char *path, mode_t mode) {
     char parent[384];
@@ -969,6 +1278,450 @@ static bool reg_file_readable_nofollow(const char *path) {
            access(path, R_OK) == 0;
 }
 
+static bool path_is_safe_abs_root(const char *path) {
+    if (!path || path[0] != '/') return false;
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        size_t slen = (size_t)(p - seg);
+        if (slen == 2u && seg[0] == '.' && seg[1] == '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int open_subdir_nofollow_ro(const char *root_path, const char *const *comps, size_t ncomps) {
+    if (!path_is_safe_abs_root(root_path)) return -EINVAL;
+    int fd = open(root_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        int e = -errno;
+        struct stat rst;
+        if (e == -ENOTDIR && lstat(root_path, &rst) == 0 && S_ISLNK(rst.st_mode)) {
+            return -ELOOP;
+        }
+        return e;
+    }
+    for (size_t i = 0u; i < ncomps; ++i) {
+        int next_fd = openat(fd, comps[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next_fd < 0) {
+            int e = -errno;
+            struct stat cst;
+            if (e == -ENOTDIR && fstatat(fd, comps[i], &cst, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISLNK(cst.st_mode)) {
+                e = -ELOOP;
+            }
+            close(fd);
+            return e;
+        }
+        close(fd);
+        fd = next_fd;
+    }
+    return fd;
+}
+
+static int ensure_dir_mode_nofollow_verified(int parent_fd, const char *comp_name, int dir_fd, mode_t mode) {
+    mode_t want = mode & 0777;
+    struct stat st;
+    if (fstat(dir_fd, &st) != 0) {
+        return -errno;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return -ENOTDIR;
+    }
+    if ((st.st_mode & 0777) == want) {
+        return 0;
+    }
+
+    struct stat pst;
+    if (fstatat(parent_fd, comp_name, &pst, AT_SYMLINK_NOFOLLOW) != 0) {
+        return -errno;
+    }
+    if (S_ISLNK(pst.st_mode)) {
+        return -ELOOP;
+    }
+    if (!S_ISDIR(pst.st_mode) || pst.st_dev != st.st_dev || pst.st_ino != st.st_ino) {
+        return -EPERM;
+    }
+
+    if (fchmodat(parent_fd, comp_name, want, AT_SYMLINK_NOFOLLOW) != 0) {
+        int e = errno;
+        if (e == EOPNOTSUPP || e == ENOTSUP || e == ENOSYS || e == EINVAL) {
+            if (fstatat(parent_fd, comp_name, &pst, AT_SYMLINK_NOFOLLOW) != 0) {
+                return -errno;
+            }
+            if (S_ISLNK(pst.st_mode)) {
+                return -ELOOP;
+            }
+            if (!S_ISDIR(pst.st_mode) || pst.st_dev != st.st_dev || pst.st_ino != st.st_ino) {
+                return -EPERM;
+            }
+            if (fchmodat(parent_fd, comp_name, want, 0) != 0) {
+                return -errno;
+            }
+        } else {
+            return -e;
+        }
+    }
+
+    struct stat st2;
+    if (fstat(dir_fd, &st2) != 0) {
+        return -errno;
+    }
+    if (!S_ISDIR(st2.st_mode) || (st2.st_mode & 0777) != want) {
+        return -EPERM;
+    }
+    return 0;
+}
+
+static int ensure_subdir_nofollow_rw(const char *root_path, const char *const *comps, size_t ncomps, mode_t mode) {
+    if (!path_is_safe_abs_root(root_path)) return -EINVAL;
+    mode_t saved_umask = umask(0022);
+    if (mkdir(root_path, mode) != 0 && errno != EEXIST) {
+        int e = -errno;
+        (void)umask(saved_umask);
+        return e;
+    }
+    int fd = open(root_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        int e = -errno;
+        struct stat rst;
+        if (e == -ENOTDIR && lstat(root_path, &rst) == 0 && S_ISLNK(rst.st_mode)) {
+            e = -ELOOP;
+        }
+        (void)umask(saved_umask);
+        return e;
+    }
+    int mrc = ensure_dir_mode_nofollow_verified(AT_FDCWD, root_path, fd, mode);
+    if (mrc != 0) {
+        close(fd);
+        (void)umask(saved_umask);
+        return mrc;
+    }
+    for (size_t i = 0u; i < ncomps; ++i) {
+        if (mkdirat(fd, comps[i], mode) != 0 && errno != EEXIST) {
+            int e = -errno;
+            close(fd);
+            (void)umask(saved_umask);
+            return e;
+        }
+        int next_fd = openat(fd, comps[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next_fd < 0) {
+            int e = -errno;
+            struct stat cst;
+            if (e == -ENOTDIR && fstatat(fd, comps[i], &cst, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISLNK(cst.st_mode)) {
+                e = -ELOOP;
+            }
+            close(fd);
+            (void)umask(saved_umask);
+            return e;
+        }
+        mrc = ensure_dir_mode_nofollow_verified(fd, comps[i], next_fd, mode);
+        if (mrc != 0) {
+            close(next_fd);
+            close(fd);
+            (void)umask(saved_umask);
+            return mrc;
+        }
+        close(fd);
+        fd = next_fd;
+    }
+    (void)umask(saved_umask);
+    return fd;
+}
+
+static int check_existing_reg_file_at_nofollow(int dirfd, const char *name, bool *out_exists) {
+    if (out_exists) *out_exists = false;
+    if (dirfd < 0) return 0;
+    struct stat st;
+    if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) return 0;
+        return -errno;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        return -ELOOP;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return -EPERM;
+    }
+    /* Any existing regular file (including 0-byte) MUST NOT be overridden by w3_odm_shim. */
+    if (out_exists) *out_exists = true;
+    return 0;
+}
+
+static int open_dst_reg_file_at_nofollow(int dst_dirfd, const char *dst_name) {
+    mode_t saved_umask = umask(0022);
+    int fd = openat(dst_dirfd, dst_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0 && errno == EEXIST) {
+        struct stat st;
+        if (fstatat(dst_dirfd, dst_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            int e = -errno;
+            (void)umask(saved_umask);
+            return e;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            (void)umask(saved_umask);
+            return -ELOOP;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            (void)umask(saved_umask);
+            return -EPERM;
+        }
+        if ((st.st_mode & 0777) != 0644) {
+            if (unlinkat(dst_dirfd, dst_name, 0) != 0) {
+                int e = -errno;
+                (void)umask(saved_umask);
+                return e;
+            }
+            fd = openat(dst_dirfd, dst_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        } else {
+            fd = openat(dst_dirfd, dst_name, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+        }
+    }
+    if (fd < 0) {
+        int e = -errno;
+        (void)umask(saved_umask);
+        return e;
+    }
+    (void)umask(saved_umask);
+    struct stat fst;
+    if (fstat(fd, &fst) != 0) {
+        int e = -errno;
+        close(fd);
+        return e;
+    }
+    if (!S_ISREG(fst.st_mode) || (fst.st_mode & 0777) != 0644) {
+        close(fd);
+        return -EPERM;
+    }
+    return fd;
+}
+
+static int write_all_fd(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (w == 0) return -EIO;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static int write_text_file_at_nofollow(int dst_dirfd, const char *dst_name, const char *text) {
+    if (dst_dirfd < 0 || !dst_name || !text) return -EINVAL;
+    int fd = open_dst_reg_file_at_nofollow(dst_dirfd, dst_name);
+    if (fd < 0) return fd;
+    int rc = write_all_fd(fd, text, strlen(text));
+    if (close(fd) != 0 && rc == 0) {
+        rc = -errno;
+    }
+    if (rc != 0) {
+        (void)unlinkat(dst_dirfd, dst_name, 0);
+    }
+    return rc;
+}
+
+static int copy_reg_file_at_nofollow(int src_dirfd, const char *src_name,
+                                     int dst_dirfd, const char *dst_name) {
+    if (src_dirfd < 0 || dst_dirfd < 0 || !src_name || !dst_name) return -EINVAL;
+    int sfd = openat(src_dirfd, src_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) return -errno;
+    struct stat sst;
+    if (fstat(sfd, &sst) != 0) {
+        int e = -errno;
+        close(sfd);
+        return e;
+    }
+    if (!S_ISREG(sst.st_mode) || sst.st_size <= 0 || sst.st_size > (4 * 1024 * 1024)) {
+        close(sfd);
+        return -EINVAL;
+    }
+    int dfd = open_dst_reg_file_at_nofollow(dst_dirfd, dst_name);
+    if (dfd < 0) {
+        close(sfd);
+        return dfd;
+    }
+
+    uint8_t buf[8192];
+    size_t total = 0u;
+    int rc = 0;
+    for (;;) {
+        ssize_t r = read(sfd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            rc = -errno;
+            break;
+        }
+        if (r == 0) break;
+        total += (size_t)r;
+        if (total > (4u * 1024u * 1024u)) {
+            rc = -EFBIG;
+            break;
+        }
+        rc = write_all_fd(dfd, buf, (size_t)r);
+        if (rc != 0) break;
+    }
+    close(sfd);
+    if (rc == 0 && total == 0u) {
+        rc = -EINVAL;
+    }
+    if (close(dfd) != 0 && rc == 0) {
+        rc = -errno;
+    }
+    if (rc != 0) {
+        (void)unlinkat(dst_dirfd, dst_name, 0);
+    }
+    return rc;
+}
+
+/* b000034 D1 runtime read-only overlay fallback for /odm/etc/camera/xiaomi JSON files:
+ * Ensures MIVI / MiSensorPolicyUtils can open ecoenginevendorstreamconfig.json,
+ * satsettings.json and misensormodesettings.json even if --super-only updates
+ * binaries without repacking camera_os4050_assets.erofs.
+ * Strict invariants:
+ *   - Never overrides existing regular files in core_root or cam_root.
+ *   - Strictly O_NOFOLLOW across every directory and file component (zero symlink
+ *     following or host path escape).
+ *   - Regular 0644 files only inside shim_root/odm/etc/camera/xiaomi/. */
+static int prepare_w3_odm_xiaomi_cam_json_shim(const char *core_root,
+                                               const char *cam_root,
+                                               bool cam_mounted,
+                                               const char *shim_root,
+                                               bool *out_injected) {
+    if (out_injected) *out_injected = false;
+    if (!path_is_safe_abs_root(core_root) || !path_is_safe_abs_root(shim_root)) {
+        return -EINVAL;
+    }
+    if (cam_mounted && !path_is_safe_abs_root(cam_root)) {
+        return -EINVAL;
+    }
+
+    static const char *const k_comps[4] = { "odm", "etc", "camera", "xiaomi" };
+    int core_xdir_fd = open_subdir_nofollow_ro(core_root, k_comps, 4u);
+    if (core_xdir_fd < 0 && core_xdir_fd != -ENOENT) {
+        return core_xdir_fd;
+    }
+    int cam_xdir_fd = -1;
+    if (cam_mounted) {
+        cam_xdir_fd = open_subdir_nofollow_ro(cam_root, k_comps, 4u);
+        if (cam_xdir_fd < 0 && cam_xdir_fd != -ENOENT) {
+            if (core_xdir_fd >= 0) close(core_xdir_fd);
+            return cam_xdir_fd;
+        }
+    }
+
+    static const struct {
+        const char *dst_name;
+        const char *copy_src_name;
+        const char *fallback_json;
+    } k_specs[3] = {
+        {
+            "ecoenginevendorstreamconfig.json",
+            "ecovendorstreamconfig.json",
+            "{\"ModeList\":{\"Mode\":[]}}\n",
+        },
+        {
+            "satsettings.json",
+            NULL,
+            "{}\n",
+        },
+        {
+            "misensormodesettings.json",
+            NULL,
+            "{\"supportSensorModeUp\":false,\"supportSensorlist\":[]}\n",
+        },
+    };
+
+    int shim_xdir_fd = -1;
+    bool injected = false;
+    int rc = 0;
+
+    for (size_t i = 0u; i < 3u; ++i) {
+        bool in_core = false;
+        bool in_cam = false;
+        rc = check_existing_reg_file_at_nofollow(core_xdir_fd, k_specs[i].dst_name, &in_core);
+        if (rc != 0) break;
+        if (cam_mounted) {
+            rc = check_existing_reg_file_at_nofollow(cam_xdir_fd, k_specs[i].dst_name, &in_cam);
+            if (rc != 0) break;
+        }
+        if (in_core || in_cam) {
+            continue;
+        }
+
+        if (shim_xdir_fd < 0) {
+            shim_xdir_fd = ensure_subdir_nofollow_rw(shim_root, k_comps, 4u, 0755);
+            if (shim_xdir_fd < 0) {
+                rc = shim_xdir_fd;
+                break;
+            }
+        }
+
+        bool copied = false;
+        if (k_specs[i].copy_src_name != NULL) {
+            int cands[2] = { cam_mounted ? cam_xdir_fd : -1, core_xdir_fd };
+            for (size_t ci = 0u; ci < 2u; ++ci) {
+                if (cands[ci] < 0) continue;
+                int crc = copy_reg_file_at_nofollow(
+                    cands[ci], k_specs[i].copy_src_name, shim_xdir_fd, k_specs[i].dst_name);
+                if (crc == 0) {
+                    copied = true;
+                    break;
+                }
+                if (crc == -ELOOP) {
+                    /* Refuse symlink source (never follow outside root); continue to fallback */
+                    struct stat dst_st;
+                    if (fstatat(shim_xdir_fd, k_specs[i].dst_name, &dst_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                        S_ISLNK(dst_st.st_mode)) {
+                        rc = -ELOOP;
+                        break;
+                    }
+                    sc_log("step3: warn ignoring symlink source /odm/etc/camera/xiaomi/%s (Fail-Closed)",
+                           k_specs[i].copy_src_name);
+                } else if (crc != -ENOENT && crc != -EINVAL) {
+                    rc = crc;
+                    break;
+                }
+            }
+            if (rc != 0) break;
+        }
+
+        if (!copied) {
+            rc = write_text_file_at_nofollow(shim_xdir_fd, k_specs[i].dst_name, k_specs[i].fallback_json);
+            if (rc != 0) break;
+        }
+        injected = true;
+    }
+
+    if (shim_xdir_fd >= 0) close(shim_xdir_fd);
+    if (cam_xdir_fd >= 0) close(cam_xdir_fd);
+    if (core_xdir_fd >= 0) close(core_xdir_fd);
+    if (rc == 0 && out_injected) {
+        *out_injected = injected;
+    }
+    return rc;
+}
+
+#ifdef DIJUN_SIDECAR_INIT_HOST_TEST
+int dijun_sidecar_prepare_w3_odm_xiaomi_cam_json_shim_for_test(
+    const char *core_root,
+    const char *cam_root,
+    bool cam_mounted,
+    const char *shim_root,
+    bool *out_injected) {
+    return prepare_w3_odm_xiaomi_cam_json_shim(core_root, cam_root, cam_mounted, shim_root, out_injected);
+}
+#endif
+
 static const char *find_host_cam_host_bin(void) {
     static const char *const cands[] = {
         "/vendor/bin/xring_cam_host",
@@ -978,6 +1731,192 @@ static const char *find_host_cam_host_bin(void) {
     }
     return NULL;
 }
+
+static const char *const k_host_notrace_shim_vendor_cands[] = {
+    "/vendor/etc/sidecar/libdijun_sidecar_notrace_shim.so",
+    "/vendor/lib64/libdijun_sidecar_notrace_shim.so",
+};
+
+static const char *const k_host_notrace_shim_system_cands[] = {
+    "/vendor/etc/sidecar/libdijun_sidecar_notrace_shim_sys.so",
+    "/vendor/lib64/sidecar/libdijun_sidecar_notrace_shim_sys.so",
+    "/vendor/lib64/libdijun_sidecar_notrace_shim_sys.so",
+};
+
+static const char *find_first_readable_notrace_so(const char *const *cands, size_t n) {
+    if (!cands) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        if (cands[i] && reg_file_readable_nofollow(cands[i])) return cands[i];
+    }
+    return NULL;
+}
+
+/* Wave R3 (P0-1): Host-side discovery of Bionic API 35 (vendor) & API 37 (system)
+ * libdijun_sidecar_notrace_shim.so with strict Fail-Closed no-symlink check.
+ * Symmetric order places /vendor/etc/sidecar/ (dijun_sidecar_file:s0) first. */
+static const char *find_host_notrace_shim_vendor_so(void) {
+    return find_first_readable_notrace_so(
+        k_host_notrace_shim_vendor_cands,
+        sizeof(k_host_notrace_shim_vendor_cands) / sizeof(k_host_notrace_shim_vendor_cands[0]));
+}
+
+static const char *find_host_notrace_shim_system_so(void) {
+    return find_first_readable_notrace_so(
+        k_host_notrace_shim_system_cands,
+        sizeof(k_host_notrace_shim_system_cands) / sizeof(k_host_notrace_shim_system_cands[0]));
+}
+
+/* Enforce /linkerconfig/ld.config.txt [vendor] <-> [system] namespace whitelist:
+ * vendor processes strictly forbid /system/lib64 fallback; system processes forbid /vendor/lib64. */
+static bool sidecar_ld_preload_matches_ns(bool is_vendor_ns, const char *ld_preload) {
+    if (!ld_preload || ld_preload[0] == '\0') return true;
+    const char *p = ld_preload;
+    while (*p != '\0') {
+        const char *colon = strchr(p, ':');
+        size_t len = colon ? (size_t)(colon - p) : strlen(p);
+        if (len == 0u) return false;
+        if (is_vendor_ns) {
+            bool is_sys_vendor = (len >= 15u && strncmp(p, "/system/vendor/", 15u) == 0);
+            if (!is_sys_vendor &&
+                ((len >= 8u && strncmp(p, "/system/", 8u) == 0) ||
+                 (len >= 12u && strncmp(p, "/system_ext/", 12u) == 0) ||
+                 (len >= 6u && strncmp(p, "/apex/", 6u) == 0))) {
+                return false;
+            }
+        } else {
+            if ((len >= 8u && strncmp(p, "/vendor/", 8u) == 0) ||
+                (len >= 5u && strncmp(p, "/odm/", 5u) == 0)) {
+                return false;
+            }
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return true;
+}
+
+static int sidecar_compose_notrace_preload(bool is_vendor_ns,
+                                           const char *base_preload,
+                                           const char *notrace_so,
+                                           char *out_buf,
+                                           size_t out_cap) {
+    if (!out_buf || out_cap == 0u) return -EINVAL;
+    out_buf[0] = '\0';
+    if (base_preload && base_preload[0] != '\0' &&
+        !sidecar_ld_preload_matches_ns(is_vendor_ns, base_preload)) {
+        return -EPERM;
+    }
+    const char *extra = NULL;
+    if (notrace_so && notrace_so[0] != '\0') {
+        if (!sidecar_ld_preload_matches_ns(is_vendor_ns, notrace_so)) {
+            return -EPERM;
+        }
+        if (reg_file_readable_nofollow(notrace_so)) {
+            extra = notrace_so;
+        }
+    }
+    const bool has_base = (base_preload && base_preload[0] != '\0');
+    int n = 0;
+    if (has_base && extra) {
+        n = snprintf(out_buf, out_cap, "%s:%s", base_preload, extra);
+    } else if (has_base) {
+        n = snprintf(out_buf, out_cap, "%s", base_preload);
+    } else if (extra) {
+        n = snprintf(out_buf, out_cap, "%s", extra);
+    } else {
+        return 0;
+    }
+    if (n < 0 || (size_t)n >= out_cap) {
+        out_buf[0] = '\0';
+        return -ENOSPC;
+    }
+    return 0;
+}
+
+static void sidecar_prepare_notrace_shim_mounts(const char *core_root,
+                                                const char *shim_root,
+                                                const char *host_sys_so,
+                                                const char *host_vnd_so,
+                                                bool *out_bind_sys,
+                                                bool *out_bind_vnd,
+                                                bool *out_shim_sys,
+                                                bool *out_shim_vnd) {
+    if (out_bind_sys) *out_bind_sys = false;
+    if (out_bind_vnd) *out_bind_vnd = false;
+    if (out_shim_sys) *out_shim_sys = false;
+    if (out_shim_vnd) *out_shim_vnd = false;
+    if (!core_root || !shim_root) return;
+
+    char core_probe[384], shim_dst[384];
+    if (host_sys_so && reg_file_readable_nofollow(host_sys_so)) {
+        int cn = snprintf(core_probe, sizeof(core_probe), "%s%s", core_root, DIJUN_SIDECAR_NOTRACE_SHIM_SYS);
+        bool in_core = (cn > 0 && (size_t)cn < sizeof(core_probe) && access(core_probe, F_OK) == 0);
+        if (!in_core) {
+            int sn = snprintf(shim_dst, sizeof(shim_dst), "%s%s", shim_root, DIJUN_SIDECAR_NOTRACE_SHIM_SYS);
+            if (sn > 0 && (size_t)sn < sizeof(shim_dst)) {
+                create_empty_file_p(shim_dst, 0644);
+                if (out_shim_sys) *out_shim_sys = true;
+            }
+        }
+        if (out_bind_sys) *out_bind_sys = true;
+    }
+    if (host_vnd_so && reg_file_readable_nofollow(host_vnd_so)) {
+        int cn = snprintf(core_probe, sizeof(core_probe), "%s%s", core_root, DIJUN_SIDECAR_NOTRACE_SHIM_VND);
+        bool in_core = (cn > 0 && (size_t)cn < sizeof(core_probe) && access(core_probe, F_OK) == 0);
+        if (!in_core) {
+            int sn = snprintf(shim_dst, sizeof(shim_dst), "%s%s", shim_root, DIJUN_SIDECAR_NOTRACE_SHIM_VND);
+            if (sn > 0 && (size_t)sn < sizeof(shim_dst)) {
+                create_empty_file_p(shim_dst, 0644);
+                if (out_shim_vnd) *out_shim_vnd = true;
+            }
+        }
+        if (out_bind_vnd) *out_bind_vnd = true;
+    }
+}
+
+#ifdef DIJUN_SIDECAR_INIT_HOST_TEST
+const char *const *dijun_test_host_notrace_shim_vendor_cands(size_t *out_count) {
+    if (out_count) {
+        *out_count = sizeof(k_host_notrace_shim_vendor_cands) /
+                     sizeof(k_host_notrace_shim_vendor_cands[0]);
+    }
+    return k_host_notrace_shim_vendor_cands;
+}
+const char *const *dijun_test_host_notrace_shim_system_cands(size_t *out_count) {
+    if (out_count) {
+        *out_count = sizeof(k_host_notrace_shim_system_cands) /
+                     sizeof(k_host_notrace_shim_system_cands[0]);
+    }
+    return k_host_notrace_shim_system_cands;
+}
+const char *dijun_test_find_first_readable_notrace_so(const char *const *cands, size_t n) {
+    return find_first_readable_notrace_so(cands, n);
+}
+const char *dijun_test_sidecar_ld_config_txt(void) {
+    return k_ld_config_txt;
+}
+bool dijun_test_sidecar_ld_preload_matches_ns(bool is_vendor_ns, const char *ld_preload) {
+    return sidecar_ld_preload_matches_ns(is_vendor_ns, ld_preload);
+}
+int dijun_test_sidecar_compose_notrace_preload(bool is_vendor_ns,
+                                               const char *base_preload,
+                                               const char *notrace_so,
+                                               char *out_buf,
+                                               size_t out_cap) {
+    return sidecar_compose_notrace_preload(is_vendor_ns, base_preload, notrace_so, out_buf, out_cap);
+}
+void dijun_test_sidecar_prepare_notrace_mounts(const char *core_root,
+                                               const char *shim_root,
+                                               const char *host_sys_so,
+                                               const char *host_vnd_so,
+                                               bool *out_bind_sys,
+                                               bool *out_bind_vnd,
+                                               bool *out_shim_sys,
+                                               bool *out_shim_vnd) {
+    sidecar_prepare_notrace_shim_mounts(core_root, shim_root, host_sys_so, host_vnd_so,
+                                        out_bind_sys, out_bind_vnd, out_shim_sys, out_shim_vnd);
+}
+#endif
 
 static const char *find_host_thermal_stub_bin(void) {
     static const char *const cands[] = {
@@ -1042,6 +1981,17 @@ static const char *find_host_ht_daemon_bin(void) {
     static const char *const cands[] = {
         DIJUN_HOST_HT_DAEMON_BIN,
         "/data/dijun-sidecar/bin/dijun_ht_daemon",
+    };
+    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        if (access(cands[i], X_OK) == 0) return cands[i];
+    }
+    return NULL;
+}
+
+static const char *find_host_seaaudio_worker_bin(void) {
+    static const char *const cands[] = {
+        DIJUN_SEAAUDIO_WORKER_BIN,
+        "/data/dijun-sidecar/bin/dijun_seaaudio_worker",
     };
     for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
         if (access(cands[i], X_OK) == 0) return cands[i];
@@ -1154,6 +2104,173 @@ static int attach_writable_loop_for_file(const char *backing_path, char *out_lde
     }
     return nr;
 }
+
+static int write_all_fd_nointr(int fd, const char *buf, size_t len) {
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (w == 0) return -EIO;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static int ensure_gnss_screen_brightness_file(const char *sb_path, uid_t uid, gid_t gid) {
+    static const char k_seed[] = "255\n";
+    if (!sb_path || !sb_path[0]) return -EINVAL;
+
+    struct stat st;
+    int lrc = lstat(sb_path, &st);
+    if (lrc != 0 && errno == ENOENT) {
+        mode_t old_um = umask(0002);
+        int fd = open(sb_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0664);
+        int oerr = (fd < 0) ? errno : 0;
+        (void)umask(old_um);
+        if (fd >= 0) {
+            int wrc = write_all_fd_nointr(fd, k_seed, sizeof(k_seed) - 1u);
+            if (close(fd) != 0 && wrc == 0) wrc = -errno;
+            if (wrc != 0) return wrc;
+            (void)chown(sb_path, uid, gid);
+            (void)chmod(sb_path, 0664);
+            return 0;
+        }
+        if (oerr != EEXIST) return -oerr;
+        lrc = lstat(sb_path, &st);
+    }
+    if (lrc != 0) return -errno;
+    if (!S_ISREG(st.st_mode)) return -EPERM;
+
+    if (st.st_size == 0) {
+        /* Empty regular file: seed initial value in-place to preserve inode for inotify */
+        int fd = open(sb_path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return -errno;
+        int wrc = write_all_fd_nointr(fd, k_seed, sizeof(k_seed) - 1u);
+        if (close(fd) != 0 && wrc == 0) wrc = -errno;
+        if (wrc != 0) return wrc;
+    }
+    if (st.st_uid != uid || st.st_gid != gid) {
+        (void)chown(sb_path, uid, gid);
+    }
+    if ((st.st_mode & 07777) != 0664) {
+        (void)chmod(sb_path, 0664);
+    }
+    return 0;
+}
+
+struct gnss_bl_mount_ops {
+    int (*mount_fn)(const char *src, const char *tgt, const char *fstype,
+                    unsigned long flags, const void *data, void *ctx);
+    int (*umount2_fn)(const char *tgt, int flags, void *ctx);
+    void *ctx;
+};
+
+static int sc_gnss_bl_mount(const char *src, const char *tgt, const char *fstype,
+                            unsigned long flags, const void *data, void *ctx) {
+    (void)ctx;
+    return mount(src, tgt, fstype, flags, data);
+}
+
+static int sc_gnss_bl_umount2(const char *tgt, int flags, void *ctx) {
+    (void)ctx;
+    return umount2(tgt, flags);
+}
+
+static int setup_sidecar_gnss_backlight_node_ops(const char *root,
+                                                 const char *host_sb_path,
+                                                 uid_t uid, gid_t gid,
+                                                 const struct gnss_bl_mount_ops *ops) {
+    if (!root || !root[0] || !host_sb_path || !host_sb_path[0]) return -EINVAL;
+    int (*mfn)(const char *, const char *, const char *, unsigned long, const void *, void *) =
+        (ops && ops->mount_fn) ? ops->mount_fn : sc_gnss_bl_mount;
+    int (*ufn)(const char *, int, void *) =
+        (ops && ops->umount2_fn) ? ops->umount2_fn : sc_gnss_bl_umount2;
+    void *ctx = ops ? ops->ctx : NULL;
+
+    int sb_rc = ensure_gnss_screen_brightness_file(host_sb_path, uid, gid);
+    if (sb_rc != 0) {
+        sc_log("step3: warn gnss screen_brightness init failed (%s) rc=%d", host_sb_path, sb_rc);
+        return sb_rc;
+    }
+
+    char leds_mp[448], bl_dir[480], bl_file[512];
+    int n1 = snprintf(leds_mp, sizeof(leds_mp), "%s/sys/class/leds", root);
+    int n2 = snprintf(bl_dir, sizeof(bl_dir), "%s/sys/class/leds/lcd-backlight", root);
+    int n3 = snprintf(bl_file, sizeof(bl_file), "%s/sys/class/leds/lcd-backlight/brightness", root);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(leds_mp) ||
+        n2 <= 0 || (size_t)n2 >= sizeof(bl_dir) ||
+        n3 <= 0 || (size_t)n3 >= sizeof(bl_file)) {
+        return -ENAMETOOLONG;
+    }
+
+    struct stat lst;
+    if (lstat(leds_mp, &lst) != 0 || !S_ISDIR(lst.st_mode)) {
+        sc_log("step3: warn %s absent (errno=%d); skip gnss lcd-backlight tmpfs", leds_mp, errno);
+        return -ENOENT;
+    }
+    if (mfn("tmpfs", leds_mp, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=64k,mode=0755", ctx) != 0) {
+        int merr = errno ? errno : EIO;
+        sc_log("step3: warn mount 64k tmpfs on %s failed errno=%d", leds_mp, merr);
+        return -merr;
+    }
+    int drc = mkdir_p(bl_dir, 0755);
+    if (drc != 0) {
+        (void)ufn(leds_mp, MNT_DETACH, ctx);
+        sc_log("step3: warn mkdir %s failed rc=%d", bl_dir, drc);
+        return drc;
+    }
+    (void)chmod(bl_dir, 0755);
+
+    int tfd = open(bl_file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (tfd >= 0) {
+        (void)close(tfd);
+    } else if (errno == EEXIST) {
+        struct stat bst;
+        if (lstat(bl_file, &bst) != 0 || !S_ISREG(bst.st_mode)) {
+            (void)ufn(leds_mp, MNT_DETACH, ctx);
+            sc_log("step3: warn %s is not a regular file", bl_file);
+            return -EPERM;
+        }
+    } else {
+        int ferr = errno ? errno : EIO;
+        (void)ufn(leds_mp, MNT_DETACH, ctx);
+        sc_log("step3: warn create %s failed errno=%d", bl_file, ferr);
+        return -ferr;
+    }
+
+    if (mfn(host_sb_path, bl_file, NULL, MS_BIND, NULL, ctx) != 0) {
+        int berr = errno ? errno : EIO;
+        (void)ufn(leds_mp, MNT_DETACH, ctx);
+        sc_log("step3: warn bind-mount %s -> %s failed errno=%d", host_sb_path, bl_file, berr);
+        return -berr;
+    }
+    sc_log("step3: gnss backlight tmpfs mounted (%s -> %s)", host_sb_path, bl_file);
+    return 0;
+}
+
+#ifdef DIJUN_SIDECAR_INIT_HOST_TEST
+int dijun_test_ensure_gnss_screen_brightness_file(const char *sb_path, uid_t uid, gid_t gid) {
+    return ensure_gnss_screen_brightness_file(sb_path, uid, gid);
+}
+
+int dijun_test_setup_sidecar_gnss_backlight_node(
+    const char *root,
+    const char *host_sb_path,
+    uid_t uid, gid_t gid,
+    int (*mount_fn)(const char *, const char *, const char *, unsigned long, const void *, void *),
+    int (*umount2_fn)(const char *, int, void *),
+    void *ctx) {
+    struct gnss_bl_mount_ops ops = {
+        .mount_fn = mount_fn,
+        .umount2_fn = umount2_fn,
+        .ctx = ctx,
+    };
+    return setup_sidecar_gnss_backlight_node_ops(root, host_sb_path, uid, gid, &ops);
+}
+#endif
 
 /* Step 3–5: Assemble Sidecar rootfs, /linkerconfig, /dev whitelist, and private binderfs */
 static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const char *slot_suffix,
@@ -1368,6 +2485,20 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
             (void)mkdir_p("/tmp/.sidecar_w3_shim/vendor/firmware", 0755);
             w3_vendor_shim = true;
         }
+        /* b000028-T2: Satisfy libbinder ProcessState::isVndservicemanagerEnabled()
+         * access("/vendor/bin/vndservicemanager", R_OK) == 0 when OS4 vendor image
+         * omits /vendor/bin/vndservicemanager (eliminates "vndservicemanager is not
+         * started on this device" warning; spawn callers still pass "/dev/vndbinder"). */
+        if (lstat("/tmp/.sidecar_core/vendor/bin/vndservicemanager", &mst) != 0 &&
+            !(cam_mounted && lstat("/tmp/.sidecar_cam/vendor/bin/vndservicemanager", &mst) == 0) &&
+            access("/tmp/.sidecar_core/system/bin/servicemanager", X_OK) == 0) {
+            if (mkdir_p("/tmp/.sidecar_w3_shim/vendor/bin", 0755) == 0 &&
+                symlink("/system/bin/servicemanager",
+                        "/tmp/.sidecar_w3_shim/vendor/bin/vndservicemanager") == 0) {
+                w3_vendor_shim = true;
+                sc_log("step3: injected /vendor/bin/vndservicemanager -> /system/bin/servicemanager shim");
+            }
+        }
         if (!file_readable("/tmp/.sidecar_core/odm/lib64/libcustom_nvram.so") &&
             !(cam_mounted && file_readable("/tmp/.sidecar_cam/odm/lib64/libcustom_nvram.so")) &&
             file_readable("/tmp/.sidecar_core/vendor/lib64/libcustom_nvram.so")) {
@@ -1375,6 +2506,18 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
                 symlink("/vendor/lib64/libcustom_nvram.so",
                         "/tmp/.sidecar_w3_shim/odm/lib64/libcustom_nvram.so") == 0) {
                 w3_odm_shim = true;
+            }
+        }
+        {
+            bool xiaomi_json_injected = false;
+            int xj_rc = prepare_w3_odm_xiaomi_cam_json_shim(
+                CORE, "/tmp/.sidecar_cam", cam_mounted,
+                "/tmp/.sidecar_w3_shim", &xiaomi_json_injected);
+            if (xj_rc == 0 && xiaomi_json_injected) {
+                w3_odm_shim = true;
+                sc_log("step3: injected /odm/etc/camera/xiaomi fallback json(s) via w3_odm_shim");
+            } else if (xj_rc != 0) {
+                sc_log("step3: warn w3_odm_shim /odm/etc/camera/xiaomi json fallback failed rc=%d", xj_rc);
             }
         }
     }
@@ -1423,6 +2566,9 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
     const char *host_ht_daemon = find_host_ht_daemon_bin();
     bool bind_host_ht_daemon = (host_ht_daemon != NULL) &&
                                (access("/tmp/.sidecar_core/vendor/bin/dijun_ht_daemon", F_OK) != 0);
+    const char *host_sea_worker = find_host_seaaudio_worker_bin();
+    bool bind_host_sea_worker = (host_sea_worker != NULL) &&
+                                (access("/tmp/.sidecar_core/vendor/bin/dijun_seaaudio_worker", F_OK) != 0);
     const char *host_spat_xml = find_host_spatializer_xml();
     bool bind_host_spat_xml = (host_spat_xml != NULL) &&
                               !file_readable("/tmp/.sidecar_core/odm/etc/spatial_dap/dax-default-spatializer.xml");
@@ -1448,6 +2594,21 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
     }
 
     bool shim_vendor = false;
+    bool shim_system = false;
+    const char *host_notrace_sys_so = find_host_notrace_shim_system_so();
+    const char *host_notrace_vnd_so = find_host_notrace_shim_vendor_so();
+    bool bind_host_notrace_sys = false;
+    bool bind_host_notrace_vnd = false;
+    {
+        bool notrace_shim_sys = false;
+        bool notrace_shim_vnd = false;
+        sidecar_prepare_notrace_shim_mounts(CORE, "/tmp/.sidecar_shim",
+                                            host_notrace_sys_so, host_notrace_vnd_so,
+                                            &bind_host_notrace_sys, &bind_host_notrace_vnd,
+                                            &notrace_shim_sys, &notrace_shim_vnd);
+        if (notrace_shim_sys) shim_system = true;
+        if (notrace_shim_vnd) shim_vendor = true;
+    }
     if (bind_host_spat_xml) {
         create_empty_file_p("/tmp/.sidecar_w3_shim/odm/etc/spatial_dap/dax-default-spatializer.xml", 0644);
         w3_odm_shim = true;
@@ -1504,6 +2665,10 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         create_empty_file_p("/tmp/.sidecar_shim/vendor/bin/dijun_ht_daemon", 0755);
         shim_vendor = true;
     }
+    if (bind_host_sea_worker) {
+        create_empty_file_p("/tmp/.sidecar_shim/vendor/bin/dijun_seaaudio_worker", 0755);
+        shim_vendor = true;
+    }
 
     /* CORE/%s MUST be FIRST in lowerdir so labeled core dirs (e.g. /odm/etc, /vendor/etc) never degrade */
     static const char *const ov_dirs[] = { "system", "system_ext", "vendor", "odm" };
@@ -1523,6 +2688,9 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         }
         if (w3_odm_shim && strcmp(d, "odm") == 0) {
             cands[ncand++] = "/tmp/.sidecar_w3_shim/odm";
+        }
+        if (shim_system && strcmp(d, "system") == 0) {
+            cands[ncand++] = "/tmp/.sidecar_shim/system";
         }
         if (shim_vendor && strcmp(d, "vendor") == 0) {
             cands[ncand++] = "/tmp/.sidecar_shim/vendor";
@@ -1660,12 +2828,56 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
             sc_log("step3: MS_BIND dijun_ht_daemon ro from %s", host_ht_daemon);
         }
     }
+    if (bind_host_sea_worker) {
+        char dst_sw[384];
+        snprintf(dst_sw, sizeof(dst_sw), "%s/vendor/bin/dijun_seaaudio_worker", R);
+        if (mount(host_sea_worker, dst_sw, NULL, MS_BIND, NULL) == 0) {
+            (void)mount(NULL, dst_sw, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID, NULL);
+            sc_log("step3: MS_BIND dijun_seaaudio_worker ro from %s", host_sea_worker);
+        }
+    }
     if (bind_host_spat_xml) {
         char dst_sxml[384];
         snprintf(dst_sxml, sizeof(dst_sxml), "%s%s", R, DIJUN_SIDECAR_SPATIALIZER_XML);
         if (mount(host_spat_xml, dst_sxml, NULL, MS_BIND, NULL) == 0) {
             (void)mount(NULL, dst_sxml, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL);
             sc_log("step3: MS_BIND dax-default-spatializer.xml ro from %s", host_spat_xml);
+        }
+    }
+    if (bind_host_notrace_sys && host_notrace_sys_so) {
+        char dst_nts[384];
+        snprintf(dst_nts, sizeof(dst_nts), "%s%s", R, DIJUN_SIDECAR_NOTRACE_SHIM_SYS);
+        if (mount(host_notrace_sys_so, dst_nts, NULL, MS_BIND, NULL) == 0) {
+            if (mount(NULL, dst_nts, NULL,
+                      MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0 &&
+                mount(NULL, dst_nts, NULL,
+                      MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) != 0) {
+                int re_err = errno;
+                (void)umount2(dst_nts, MNT_DETACH);
+                sc_log("step3: FAIL-CLOSED detached system notrace shim (RO remount errno=%d)", re_err);
+            } else {
+                sc_log("step3: MS_BIND system notrace shim ro from %s", host_notrace_sys_so);
+            }
+        } else {
+            sc_log("step3: warn MS_BIND system notrace shim failed errno=%d", errno);
+        }
+    }
+    if (bind_host_notrace_vnd && host_notrace_vnd_so) {
+        char dst_ntv[384];
+        snprintf(dst_ntv, sizeof(dst_ntv), "%s%s", R, DIJUN_SIDECAR_NOTRACE_SHIM_VND);
+        if (mount(host_notrace_vnd_so, dst_ntv, NULL, MS_BIND, NULL) == 0) {
+            if (mount(NULL, dst_ntv, NULL,
+                      MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0 &&
+                mount(NULL, dst_ntv, NULL,
+                      MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) != 0) {
+                int re_err = errno;
+                (void)umount2(dst_ntv, MNT_DETACH);
+                sc_log("step3: FAIL-CLOSED detached vendor notrace shim (RO remount errno=%d)", re_err);
+            } else {
+                sc_log("step3: MS_BIND vendor notrace shim ro from %s", host_notrace_vnd_so);
+            }
+        } else {
+            sc_log("step3: warn MS_BIND vendor notrace shim failed errno=%d", errno);
         }
     }
     if (bind_host_cam_prov_conf) {
@@ -1687,14 +2899,24 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         }
     }
 
-    /* /linkerconfig/ld.config.txt -> MS_RDONLY */
+    /* /linkerconfig/ld.config.txt -> MS_RDONLY
+     * Use strict clean SDK 37/35 isolated ld.config.txt whenever SDK 37 /system/lib64
+     * libraries (e.g. libstagefright_foundation.so / libhidlbase.so from camera EROFS)
+     * are present; fall back to legacy libhidlbase/libaconfig link only when absent. */
     char pbuf[384];
+    char sys_sdk37_probe[384];
+    snprintf(sys_sdk37_probe, sizeof(sys_sdk37_probe), "%s/system/lib64/libhidlbase.so", R);
+    const char *selected_ld_cfg = (access(sys_sdk37_probe, F_OK) == 0)
+                                      ? k_ld_config_txt
+                                      : k_ld_config_txt_legacy_sys_fallback;
     snprintf(pbuf, sizeof(pbuf), "%s/linkerconfig", R);
     if (mount("tmpfs", pbuf, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=1M,mode=0755") != 0)
         return -errno;
     snprintf(pbuf, sizeof(pbuf), "%s/linkerconfig/ld.config.txt", R);
-    rc = write_text_file(pbuf, k_ld_config_txt);
+    rc = write_text_file(pbuf, selected_ld_cfg);
     if (rc != 0) return rc;
+    sc_log("step3: wrote /linkerconfig/ld.config.txt mode=%s",
+           (selected_ld_cfg == k_ld_config_txt) ? "strict_sdk37_clean" : "legacy_no_cam_erofs");
     snprintf(pbuf, sizeof(pbuf), "%s/linkerconfig", R);
     (void)mount(NULL, pbuf, NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
 
@@ -1713,8 +2935,11 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         gid_t gid;
         mode_t mode;
     } dv_specs[] = {
-        { "mitee",           1000, 1000, 0775 },
-        { "audio",           1041, 1041, 0775 },
+        { "mitee",              1000, 1000, 0775 },
+        { "mitee/sfs_data",     1000, 1000, 0770 },
+        { "mitee/persist_data", 1000, 1000, 0770 },
+        { "face",               1000, 1000, 0775 },
+        { "audio",              1041, 1041, 0775 },
         { "audio_dsp",       1041, 1041, 0775 },
         { "radio",           1001, 1001, 0771 },
         { "thinmd",          1000, 1000, 0775 },
@@ -1732,8 +2957,8 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         { "connsyslog",      2000, 1000, 0775 },
         { "connsyslog/gps",  2000, 1007, 0775 },
         { "connsyslog/fw",   2000, 1000, 0775 },
-        { "agps_supl",       1000, 1000, 0770 },
-        { "gnss",            1021, 1000, 0770 },
+        { "agps_supl",       1000, 1021, 02770 },
+        { "gnss",            1022, 1021, 02770 },
         { "log",             1021, 1000, 0770 },
         { "log/gnss",        1021, 1000, 0770 },
         { "netlog",          1000, 1000, 0775 },
@@ -1755,6 +2980,11 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         (void)chown(sub, dv_specs[i].uid, dv_specs[i].gid);
         (void)chmod(sub, dv_specs[i].mode);
     }
+    /* b000030 Track 1A (F5): Seed host screen_brightness (0664 1022:1021, "255\n") and
+     * mount a 64 KiB tmpfs at <R>/sys/class/leds with lcd-backlight/brightness bind-mounted
+     * from it so gnss_daemon inotify(IN_MODIFY) stays armed instead of sending cmd=13. */
+    (void)setup_sidecar_gnss_backlight_node_ops(
+        R, "/data/dijun-sidecar/data_vendor/gnss/screen_brightness", 1022, 1021, NULL);
     /* Normalize pre-existing files in thinmd/md_rfs/mse so uid=1000/1001 daemons have RW access */
     static const struct { const char *rel; uid_t uid; gid_t gid; } fix_dirs[] = {
         { "thinmd",     1000, 1000 },
@@ -1898,9 +3128,22 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
             (void)mkdir_p(mpp, 0755);
             if (strcmp(gpt_ro[i].part, "persist") == 0) {
                 /* baseline-T4: Mount factory persist RO with SELinux context=u:object_r:dijun_sidecar_file:s0
-                 * so Android xattrs on /mnt/vendor/persist/{audio,camera} never map to unlabeled under Enforcing=1 */
-                if (dijun_mount_persist_ro_labeled(devp, mpp, "ext4", NULL) != 0) {
-                    (void)dijun_mount_persist_ro_labeled(devp, mpp, "f2fs", NULL);
+                 * so Android xattrs on /mnt/vendor/persist/{audio,camera} never map to unlabeled under Enforcing=1.
+                 * b000046-r5 Track 2A: Keep raw UFS persist 100% MS_RDONLY, and bind persistent RW
+                 * /data/dijun-sidecar/data_vendor/mitee/persist_data (dijun_sidecar_data_file:s0) onto
+                 * /mnt/vendor/persist/data so tee-supplicant REE FS storage_type=1 writes succeed without EROFS. */
+                int prc = dijun_mount_persist_ro_labeled(devp, mpp, "ext4", NULL);
+                if (prc != 0) {
+                    prc = dijun_mount_persist_ro_labeled(devp, mpp, "f2fs", NULL);
+                }
+                if (prc == 0) {
+                    int sfs_rc = dijun_setup_persist_sfs_data_rw_bind(
+                        mpp,
+                        DIJUN_SIDECAR_MITEE_PERSIST_DATA_HOST_DIR,
+                        DIJUN_SIDECAR_PERSIST_SFS_MAX_TOTAL_BYTES,
+                        DIJUN_SIDECAR_PERSIST_SFS_MAX_FILE_BYTES,
+                        NULL);
+                    sc_log("step3: persist SFS data RW bind rc=%d", sfs_rc);
                 }
                 continue;
             }
@@ -2034,7 +3277,12 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
         return -errno;
     snprintf(pbuf, sizeof(pbuf), "%s/dev/pts", R);
     (void)mkdir_p(pbuf, 0755);
-    (void)mount("devpts", pbuf, "devpts", MS_NOSUID | MS_NOEXEC, "mode=0620,ptmxmode=0666");
+    int devpts_mounted = 0;
+    if (mount("devpts", pbuf, "devpts", MS_NOSUID | MS_NOEXEC, "mode=0620,ptmxmode=0666") == 0) {
+        devpts_mounted = 1;
+    } else {
+        sc_log("step4: mount devpts %s failed errno=%d", pbuf, errno);
+    }
     snprintf(pbuf, sizeof(pbuf), "%s/dev/socket", R);
     (void)mkdir_p(pbuf, 0755);
     snprintf(pbuf, sizeof(pbuf), "%s/dev/shm", R);
@@ -2075,7 +3323,7 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
     bind_dev_node_if_safe("/dev/random",  R, 0666, 0, 0);
     bind_dev_node_if_safe("/dev/urandom", R, 0666, 0, 0);
     bind_dev_node_if_safe("/dev/hwrng",   R, 0440, 1000, 1000);
-    bind_dev_node_if_safe("/dev/ptmx",    R, 0666, 0, 0);
+    (void)setup_sidecar_ptmx_ops(R, devpts_mounted, NULL);
     bind_dev_node_if_safe("/dev/tty",     R, 0666, 0, 0);
     bind_dev_node_if_safe("/dev/kmsg",    R, 0622, 0, 1000);
     bind_dev_node_if_safe("/dev/ashmem",  R, 0666, 0, 0);
@@ -2137,6 +3385,7 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
     bind_dev_node_if_safe("/dev/wwanD0AUD",        R, 0660, 1000, 1041);
     bind_dev_node_if_safe("/dev/wwanD0Speech",     R, 0660, 1000, 1041);
     bind_dev_node_if_safe("/dev/wwanD0MIPC6",      R, 0660, 1000, 1041);
+    bind_dev_node_if_safe("/dev/gps2scp",          R, 0660, 1022, 1021);
     /* W6 Camera/ISP, DMA-HEAP, Graphics IOMMU, WWAN, and Audio selective binds */
     bind_dev_node_if_safe("/dev/vi530x",           R, 0660, 1000, 1006);
     bind_dev_node_if_safe("/dev/stmvl53l8",        R, 0660, 1000, 1006);
@@ -2155,7 +3404,16 @@ static int step3_to_5_assemble_rootfs(const struct dijun_init_opts *opts, const 
     bind_dev_node_if_safe("/dev/xvp",              R, 0660, 1000, 1006);
     bind_dev_node_if_safe("/dev/mali0",            R, 0666, 1000, 1000);
     bind_dev_node_if_safe("/dev/xr_meminfo",       R, 0660, 1000, 1000);
-    bind_dev_node_if_safe("/dev/graphics/dpu_iommu", R, 0660, 1000, 1000);
+    bind_dev_node_if_safe("/dev/graphics/dpu_iommu", R, 0660, 1000, 1003);
+    /* Linux 6.18.67-4k dksm_chrdev.c registers class "graphic" with no .devnode callback,
+     * exporting /dev/dpu_iommu_dev and /dev/cmdlist directly under /dev/ (while stock OS4
+     * exports /dev/graphics/{dpu_iommu,gcb_wb,cmdlist}); alias both safely when absent. */
+    bind_dev_node_alias_if_safe("/dev/graphics/dpu_iommu_dev", "/dev/graphics/dpu_iommu", R, 0660, 1000, 1003);
+    bind_dev_node_alias_if_safe("/dev/dpu_iommu_dev",          "/dev/graphics/dpu_iommu", R, 0660, 1000, 1003);
+    bind_dev_node_if_safe("/dev/graphics/gcb_wb",              R, 0660, 1000, 1000);
+    bind_dev_node_alias_if_safe("/dev/gcb_wb",                 "/dev/graphics/gcb_wb",    R, 0660, 1000, 1000);
+    bind_dev_node_if_safe("/dev/graphics/cmdlist",             R, 0660, 1000, 1003);
+    bind_dev_node_alias_if_safe("/dev/cmdlist",                "/dev/graphics/cmdlist",   R, 0660, 1000, 1003);
     /* W38 NPU/HPC VIP9000 + eSE + UWB selective binds (0 card0, 0 rpmb0) */
     bind_dev_node_if_safe("/dev/hpc-cdev",         R, 0660, 1000, 1000);
     bind_dev_node_if_safe("/dev/hpc-aon",          R, 0660, 1000, 1000);
@@ -2344,11 +3602,55 @@ static int step6_pivot_root(void) {
     return 0;
 }
 
+static void read_boot_kv_from_buf_or_default(const char *buf, const char *key,
+                                             const char *defval, char *out, size_t cap) {
+    snprintf(out, cap, "%s", defval);
+    if (!buf || !key || !key[0] || !out || cap < 2) return;
+    size_t klen = strlen(key);
+    const char *scan = buf;
+    while ((scan = strstr(scan, key)) != NULL) {
+        if (scan != buf) {
+            char prev = scan[-1];
+            if (prev != ' ' && prev != '\t' && prev != '\n' && prev != '\r') {
+                scan += klen;
+                continue;
+            }
+        }
+        const char *p = scan + klen;
+        if (*p == '=') {
+            p++;
+            if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\0') {
+                scan = p;
+                continue;
+            }
+        } else {
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p != '=') {
+                scan = p;
+                continue;
+            }
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+        }
+        bool quoted = (*p == '"');
+        if (quoted) p++;
+        size_t j = 0;
+        while (*p != '\0' && j + 1 < cap) {
+            if (quoted ? (*p == '"') : (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) break;
+            out[j++] = *p++;
+        }
+        if (j > 0) {
+            out[j] = '\0';
+            return;
+        }
+        scan = p;
+    }
+}
+
 static void read_boot_kv_or_default(const char *key, const char *defval, char *out, size_t cap) {
     snprintf(out, cap, "%s", defval);
     if (!key || !key[0] || !out || cap < 2) return;
     static const char *const srcs[] = { "/proc/bootconfig", "/proc/cmdline" };
-    size_t klen = strlen(key);
     for (size_t s = 0; s < 2; s++) {
         int fd = open(srcs[s], O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
@@ -2362,22 +3664,48 @@ static void read_boot_kv_or_default(const char *key, const char *defval, char *o
         close(fd);
         if (n <= 0) continue;
         buf[n] = '\0';
-        const char *p = strstr(buf, key);
-        if (!p) continue;
-        p += klen;
-        while (*p == ' ' || *p == '\t' || *p == '=') p++;
-        bool quoted = (*p == '"');
-        if (quoted) p++;
-        size_t j = 0;
-        while (*p != '\0' && j + 1 < cap) {
-            if (quoted ? (*p == '"') : (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) break;
-            out[j++] = *p++;
-        }
-        if (j > 0) {
-            out[j] = '\0';
+        char tmp[128];
+        size_t tcap = (cap < sizeof(tmp)) ? cap : sizeof(tmp);
+        read_boot_kv_from_buf_or_default(buf, key, "", tmp, tcap);
+        if (tmp[0] != '\0') {
+            snprintf(out, cap, "%s", tmp);
             return;
         }
     }
+}
+
+#ifdef DIJUN_SIDECAR_INIT_HOST_TEST
+void dijun_sidecar_read_boot_kv_from_buf_for_test(const char *buf, const char *key,
+                                                  const char *defval, char *out, size_t cap) {
+    read_boot_kv_from_buf_or_default(buf, key, defval, out, cap);
+}
+
+int dijun_sidecar_apply_boot_hwproductname_for_test(struct dijun_prop_ctx *pctx,
+                                                    const char *cmdline_buf) {
+    if (!pctx) return -EINVAL;
+    char hwproductname[32];
+    read_boot_kv_from_buf_or_default(cmdline_buf, "androidboot.hwproductname",
+                                     "dijun", hwproductname, sizeof(hwproductname));
+    return dijun_prop_set(pctx, "ro.boot.hwproductname", hwproductname);
+}
+#endif
+
+/* Shared hwservicemanager lookup used identically by step7_properties_init() and Step 8
+ * so property state (hwservicemanager.disabled / init.svc.hwservicemanager) strictly
+ * matches whether a real regular hwservicemanager executable is spawned. */
+static const char *find_sidecar_hwservicemanager_bin(void) {
+    static const char *const cands[] = {
+        "/vendor/bin/hwservicemanager",
+        "/system/bin/hwservicemanager",
+        "/system_ext/bin/hwservicemanager",
+    };
+    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        struct stat st;
+        if (lstat(cands[i], &st) == 0 && S_ISREG(st.st_mode) && access(cands[i], X_OK) == 0) {
+            return cands[i];
+        }
+    }
+    return NULL;
 }
 
 /* Step 7: Initialize /dev/__properties__, ingest 3 build.prop files, open dual sockets */
@@ -2386,9 +3714,10 @@ static int step7_properties_init(struct dijun_prop_ctx *pctx, const char *slot_s
     int rc = dijun_prop_init(pctx, "/dev/__properties__");
     if (rc != 0) return rc;
 
-    char hwlevel[32], hwc[32];
+    char hwlevel[32], hwc[32], hwproductname[32];
     read_boot_kv_or_default("androidboot.hwlevel", "MP", hwlevel, sizeof(hwlevel));
     read_boot_kv_or_default("androidboot.hwc", "CN", hwc, sizeof(hwc));
+    read_boot_kv_or_default("androidboot.hwproductname", "dijun", hwproductname, sizeof(hwproductname));
 
     /* Mandatory runtime overrides first so build.prop cannot clobber ro.* keys */
     (void)dijun_prop_set(pctx, "ro.property_service.version", "2");
@@ -2403,6 +3732,9 @@ static int step7_properties_init(struct dijun_prop_ctx *pctx, const char *slot_s
     (void)dijun_prop_set(pctx, "ro.boot.fake_battery", "0");
     (void)dijun_prop_set(pctx, "ro.boot.hwlevel", hwlevel);
     (void)dijun_prop_set(pctx, "ro.boot.hwc", hwc);
+    /* b000039: libmodel_zoo.so AISFNREngine::preload (0x52888..0x529ac) aborts with rc=4
+     * if ro.boot.hwproductname is missing ("dijun" selects platform "o2s"). */
+    (void)dijun_prop_set(pctx, "ro.boot.hwproductname", hwproductname);
     (void)dijun_prop_set(pctx, "ro.vendor.md.state.path1",
                          "/sys/devices/platform/soc/cd800000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0/fsm_state");
     (void)dijun_prop_set(pctx, "ro.vendor.mtk_telephony_add_on_policy", "0");
@@ -2423,14 +3755,31 @@ static int step7_properties_init(struct dijun_prop_ctx *pctx, const char *slot_s
     (void)dijun_prop_set(pctx, "vold.post_fs_data_done", "1");
     (void)dijun_prop_set(pctx, "bpf.progs_loaded", "1");
     (void)dijun_prop_set(pctx, "vendor.ril.mtk", "1");
+    /* b000028-T2: Publish Binder service manager readiness & stock OS4 camera MIVI
+     * flags so libbinder/libhidlbase/vendor.xring.camera.provider-service see exact
+     * runtime service states without stalling on absent hwservicemanager. */
+    (void)dijun_prop_set(pctx, "init.svc.servicemanager", "running");
+    (void)dijun_prop_set(pctx, "init.svc.vndservicemanager", "running");
+    (void)dijun_prop_set(pctx, "vendor.camera.support.mivi", "true");
+    {
+        bool has_hwsm = (find_sidecar_hwservicemanager_bin() != NULL);
+        if (has_hwsm) {
+            (void)dijun_prop_set(pctx, "hwservicemanager.disabled", "false");
+            (void)dijun_prop_set(pctx, "hwservicemanager.ready", "true");
+            (void)dijun_prop_set(pctx, "init.svc.hwservicemanager", "running");
+        } else {
+            (void)dijun_prop_set(pctx, "hwservicemanager.disabled", "true");
+            (void)dijun_prop_set(pctx, "init.svc.hwservicemanager", "stopped");
+        }
+    }
     if (access("/vendor/bin/nvram_daemon", X_OK) == 0) {
         /* Let real nvram_daemon run NVM_Init() and promote vendor.service.nvram_init -> Ready */
         (void)dijun_prop_set(pctx, "vendor.service.nvram_init", "0");
-        sc_log("step7: O1_asic props set (hwlevel=%s hwc=%s); waiting for real nvram_daemon", hwlevel, hwc);
+        sc_log("step7: O1_asic props set (hwlevel=%s hwc=%s hwproductname=%s); waiting for real nvram_daemon", hwlevel, hwc, hwproductname);
     } else if (nvram_tmpfs_ready) {
         (void)dijun_prop_set(pctx, "vendor.service.nvram_init", "Ready");
         (void)dijun_prop_set(pctx, "vendor.service.nvram_load", "Ready");
-        sc_log("step7: NVRAM fallback tmpfs ready (hwlevel=%s hwc=%s -> Ready)", hwlevel, hwc);
+        sc_log("step7: NVRAM fallback tmpfs ready (hwlevel=%s hwc=%s hwproductname=%s -> Ready)", hwlevel, hwc, hwproductname);
     }
 
     return dijun_prop_open_sockets(pctx,
@@ -2449,12 +3798,19 @@ struct daemon_spec {
     uint64_t caps_mask;
     const char *ld_preload;
     const char *ld_library_path;
+    const char *tz;
     int pass_sock_fd;
     const char *pass_sock_env;
     char *const *argv;
     bool own_pgrp;
+    bool enforce_root_cwd;
+    bool redirect_stdio_to_fd;
+    int stdio_pipe_wr_fd;
 #if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
     const char *isolated_binderfs_dir;
+    bool has_cgroup_dirfd;
+    int cgroup_dirfd;
+    const char *cgroup_procs_path;
     bool strict_secon;
 #endif
 };
@@ -2468,7 +3824,51 @@ static void append_gid_unique(gid_t *gids, size_t *ng, size_t max_ng, gid_t g) {
     }
 }
 
+static void sc_child_log_errno_stderr(const char *what, int err) {
+    char buf[160];
+    size_t pos = 0u;
+    static const char prefix[] = "dijun_sidecar: ERROR spawn_sidecar_daemon ";
+    static const char mid[] = " failed errno=";
+    size_t plen = sizeof(prefix) - 1u;
+    size_t mlen = sizeof(mid) - 1u;
+    if (plen < sizeof(buf)) {
+        memcpy(buf + pos, prefix, plen);
+        pos += plen;
+    }
+    if (what) {
+        size_t wlen = strlen(what);
+        if (pos + wlen + mlen + 16u < sizeof(buf)) {
+            memcpy(buf + pos, what, wlen);
+            pos += wlen;
+        }
+    }
+    if (pos + mlen + 16u < sizeof(buf)) {
+        memcpy(buf + pos, mid, mlen);
+        pos += mlen;
+    }
+    int v = (err < 0) ? -err : err;
+    char digits[16];
+    size_t dlen = 0u;
+    if (v == 0) {
+        digits[dlen++] = '0';
+    } else {
+        while (v > 0 && dlen < sizeof(digits)) {
+            digits[dlen++] = (char)('0' + (v % 10));
+            v /= 10;
+        }
+    }
+    while (dlen > 0u && pos + 2u < sizeof(buf)) {
+        buf[pos++] = digits[--dlen];
+    }
+    if (pos + 1u < sizeof(buf)) {
+        buf[pos++] = '\n';
+    }
+    ssize_t wr = write(STDERR_FILENO, buf, pos);
+    (void)wr;
+}
+
 static pid_t spawn_sidecar_daemon(const struct daemon_spec *sp) {
+    const pid_t orig_ppid = getpid();
     pid_t pid = fork();
     if (pid < 0) return -errno;
     if (pid > 0) {
@@ -2484,6 +3884,13 @@ static pid_t spawn_sidecar_daemon(const struct daemon_spec *sp) {
     if (sp->own_pgrp) {
         (void)setpgid(0, 0);
     }
+#if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
+    if (sp->has_cgroup_dirfd || (sp->cgroup_procs_path && sp->cgroup_procs_path[0])) {
+        (void)enroll_cam_provider_cgroup_pid(sp->has_cgroup_dirfd ? sp->cgroup_dirfd : -1,
+                                             sp->cgroup_procs_path,
+                                             getpid(), false);
+    }
+#endif
 #if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
     if (sp->isolated_binderfs_dir && sp->isolated_binderfs_dir[0]) {
         if (cam_prov_enter_isolated_binderfs_mount_ns(sp->isolated_binderfs_dir, "/dev/binderfs") != 0) {
@@ -2559,6 +3966,7 @@ static pid_t spawn_sidecar_daemon(const struct daemon_spec *sp) {
     if (sp->ld_preload) setenv("LD_PRELOAD", sp->ld_preload, 1);
     else unsetenv("LD_PRELOAD");
     if (sp->ld_library_path) setenv("LD_LIBRARY_PATH", sp->ld_library_path, 1);
+    if (sp->tz && sp->tz[0]) setenv("TZ", sp->tz, 1);
 
     if (sp->pass_sock_fd >= 0 && sp->pass_sock_env) {
         int dup_fd = fcntl(sp->pass_sock_fd, F_DUPFD, 3);
@@ -2566,6 +3974,56 @@ static pid_t spawn_sidecar_daemon(const struct daemon_spec *sp) {
             char fdbuf[16];
             snprintf(fdbuf, sizeof(fdbuf), "%d", dup_fd);
             setenv(sp->pass_sock_env, fdbuf, 1);
+        }
+    }
+
+    if (sp->redirect_stdio_to_fd && sp->stdio_pipe_wr_fd >= 0) {
+        if (sp->stdio_pipe_wr_fd == STDOUT_FILENO) {
+            int f = fcntl(STDOUT_FILENO, F_GETFD, 0);
+            if (f >= 0) (void)fcntl(STDOUT_FILENO, F_SETFD, f & ~FD_CLOEXEC);
+        } else {
+            (void)dup2(sp->stdio_pipe_wr_fd, STDOUT_FILENO);
+        }
+        if (sp->stdio_pipe_wr_fd == STDERR_FILENO) {
+            int f = fcntl(STDERR_FILENO, F_GETFD, 0);
+            if (f >= 0) (void)fcntl(STDERR_FILENO, F_SETFD, f & ~FD_CLOEXEC);
+        } else {
+            (void)dup2(sp->stdio_pipe_wr_fd, STDERR_FILENO);
+        }
+        if (sp->stdio_pipe_wr_fd != STDOUT_FILENO && sp->stdio_pipe_wr_fd != STDERR_FILENO) {
+            close(sp->stdio_pipe_wr_fd);
+        }
+    }
+
+    /* Zero RLIMIT_CORE (inherited across execve) and clear dumpable (guards the
+     * fork-to-execve window) strictly AFTER setresgid/setresuid/capset/ambient
+     * and after redirect_stdio_to_fd so errors reach the slot log pipe. Note:
+     * on Linux 6.18, fs/exec.c begin_new_exec() resets dumpable=1 for readable
+     * non-suid ELF binaries and vfs_coredump() calls coredump_wait() before
+     * checking cprm.limit in coredump_file(). Kernel/driver follow-up tracks both. */
+    struct rlimit rl_core;
+    rl_core.rlim_cur = 0;
+    rl_core.rlim_max = 0;
+    if (setrlimit(RLIMIT_CORE, &rl_core) != 0) {
+        sc_child_log_errno_stderr("setrlimit(RLIMIT_CORE,0)", errno);
+    }
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+        sc_child_log_errno_stderr("prctl(PR_SET_DUMPABLE,0)", errno);
+    }
+
+    /* Arm PR_SET_PDEATHSIG unconditionally AFTER setresgid/setresuid/capset/ambient
+     * (Linux commit_creds clears pdeath_signal on credential changes) and verify
+     * orig_ppid immediately before execve to close the fork-vs-parent-death race. */
+    if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0) {
+        sc_child_log_errno_stderr("prctl(PR_SET_PDEATHSIG,SIGTERM)", errno);
+    }
+    if (getppid() != orig_ppid) {
+        _exit(125);
+    }
+
+    if (sp->enforce_root_cwd) {
+        if (chdir("/") != 0) {
+            _exit(125);
         }
     }
 
@@ -2755,6 +4213,89 @@ static int misa_open_listen_socket_at(const char *sock_path, bool chown_face_aut
     return lfd;
 }
 
+static bool ocr_is_regular_readable(const char *path) {
+    if (!path || path[0] != '/' || strstr(path, "..") != NULL) {
+        return false;
+    }
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+           st.st_size > 0 && access(path, R_OK) == 0;
+}
+
+static const char *ocr_resolve_model_path(const char *primary,
+                                          const char *vendor_p,
+                                          const char *shared_p) {
+    if (ocr_is_regular_readable(primary)) return primary;
+    if (ocr_is_regular_readable(vendor_p)) return vendor_p;
+    if (ocr_is_regular_readable(shared_p)) return shared_p;
+    return NULL;
+}
+
+static bool ocr_worker_should_arm_paths(const char *bin_path,
+                                        const char *api_lib_path,
+                                        const char *model_path,
+                                        const char *sock_dir) {
+    if (!bin_path || !bin_path[0] || !api_lib_path || !api_lib_path[0] ||
+        !model_path || !model_path[0] || !sock_dir || !sock_dir[0]) {
+        return false;
+    }
+    struct stat bin_st;
+    if (lstat(bin_path, &bin_st) != 0 || !S_ISREG(bin_st.st_mode) ||
+        access(bin_path, X_OK) != 0) {
+        return false;
+    }
+    if (!ocr_is_regular_readable(api_lib_path) || !ocr_is_regular_readable(model_path)) {
+        return false;
+    }
+    struct stat dir_st;
+    if (lstat(sock_dir, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+        return false;
+    }
+    return true;
+}
+
+/* Bind & listen SOCK_SEQPACKET on ocr.v1 (0666; gated by SELinux + worker SO_PEERCRED UID allowlist) */
+static int ocr_open_listen_socket_at(const char *sock_path) {
+    if (!sock_path || sock_path[0] != '/' || strstr(sock_path, "..") != NULL) {
+        return -EINVAL;
+    }
+    size_t slen = strlen(sock_path);
+    struct sockaddr_un addr;
+    if (slen == 0u || slen >= sizeof(addr.sun_path)) {
+        return -ENAMETOOLONG;
+    }
+    (void)unlink(sock_path);
+    int lfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (lfd < 0) {
+        return -errno;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, slen + 1u);
+
+    mode_t prev_umask = umask(0111);
+    int brc = bind(lfd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+    (void)umask(prev_umask);
+    if (brc != 0) {
+        int err = -errno;
+        close(lfd);
+        return err;
+    }
+    struct stat st;
+    if (lstat(sock_path, &st) != 0 || !S_ISSOCK(st.st_mode) || ((st.st_mode & 0777) != 0666)) {
+        close(lfd);
+        (void)unlink(sock_path);
+        return -EPERM;
+    }
+    if (listen(lfd, 16) != 0) {
+        int err = -errno;
+        close(lfd);
+        (void)unlink(sock_path);
+        return err;
+    }
+    return lfd;
+}
+
 static void ensure_dijun_socket_perms_in_dir(const char *sock_dir) {
     char norm[256];
     if (!normalize_dir_no_slash(sock_dir, norm, sizeof(norm))) return;
@@ -2772,6 +4313,9 @@ static void ensure_dijun_socket_perms_in_dir(const char *sock_dir) {
         /* Stage 5A R5 [P0-2]: Skip non-Sidecar broker-managed socket (type dijun_s4b_uwb_ese_sock)
          * BEFORE lstat() to prevent 10Hz Enforcing=1 AVC denials and unintended chmod mutations. */
         if (strcmp(de->d_name, "anco_s4b_uwb_ese.v1") == 0) continue;
+        /* b000046-r2: Skip dijun_ota_daemon-managed socket (type dijun_ota_socket)
+         * BEFORE lstat() to clear dijun_sidecar_init getattr AVC denials with zero CIL rules. */
+        if (strcmp(de->d_name, "ota.v1") == 0) continue;
         size_t nlen = strlen(de->d_name);
         if ((nlen >= 3 && strcmp(de->d_name + nlen - 3, ".v1") == 0) ||
             (nlen >= 5 && strcmp(de->d_name + nlen - 5, ".sock") == 0)) {
@@ -3191,7 +4735,24 @@ static uint64_t sc_monotonic_ms(void) {
 
 #if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
 static bool cam_prov_hook_handle_epoll_fd(struct loop_state *lst, int fd);
+static void cam_prov_pipe_drain_all(struct loop_state *lst);
 #endif
+
+static bool drain_prop_socket_only_nonblock(struct dijun_prop_ctx *pctx, int lfd,
+                                            struct loop_state *lst) {
+    if (!pctx || lfd < 0 || (lfd != pctx->sock_std && lfd != pctx->sock_sys)) {
+        return false;
+    }
+    bool handled = false;
+    for (int accepted = 0; accepted < 32; accepted++) {
+        int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd < 0) break;
+        (void)dijun_prop_handle_client(pctx, cfd, on_prop_changed, lst);
+        close(cfd);
+        handled = true;
+    }
+    return handled;
+}
 
 static void drain_prop_listener_nonblock(struct dijun_prop_ctx *pctx, int lfd,
                                          struct loop_state *lst) {
@@ -3199,16 +4760,8 @@ static void drain_prop_listener_nonblock(struct dijun_prop_ctx *pctx, int lfd,
     if (cam_prov_hook_handle_epoll_fd(lst, lfd)) {
         return;
     }
-    if (!pctx || (lfd != pctx->sock_std && lfd != pctx->sock_sys)) {
-        return;
-    }
 #endif
-    for (int accepted = 0; accepted < 32; accepted++) {
-        int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        if (cfd < 0) break;
-        (void)dijun_prop_handle_client(pctx, cfd, on_prop_changed, lst);
-        close(cfd);
-    }
+    (void)drain_prop_socket_only_nonblock(pctx, lfd, lst);
 }
 
 static int wait_brief_with_props(struct dijun_prop_ctx *pctx, pid_t pid,
@@ -3261,6 +4814,9 @@ static int wait_brief_with_props(struct dijun_prop_ctx *pctx, pid_t pid,
         } else {
             usleep((useconds_t)slice_ms * 1000u);
         }
+#if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
+        cam_prov_pipe_drain_all(lst);
+#endif
     }
     return exit_rc;
 }
@@ -3285,6 +4841,7 @@ static int wait_brief_with_props(struct dijun_prop_ctx *pctx, pid_t pid,
 #define SIDECAR_MPAY_MAX_RESTARTS   5
 #define SIDECAR_SPAT_MAX_RESTARTS   5
 #define SIDECAR_HT_MAX_RESTARTS     5
+#define SIDECAR_SEA_MAX_RESTARTS    8
 
 struct loop_state {
     const struct dijun_init_opts *opts;
@@ -3295,6 +4852,18 @@ struct loop_state {
     bool workloads_done;
     bool w3_started;
     bool mdl_started;
+    uint64_t sm_ready_prop_seq;
+    bool npu_probe_pending;
+    uint64_t npu_probe_deadline_ms;
+    bool thin_modem_pending;
+    bool nvram_exited;
+    int nvram_exit_rc;
+    pid_t nvram_pid;
+    uint64_t nvram_deadline_ms;
+    uint64_t audio_spawn_ms;
+    uint64_t sock_perm_burst_until_ms;
+    uint64_t last_periodic_dev_sync_ms;
+    uint64_t last_periodic_sock_perm_ms;
     bool suspend_stub_started;
     pid_t suspend_stub_pid;
     int suspend_stub_restarts;
@@ -3315,6 +4884,22 @@ struct loop_state {
     struct cam_prov_ctrl cam_prov_ctrl;
     struct cam_prov_sock_server cam_prov_srv;
     bool cam_prov_armed;
+    bool cam_prov_pipes_inited;
+    uint32_t cam_prov_wait_depth;
+    int cam_prov_active_ep_fd;
+    uint32_t cam_prov_pre_peer_mask;
+    uint64_t cam_prov_wait_prop_pumps;
+    uint64_t cam_prov_wait_acq_pumps;
+    struct {
+        int rd_fd;
+        pid_t owner_pid;
+        char slot_tag[40];
+        char line_buf[384];
+        size_t line_len;
+        uint64_t rate_window_ms;
+        uint32_t rate_window_lines;
+        uint32_t suppressed_lines;
+    } cam_prov_log_pipes[CAM_SLOT_COUNT];
 #endif
     pid_t vpu_pid;
     int vpu_restarts;
@@ -3352,6 +4937,13 @@ struct loop_state {
     pid_t ht_daemon_pid;
     int ht_daemon_restarts;
     uint64_t ht_daemon_last_exit_ms;
+    /* Wave H4 B-11: Isolated seaaudio.v1 worker supervisor (reuses dijun_sidecar_bridge domain) */
+    bool seaaudio_desired;
+    bool seaaudio_asset_warned;
+    pid_t sea_worker_pid;
+    int sea_worker_restarts;
+    uint64_t sea_worker_last_exit_ms;
+    uint64_t sea_worker_backoff_ms;
     /* R8-r10 Stage 1B (P1-2): Layer-4 zero-resident socket activation for face_misa.v1 */
     bool misa_track_a_armed;
     bool misa_ep_registered;
@@ -3364,6 +4956,20 @@ struct loop_state {
     const char *misa_ta_override;
     const char *misa_conf_override;
     const char *misa_sdir_override;
+    /* Wave B-13 Plan 1: Layer-4 zero-resident socket activation for ocr.v1 */
+    bool ocr_armed;
+    bool ocr_ep_registered;
+    int ocr_listen_fd;
+    pid_t ocr_worker_pid;
+    uint32_t ocr_consec_crashes;
+    uint64_t ocr_last_exit_ms;
+    uint64_t ocr_backoff_until_ms;
+    const char *ocr_bin_override;
+    const char *ocr_lib_override;
+    const char *ocr_model_override;
+    const char *ocr_cache_override;
+    const char *ocr_idle_ms_override;
+    const char *ocr_sdir_override;
 };
 
 static void misa_arm_listen_epoll(struct loop_state *lst) {
@@ -3473,6 +5079,100 @@ static void maybe_manage_misa_activation(struct loop_state *lst) {
     }
 }
 
+static void ocr_arm_listen_epoll(struct loop_state *lst) {
+    if (!lst || lst->ep_fd < 0 || lst->ocr_listen_fd < 0 || lst->ocr_ep_registered) return;
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.fd = lst->ocr_listen_fd;
+    if (epoll_ctl(lst->ep_fd, EPOLL_CTL_ADD, lst->ocr_listen_fd, &ev) == 0 || errno == EEXIST) {
+        lst->ocr_ep_registered = true;
+    }
+}
+
+static void ocr_disarm_listen_epoll(struct loop_state *lst) {
+    if (!lst || lst->ep_fd < 0 || lst->ocr_listen_fd < 0 || !lst->ocr_ep_registered) return;
+    (void)epoll_ctl(lst->ep_fd, EPOLL_CTL_DEL, lst->ocr_listen_fd, NULL);
+    lst->ocr_ep_registered = false;
+}
+
+static void ocr_activate_worker_on_demand(struct loop_state *lst) {
+    if (!lst || !lst->ocr_armed || lst->ocr_listen_fd < 0 || lst->ocr_worker_pid > 0) {
+        return;
+    }
+    uint64_t now_ms = sc_monotonic_ms();
+    if (now_ms < lst->ocr_backoff_until_ms) {
+        ocr_disarm_listen_epoll(lst);
+        return;
+    }
+    const char *bin_p   = lst->ocr_bin_override ? lst->ocr_bin_override : SIDECAR_OCR_WORKER_BIN;
+    const char *lib_p   = lst->ocr_lib_override ? lst->ocr_lib_override : SIDECAR_OCR_API_LIB_PATH;
+    const char *model_p = lst->ocr_model_override
+                              ? lst->ocr_model_override
+                              : ocr_resolve_model_path(SIDECAR_OCR_MODEL_PRIMARY,
+                                                       SIDECAR_OCR_MODEL_VENDOR,
+                                                       SIDECAR_OCR_MODEL_SHARED);
+    const char *cache_p = lst->ocr_cache_override ? lst->ocr_cache_override : SIDECAR_OCR_CACHE_DIR;
+    const char *idle_p  = lst->ocr_idle_ms_override ? lst->ocr_idle_ms_override : SIDECAR_OCR_IDLE_MS_STR;
+    const char *sdir_p  = lst->ocr_sdir_override ? lst->ocr_sdir_override : DIJUN_SC_SOCK_DIR;
+
+    if (!model_p || !ocr_worker_should_arm_paths(bin_p, lib_p, model_p, sdir_p)) {
+        sc_log("layer4: OCR preflight failed (worker/libocr_api/ocr_aio absent); rejecting peer Fail-Closed");
+        misa_drain_reject_pending_peers(lst->ocr_listen_fd);
+        return;
+    }
+
+    ocr_disarm_listen_epoll(lst);
+
+    char *const ocr_argv[] = {
+        (char *)bin_p,
+        "--serve",
+        "--adopt-fd",
+        "--idle-exit",
+        "--idle-ms",
+        (char *)idle_p,
+        "--lib",
+        (char *)lib_p,
+        "--model",
+        (char *)model_p,
+        "--cache-dir",
+        (char *)cache_p,
+        NULL,
+    };
+    struct daemon_spec osp = {
+        .name = "dijun_ocr_bionic_worker",
+        .secon = SIDECAR_OCR_WORKER_SECON,
+        .uid = (uid_t)SIDECAR_OCR_WORKER_UID,
+        .gid = (gid_t)SIDECAR_OCR_WORKER_GID,
+        .caps_mask = (uint64_t)SIDECAR_OCR_WORKER_CAPS,
+        .pass_sock_fd = lst->ocr_listen_fd,
+        .pass_sock_env = SIDECAR_OCR_LISTEN_FD_ENV,
+        .argv = ocr_argv,
+    };
+    pid_t op_pid = spawn_sidecar_daemon(&osp);
+    if (op_pid > 1) {
+        lst->ocr_worker_pid = op_pid;
+        publish_sidecar_pidfile("ocr_worker.pid", op_pid);
+        sc_log("layer4: activated dijun_ocr_bionic_worker pid=%d secon=%s fd=%d model=%s",
+               (int)op_pid, SIDECAR_OCR_WORKER_SECON, lst->ocr_listen_fd, model_p);
+    } else {
+        if (lst->ocr_consec_crashes < 1000u) lst->ocr_consec_crashes++;
+        lst->ocr_backoff_until_ms = now_ms + misa_saturating_backoff_ms(lst->ocr_consec_crashes);
+        misa_drain_reject_pending_peers(lst->ocr_listen_fd);
+        sc_log("layer4: warn dijun_ocr_bionic_worker on-demand spawn failed rc=%d (continuing)",
+               (int)op_pid);
+    }
+}
+
+static void maybe_manage_ocr_activation(struct loop_state *lst) {
+    if (!lst || !lst->ocr_armed || lst->ocr_listen_fd < 0) return;
+    if (lst->ocr_worker_pid <= 0 && !lst->ocr_ep_registered) {
+        if (sc_monotonic_ms() >= lst->ocr_backoff_until_ms) {
+            ocr_arm_listen_epoll(lst);
+        }
+    }
+}
+
 static void format_wait_status(int wstatus, char *buf, size_t cap) {
     if (!buf || cap == 0) return;
     if (WIFEXITED(wstatus)) {
@@ -3546,6 +5246,9 @@ static int wait_file_ready_with_props(struct dijun_prop_ctx *pctx, const char *r
         } else {
             usleep((useconds_t)slice_ms * 1000u);
         }
+#if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
+        cam_prov_pipe_drain_all(lst);
+#endif
     }
     if (out_elapsed_ms) {
         uint64_t end_ms = sc_monotonic_ms();
@@ -3635,11 +5338,186 @@ static void maybe_restart_suspend_stub(struct loop_state *lst) {
 }
 
 #if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
+#define CAM_PROV_PIPE_RATE_WINDOW_MS 1000ULL
+#define CAM_PROV_PIPE_MAX_LINES_WIN  24u
+#define CAM_PROV_PIPE_MAX_DRAIN_BURST 262144u
+
+static struct loop_state *g_active_cam_prov_lst = NULL;
+static const char *g_cam_prov_cgroup_procs_path = SIDECAR_CAM_PIDS_PROCS_PATH;
+#ifdef DIJUN_CAM_PROV_HOOK_TEST
+static void (*g_cam_prov_pipe_test_cb)(const char *slot_tag, const char *line, void *ctx) = NULL;
+static void *g_cam_prov_pipe_test_ctx = NULL;
+static const char *g_cam_prov_test_sdsr_src = NULL;
+static const char *g_cam_prov_test_sdsr_dst = NULL;
+static const char *g_cam_prov_test_etc_tz = NULL;
+#endif
+
+static void cam_prov_pipes_init(struct loop_state *lst) {
+    if (!lst) return;
+    for (int i = 0; i < CAM_SLOT_COUNT; i++) {
+        lst->cam_prov_log_pipes[i].rd_fd = -1;
+        lst->cam_prov_log_pipes[i].owner_pid = -1;
+        lst->cam_prov_log_pipes[i].slot_tag[0] = '\0';
+        lst->cam_prov_log_pipes[i].line_len = 0u;
+        lst->cam_prov_log_pipes[i].rate_window_ms = 0ULL;
+        lst->cam_prov_log_pipes[i].rate_window_lines = 0u;
+        lst->cam_prov_log_pipes[i].suppressed_lines = 0u;
+    }
+    lst->cam_prov_pipes_inited = true;
+}
+
+static void cam_prov_pipe_emit_line(struct loop_state *lst, int idx, const char *line) {
+    if (!lst || !lst->cam_prov_pipes_inited || idx < 0 || idx >= CAM_SLOT_COUNT || !line || !line[0]) {
+        return;
+    }
+    uint64_t now = sc_monotonic_ms();
+    if (lst->cam_prov_log_pipes[idx].rate_window_ms == 0ULL ||
+        now < lst->cam_prov_log_pipes[idx].rate_window_ms ||
+        (now - lst->cam_prov_log_pipes[idx].rate_window_ms) >= CAM_PROV_PIPE_RATE_WINDOW_MS) {
+        if (lst->cam_prov_log_pipes[idx].suppressed_lines > 0u) {
+            char sup[96];
+            snprintf(sup, sizeof(sup), "(rate-limited %u stdio lines)",
+                     lst->cam_prov_log_pipes[idx].suppressed_lines);
+            sc_log("cam_s1[%s]: %s", lst->cam_prov_log_pipes[idx].slot_tag, sup);
+#ifdef DIJUN_CAM_PROV_HOOK_TEST
+            if (g_cam_prov_pipe_test_cb) {
+                g_cam_prov_pipe_test_cb(lst->cam_prov_log_pipes[idx].slot_tag, sup, g_cam_prov_pipe_test_ctx);
+            }
+#endif
+            lst->cam_prov_log_pipes[idx].suppressed_lines = 0u;
+        }
+        lst->cam_prov_log_pipes[idx].rate_window_ms = now;
+        lst->cam_prov_log_pipes[idx].rate_window_lines = 0u;
+    }
+    if (lst->cam_prov_log_pipes[idx].rate_window_lines >= CAM_PROV_PIPE_MAX_LINES_WIN) {
+        if (lst->cam_prov_log_pipes[idx].suppressed_lines < UINT32_MAX) {
+            lst->cam_prov_log_pipes[idx].suppressed_lines++;
+        }
+        return;
+    }
+    lst->cam_prov_log_pipes[idx].rate_window_lines++;
+    sc_log("cam_s1[%s]: %s", lst->cam_prov_log_pipes[idx].slot_tag, line);
+#ifdef DIJUN_CAM_PROV_HOOK_TEST
+    if (g_cam_prov_pipe_test_cb) {
+        g_cam_prov_pipe_test_cb(lst->cam_prov_log_pipes[idx].slot_tag, line, g_cam_prov_pipe_test_ctx);
+    }
+#endif
+}
+
+static void cam_prov_pipe_flush_summary_and_close(struct loop_state *lst, int idx) {
+    if (!lst || !lst->cam_prov_pipes_inited || idx < 0 || idx >= CAM_SLOT_COUNT) return;
+    if (lst->cam_prov_log_pipes[idx].line_len > 0u) {
+        lst->cam_prov_log_pipes[idx].line_buf[lst->cam_prov_log_pipes[idx].line_len] = '\0';
+        cam_prov_pipe_emit_line(lst, idx, lst->cam_prov_log_pipes[idx].line_buf);
+        lst->cam_prov_log_pipes[idx].line_len = 0u;
+    }
+    if (lst->cam_prov_log_pipes[idx].suppressed_lines > 0u) {
+        char sup[96];
+        snprintf(sup, sizeof(sup), "(rate-limited %u stdio lines)",
+                 lst->cam_prov_log_pipes[idx].suppressed_lines);
+        sc_log("cam_s1[%s]: %s", lst->cam_prov_log_pipes[idx].slot_tag, sup);
+#ifdef DIJUN_CAM_PROV_HOOK_TEST
+        if (g_cam_prov_pipe_test_cb) {
+            g_cam_prov_pipe_test_cb(lst->cam_prov_log_pipes[idx].slot_tag, sup, g_cam_prov_pipe_test_ctx);
+        }
+#endif
+        lst->cam_prov_log_pipes[idx].suppressed_lines = 0u;
+    }
+    int fd = lst->cam_prov_log_pipes[idx].rd_fd;
+    if (fd >= 0) {
+        if (lst->cam_prov_ep_fd >= 0) {
+            (void)epoll_ctl(lst->cam_prov_ep_fd, EPOLL_CTL_DEL, fd, NULL);
+        }
+        close(fd);
+        lst->cam_prov_log_pipes[idx].rd_fd = -1;
+    }
+    lst->cam_prov_log_pipes[idx].owner_pid = -1;
+}
+
+static void cam_prov_pipe_drain_slot(struct loop_state *lst, int idx) {
+    if (!lst || !lst->cam_prov_pipes_inited || idx < 0 || idx >= CAM_SLOT_COUNT) return;
+    int fd = lst->cam_prov_log_pipes[idx].rd_fd;
+    if (fd < 0) return;
+
+    /* Always drain pipe until EAGAIN/EOF (rate-limiting only suppresses sc_log emission)
+     * so a chatty provider can NEVER fill the 64 KiB kernel pipe buffer and block on write(). */
+    size_t total_read = 0u;
+    char rbuf[1024];
+    while (total_read < CAM_PROV_PIPE_MAX_DRAIN_BURST) {
+        ssize_t n = read(fd, rbuf, sizeof(rbuf));
+        if (n > 0) {
+            total_read += (size_t)n;
+            for (ssize_t k = 0; k < n; k++) {
+                char c = rbuf[k];
+                if (c == '\r') continue;
+                if (c == '\n') {
+                    lst->cam_prov_log_pipes[idx].line_buf[lst->cam_prov_log_pipes[idx].line_len] = '\0';
+                    if (lst->cam_prov_log_pipes[idx].line_len > 0u) {
+                        cam_prov_pipe_emit_line(lst, idx, lst->cam_prov_log_pipes[idx].line_buf);
+                    }
+                    lst->cam_prov_log_pipes[idx].line_len = 0u;
+                } else {
+                    unsigned char uc = (unsigned char)c;
+                    char safe_c = (uc >= 0x20u && uc < 0x7fu) ? c : '?';
+                    if (lst->cam_prov_log_pipes[idx].line_len + 1u < sizeof(lst->cam_prov_log_pipes[idx].line_buf)) {
+                        lst->cam_prov_log_pipes[idx].line_buf[lst->cam_prov_log_pipes[idx].line_len++] = safe_c;
+                    } else {
+                        lst->cam_prov_log_pipes[idx].line_buf[lst->cam_prov_log_pipes[idx].line_len] = '\0';
+                        cam_prov_pipe_emit_line(lst, idx, lst->cam_prov_log_pipes[idx].line_buf);
+                        lst->cam_prov_log_pipes[idx].line_len = 0u;
+                        lst->cam_prov_log_pipes[idx].line_buf[lst->cam_prov_log_pipes[idx].line_len++] = safe_c;
+                    }
+                }
+            }
+            continue;
+        }
+        if (n == 0) {
+            cam_prov_pipe_flush_summary_and_close(lst, idx);
+            return;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+        cam_prov_pipe_flush_summary_and_close(lst, idx);
+        return;
+    }
+}
+
+static void cam_prov_pipe_drain_all(struct loop_state *lst) {
+    if (!lst || !lst->cam_prov_pipes_inited) return;
+    for (int i = 0; i < CAM_SLOT_COUNT; i++) {
+        if (lst->cam_prov_log_pipes[i].rd_fd >= 0) {
+            cam_prov_pipe_drain_slot(lst, i);
+        }
+    }
+}
+
+static void cam_prov_pipe_close_all(struct loop_state *lst) {
+    if (!lst || !lst->cam_prov_pipes_inited) return;
+    for (int i = 0; i < CAM_SLOT_COUNT; i++) {
+        if (lst->cam_prov_log_pipes[i].rd_fd >= 0) {
+            cam_prov_pipe_drain_slot(lst, i);
+            cam_prov_pipe_flush_summary_and_close(lst, i);
+        }
+    }
+}
+
+static bool cam_prov_pipe_handle_epoll_fd(struct loop_state *lst, int fd) {
+    if (!lst || !lst->cam_prov_pipes_inited || fd < 0) return false;
+    for (int i = 0; i < CAM_SLOT_COUNT; i++) {
+        if (lst->cam_prov_log_pipes[i].rd_fd == fd) {
+            cam_prov_pipe_drain_slot(lst, i);
+            return true;
+        }
+    }
+    return false;
+}
+
 static pid_t cam_prov_sidecar_spawn_adapter(const struct cam_prov_spawn_req *req, void *ctx) {
     (void)ctx;
     if (!req || !req->bin_path || !req->bin_path[0]) return -EINVAL;
     static const gid_t cam_prov_gids[] = {
         1000, /* system */
+        1003, /* graphics (/dev/graphics/{cmdlist,dpu_iommu} 0660 system:graphics; card0 stays triple-blocked) */
         1004, /* input */
         1005, /* audio */
         1006, /* camera */
@@ -3677,13 +5555,131 @@ static pid_t cam_prov_sidecar_spawn_adapter(const struct cam_prov_spawn_req *req
     sp.caps_mask = req->caps_mask;
     sp.ld_preload = req->ld_preload;
     sp.ld_library_path = req->ld_library_path;
+    char tz_buf[64];
+    const char *tz_path = (req->etc_timezone_path && req->etc_timezone_path[0])
+                              ? req->etc_timezone_path
+                              : "/etc/timezone";
+#ifdef DIJUN_CAM_PROV_HOOK_TEST
+    if ((!req->etc_timezone_path || !req->etc_timezone_path[0]) &&
+        g_cam_prov_test_etc_tz && g_cam_prov_test_etc_tz[0]) {
+        tz_path = g_cam_prov_test_etc_tz;
+    }
+#endif
+    {
+        /* Stat-validated per-thread TZ cache avoids 5x redundant /etc/timezone opens
+         * per camera cold-start while reacting immediately to any env or file change. */
+        static __thread bool s_tz_valid = false;
+        static __thread bool s_tz_had_env = false;
+        static __thread char s_tz_env[64];
+        static __thread char s_tz_path[192];
+        static __thread bool s_tz_st_ok = false;
+        static __thread dev_t s_tz_dev = 0;
+        static __thread ino_t s_tz_ino = 0;
+        static __thread off_t s_tz_size = 0;
+        static __thread struct timespec s_tz_mtim = { 0, 0 };
+        static __thread char s_tz_val[64];
+        const char *env_tz = getenv("TZ");
+        bool has_env = (env_tz != NULL && env_tz[0] != '\0');
+        struct stat tst;
+        bool st_ok = (!has_env && stat(tz_path, &tst) == 0);
+        bool hit = s_tz_valid && (s_tz_had_env == has_env) &&
+                   (has_env ? (strcmp(s_tz_env, env_tz) == 0)
+                            : (strcmp(s_tz_path, tz_path) == 0 && s_tz_st_ok == st_ok &&
+                               (!st_ok || (s_tz_dev == tst.st_dev && s_tz_ino == tst.st_ino &&
+                                           s_tz_size == tst.st_size &&
+                                           s_tz_mtim.tv_sec == tst.st_mtim.tv_sec &&
+                                           s_tz_mtim.tv_nsec == tst.st_mtim.tv_nsec))));
+        if (hit) {
+            snprintf(tz_buf, sizeof(tz_buf), "%s", s_tz_val);
+            sp.tz = tz_buf;
+        } else if (cam_prov_resolve_effective_tz(env_tz, tz_path, tz_buf, sizeof(tz_buf)) == 0) {
+            sp.tz = tz_buf;
+            s_tz_valid = true;
+            s_tz_had_env = has_env;
+            snprintf(s_tz_env, sizeof(s_tz_env), "%s", has_env ? env_tz : "");
+            snprintf(s_tz_path, sizeof(s_tz_path), "%s", tz_path);
+            s_tz_st_ok = st_ok;
+            if (st_ok) {
+                s_tz_dev = tst.st_dev;
+                s_tz_ino = tst.st_ino;
+                s_tz_size = tst.st_size;
+                s_tz_mtim = tst.st_mtim;
+            }
+            snprintf(s_tz_val, sizeof(s_tz_val), "%s", tz_buf);
+        }
+    }
+    /* cam_provider_sidecar_ctrl.c already syncs sdsr_version.txt immediately before invoking
+     * ops.spawn_service(&pr_req, ops_ctx); only sync here for direct/standalone adapter calls. */
+    if (req->slot == CAM_SLOT_PROVIDER &&
+        (ctx == NULL || ctx != (void *)g_active_cam_prov_lst)) {
+        const char *sdsr_src = (req->sdsr_ver_src && req->sdsr_ver_src[0])
+                                   ? req->sdsr_ver_src
+                                   : CAM_PROV_DEFAULT_SDSR_VER_SRC;
+        const char *sdsr_dst = (req->sdsr_ver_dst && req->sdsr_ver_dst[0])
+                                   ? req->sdsr_ver_dst
+                                   : CAM_PROV_DEFAULT_SDSR_VER_DST;
+#ifdef DIJUN_CAM_PROV_HOOK_TEST
+        if ((!req->sdsr_ver_src || !req->sdsr_ver_src[0]) &&
+            g_cam_prov_test_sdsr_src && g_cam_prov_test_sdsr_src[0]) {
+            sdsr_src = g_cam_prov_test_sdsr_src;
+        }
+        if ((!req->sdsr_ver_dst || !req->sdsr_ver_dst[0]) &&
+            g_cam_prov_test_sdsr_dst && g_cam_prov_test_sdsr_dst[0]) {
+            sdsr_dst = g_cam_prov_test_sdsr_dst;
+        }
+#endif
+        int sdsr_rc = cam_prov_sync_sdsr_version_file(
+            sdsr_src, sdsr_dst,
+            1047u, /* cameraserver */
+            1006u  /* camera */);
+        if (sdsr_rc != 0 && sdsr_rc != -ENOENT) {
+            sc_log("cam_s1: warn sdsr_version sync failed src=%s dst=%s rc=%d",
+                   sdsr_src, sdsr_dst, sdsr_rc);
+        }
+    }
     sp.pass_sock_fd = -1;
     sp.argv = argv_exec;
     sp.own_pgrp = true;
+    sp.enforce_root_cwd = true;
+    sp.redirect_stdio_to_fd = false;
+    sp.stdio_pipe_wr_fd = -1;
     sp.isolated_binderfs_dir = (req->isolate_mount_ns && req->binderfs_dir && req->binderfs_dir[0])
                                    ? req->binderfs_dir
                                    : NULL;
+    sp.has_cgroup_dirfd = (g_cam_prov_cgroup_dirfd >= 0);
+    sp.cgroup_dirfd = g_cam_prov_cgroup_dirfd;
+    sp.cgroup_procs_path = g_cam_prov_cgroup_procs_path;
     sp.strict_secon = true;
+
+    /* b000028-T2: Attach an async non-blocking pipe to forward slot stdout/stderr
+     * directly to sc_log (rate-limited) so linker64 / stock provider errors are
+     * immediately visible instead of disappearing silently on premature exit. */
+    struct loop_state *lst = g_active_cam_prov_lst;
+    int slot_idx = (int)req->slot;
+    int log_pipe[2] = { -1, -1 };
+    if (lst && lst->cam_prov_pipes_inited && slot_idx >= 0 && slot_idx < CAM_SLOT_COUNT) {
+        if (lst->cam_prov_log_pipes[slot_idx].rd_fd >= 0) {
+            cam_prov_pipe_drain_slot(lst, slot_idx);
+            cam_prov_pipe_flush_summary_and_close(lst, slot_idx);
+        }
+        if (pipe2(log_pipe, O_CLOEXEC) == 0) {
+            int fl0 = fcntl(log_pipe[0], F_GETFL, 0);
+            if (fl0 >= 0) {
+                (void)fcntl(log_pipe[0], F_SETFL, fl0 | O_NONBLOCK);
+            }
+            /* Also set write end O_NONBLOCK so even during a synchronous parent pause
+             * a bursty stock provider can NEVER deadlock waiting on a full 64 KiB pipe. */
+            int fl1 = fcntl(log_pipe[1], F_GETFL, 0);
+            if (fl1 >= 0) {
+                (void)fcntl(log_pipe[1], F_SETFL, fl1 | O_NONBLOCK);
+            }
+            sp.redirect_stdio_to_fd = true;
+            sp.stdio_pipe_wr_fd = log_pipe[1];
+        } else {
+            log_pipe[0] = -1;
+            log_pipe[1] = -1;
+        }
+    }
 
     /* P0-2: Ensure spawn_sidecar_daemon never inherits host LD_LIBRARY_PATH when
      * req->ld_library_path == NULL (preserving Bionic GRF SDK 35/37 isolation). */
@@ -3698,6 +5694,40 @@ static pid_t cam_prov_sidecar_spawn_adapter(const struct cam_prov_spawn_req *req
         }
     }
     pid_t pid = spawn_sidecar_daemon(&sp);
+    if (pid > 1) {
+        int erc = enroll_cam_provider_cgroup_pid(g_cam_prov_cgroup_dirfd,
+                                                 g_cam_prov_cgroup_procs_path,
+                                                 pid, true);
+        if (erc != 0 && erc != -ESRCH && lst && lst->cam_prov_armed) {
+            cam_prov_ctrl_note_cgroup_io_err(&lst->cam_prov_ctrl);
+        }
+    }
+    if (log_pipe[1] >= 0) {
+        close(log_pipe[1]);
+        log_pipe[1] = -1;
+    }
+    if (log_pipe[0] >= 0) {
+        if (pid > 1 && lst && lst->cam_prov_pipes_inited && slot_idx >= 0 && slot_idx < CAM_SLOT_COUNT) {
+            lst->cam_prov_log_pipes[slot_idx].rd_fd = log_pipe[0];
+            lst->cam_prov_log_pipes[slot_idx].owner_pid = pid;
+            snprintf(lst->cam_prov_log_pipes[slot_idx].slot_tag,
+                     sizeof(lst->cam_prov_log_pipes[slot_idx].slot_tag),
+                     "%s", sp.name);
+            lst->cam_prov_log_pipes[slot_idx].line_len = 0u;
+            lst->cam_prov_log_pipes[slot_idx].rate_window_ms = 0ULL;
+            lst->cam_prov_log_pipes[slot_idx].rate_window_lines = 0u;
+            lst->cam_prov_log_pipes[slot_idx].suppressed_lines = 0u;
+            if (lst->cam_prov_ep_fd >= 0) {
+                struct epoll_event pev;
+                memset(&pev, 0, sizeof(pev));
+                pev.events = EPOLLIN;
+                pev.data.fd = log_pipe[0];
+                (void)epoll_ctl(lst->cam_prov_ep_fd, EPOLL_CTL_ADD, log_pipe[0], &pev);
+            }
+        } else {
+            close(log_pipe[0]);
+        }
+    }
     if (scrubbed_ld) {
         setenv("LD_LIBRARY_PATH", saved_ld, 1);
     }
@@ -3718,6 +5748,259 @@ static int cam_prov_sidecar_probe_adapter(const char *binderfs_dir,
                                           void *ctx) {
     (void)ctx;
     return cam_prov_probe_aidl_service_timeout(binderfs_dir, aidl_name, 25u);
+}
+
+/* R11-FaceT748: Non-blocking property_service + pipe pump used during
+ * wait_sm_ready_locked() so T748 never deadlocks against cam_servicemanager /
+ * cam_vndservicemanager calling SetProperty("servicemanager.ready", "true"). */
+static bool cam_prov_pump_props_and_pipes_nb(struct loop_state *lst) {
+    if (!lst) return false;
+    bool served = false;
+    if (lst->pctx) {
+        struct pollfd pfds[2];
+        nfds_t np = 0;
+        if (lst->pctx->sock_std >= 0) {
+            pfds[np].fd = lst->pctx->sock_std;
+            pfds[np].events = POLLIN;
+            pfds[np].revents = 0;
+            np++;
+        }
+        if (lst->pctx->sock_sys >= 0) {
+            pfds[np].fd = lst->pctx->sock_sys;
+            pfds[np].events = POLLIN;
+            pfds[np].revents = 0;
+            np++;
+        }
+        if (np > 0 && poll(pfds, np, 0) > 0) {
+            for (nfds_t k = 0; k < np; k++) {
+                if ((pfds[k].revents & POLLIN) != 0) {
+                    if (drain_prop_socket_only_nonblock(lst->pctx, pfds[k].fd, lst)) {
+                        lst->cam_prov_wait_prop_pumps++;
+                        served = true;
+                    }
+                }
+            }
+        }
+    }
+    cam_prov_pipe_drain_all(lst);
+    return served;
+}
+
+static int cam_prov_sidecar_probe_sm_ready_adapter(const char *binderfs_dir,
+                                                   const char *binder_dev_name,
+                                                   void *ctx) {
+    (void)ctx;
+    struct loop_state *lst = g_active_cam_prov_lst;
+    (void)cam_prov_pump_props_and_pipes_nb(lst);
+    /* Tight 4ms probe cap (>10x local binder PING RTT) so even if a newly spawned
+     * servicemanager enters SetProperty mid-probe, T748 services it within <=4ms. */
+    int rc = cam_prov_probe_binder_ctx_mgr_ready(binderfs_dir, binder_dev_name, 4u);
+    if (rc != 0) {
+        (void)cam_prov_pump_props_and_pipes_nb(lst);
+    }
+    return rc;
+}
+
+/* R11-FaceT748: Event-driven sleep adapter for cam_prov_ctrl (ctrl->mu is always
+ * unlocked by cam_provider_sidecar_ctrl.c around ops.sleep_ms). Multiplexes
+ * property_service sockets, slot stdio pipes, and safe sibling cam_provider.v1
+ * requests (e.g. concurrent formal ACQUIRE coalescing PREWARM or RECLAIM FORCE)
+ * so wait_sm_ready_locked() NEVER stalls T748's epoll_wait responsibilities. */
+static void cam_prov_sidecar_sleep_ms_adapter(uint32_t ms, void *ctx) {
+    (void)ctx;
+    struct loop_state *lst = g_active_cam_prov_lst;
+    if (!lst) {
+        if (ms > 0u) {
+            struct timespec ts;
+            ts.tv_sec = (time_t)(ms / 1000u);
+            ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
+            (void)nanosleep(&ts, NULL);
+        }
+        return;
+    }
+    if (ms == 0u) {
+        (void)cam_prov_pump_props_and_pipes_nb(lst);
+        return;
+    }
+
+    const uint64_t start_ms = sc_monotonic_ms();
+    const uint64_t deadline_ms = start_ms + (uint64_t)ms;
+    const uint64_t sm_seq0 = lst->sm_ready_prop_seq;
+
+    enum {
+        CAM_PUMP_KIND_PROP = 1,
+        CAM_PUMP_KIND_PIPE = 2,
+        CAM_PUMP_KIND_CAM_LISTEN = 3,
+        CAM_PUMP_KIND_CAM_PEER = 4,
+    };
+
+    for (;;) {
+        struct pollfd pfds[2u + CAM_SLOT_COUNT + 1u + CAM_PROV_MAX_PEERS];
+        uint8_t kinds[2u + CAM_SLOT_COUNT + 1u + CAM_PROV_MAX_PEERS];
+        nfds_t np = 0u;
+
+        if (lst->pctx) {
+            if (lst->pctx->sock_std >= 0) {
+                pfds[np].fd = lst->pctx->sock_std;
+                pfds[np].events = POLLIN;
+                pfds[np].revents = 0;
+                kinds[np++] = CAM_PUMP_KIND_PROP;
+            }
+            if (lst->pctx->sock_sys >= 0) {
+                pfds[np].fd = lst->pctx->sock_sys;
+                pfds[np].events = POLLIN;
+                pfds[np].revents = 0;
+                kinds[np++] = CAM_PUMP_KIND_PROP;
+            }
+        }
+        if (lst->cam_prov_pipes_inited) {
+            for (int i = 0; i < CAM_SLOT_COUNT; i++) {
+                if (lst->cam_prov_log_pipes[i].rd_fd >= 0) {
+                    pfds[np].fd = lst->cam_prov_log_pipes[i].rd_fd;
+                    pfds[np].events = POLLIN;
+                    pfds[np].revents = 0;
+                    kinds[np++] = CAM_PUMP_KIND_PIPE;
+                }
+            }
+        }
+
+        bool pump_cam = (lst->cam_prov_wait_depth == 0u &&
+                         lst->cam_prov_armed &&
+                         lst->cam_prov_srv.listen_fd >= 0);
+        if (pump_cam) {
+            struct cam_prov_snapshot snap;
+            memset(&snap, 0, sizeof(snap));
+            cam_prov_ctrl_get_snapshot(&lst->cam_prov_ctrl, &snap);
+            if (snap.state != CAM_PROV_STATE_STARTING) {
+                pump_cam = false;
+            }
+        }
+        if (pump_cam) {
+            pfds[np].fd = lst->cam_prov_srv.listen_fd;
+            pfds[np].events = POLLIN;
+            pfds[np].revents = 0;
+            kinds[np++] = CAM_PUMP_KIND_CAM_LISTEN;
+
+            const bool active_is_listen =
+                (lst->cam_prov_active_ep_fd == lst->cam_prov_srv.listen_fd);
+            for (size_t pi = 0u; pi < CAM_PROV_MAX_PEERS && pi < 32u; pi++) {
+                int pfd = lst->cam_prov_srv.peers[pi].fd;
+                if (pfd < 0) continue;
+                /* Strictly skip whichever peer slot is currently executing on the call stack */
+                if (active_is_listen) {
+                    if ((lst->cam_prov_pre_peer_mask & (1u << pi)) == 0u) continue;
+                } else if (pfd == lst->cam_prov_active_ep_fd) {
+                    continue;
+                }
+                pfds[np].fd = pfd;
+                pfds[np].events = POLLIN;
+                pfds[np].revents = 0;
+                kinds[np++] = CAM_PUMP_KIND_CAM_PEER;
+            }
+        }
+
+        uint64_t now_ms = sc_monotonic_ms();
+        if (now_ms >= deadline_ms) {
+            /* Do one final zero-timeout prop/pipe check before returning */
+            (void)cam_prov_pump_props_and_pipes_nb(lst);
+            break;
+        }
+        uint64_t rem_ms = deadline_ms - now_ms;
+        int slice_ms = (int)((rem_ms > 10ULL) ? 10ULL : rem_ms);
+        if (slice_ms < 1) slice_ms = 1;
+
+        if (np == 0u) {
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = (long)slice_ms * 1000000L;
+            (void)nanosleep(&ts, NULL);
+            continue;
+        }
+
+        int prc = poll(pfds, np, slice_ms);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (prc == 0) {
+            continue;
+        }
+
+        bool state_left_starting = false;
+        /* Pass 1: Always service property_service sockets & slot log pipes first so
+         * servicemanager.ready=true is never delayed behind camera client I/O. */
+        for (nfds_t k = 0u; k < np; k++) {
+            if ((pfds[k].revents & (POLLIN | POLLERR | POLLHUP)) == 0) continue;
+            if (kinds[k] == CAM_PUMP_KIND_PROP) {
+                if ((pfds[k].revents & POLLIN) != 0 &&
+                    drain_prop_socket_only_nonblock(lst->pctx, pfds[k].fd, lst)) {
+                    lst->cam_prov_wait_prop_pumps++;
+                }
+            } else if (kinds[k] == CAM_PUMP_KIND_PIPE) {
+                cam_prov_pipe_drain_all(lst);
+            }
+        }
+        /* Pass 2: Handle at most ONE sibling camera server fd per poll round, updating
+         * cam_prov_pre_peer_mask so newly accepted peers whose send() arrives >0ms after
+         * connect() are polled immediately on the next iteration (never starved!), while
+         * strictly keeping the executing call-stack peer excluded. */
+        for (nfds_t k = 0u; k < np; k++) {
+            if ((pfds[k].revents & (POLLIN | POLLERR | POLLHUP)) == 0) continue;
+            if ((kinds[k] == CAM_PUMP_KIND_CAM_LISTEN ||
+                 kinds[k] == CAM_PUMP_KIND_CAM_PEER) &&
+                lst->cam_prov_wait_depth == 0u) {
+                struct cam_prov_snapshot snap;
+                memset(&snap, 0, sizeof(snap));
+                cam_prov_ctrl_get_snapshot(&lst->cam_prov_ctrl, &snap);
+                if (snap.state != CAM_PROV_STATE_STARTING) {
+                    state_left_starting = true;
+                    break;
+                }
+                const uint64_t start0 = snap.start_count;
+                const uint64_t recl0 = snap.reclaim_count;
+                uint32_t before_occ = 0u;
+                for (size_t pi = 0u; pi < CAM_PROV_MAX_PEERS && pi < 32u; pi++) {
+                    if (lst->cam_prov_srv.peers[pi].fd >= 0) {
+                        before_occ |= (1u << pi);
+                    }
+                }
+                lst->cam_prov_wait_depth++;
+                (void)cam_prov_sock_server_handle_fd(&lst->cam_prov_srv, pfds[k].fd);
+                lst->cam_prov_wait_depth--;
+                lst->cam_prov_wait_acq_pumps++;
+                uint32_t after_occ = 0u;
+                for (size_t pi = 0u; pi < CAM_PROV_MAX_PEERS && pi < 32u; pi++) {
+                    if (lst->cam_prov_srv.peers[pi].fd >= 0) {
+                        after_occ |= (1u << pi);
+                    }
+                }
+                uint32_t newly_added = after_occ & ~before_occ;
+                uint32_t newly_closed = before_occ & ~after_occ;
+                lst->cam_prov_pre_peer_mask =
+                    (lst->cam_prov_pre_peer_mask | newly_added) & ~newly_closed;
+
+                cam_prov_ctrl_get_snapshot(&lst->cam_prov_ctrl, &snap);
+                if (snap.state != CAM_PROV_STATE_STARTING ||
+                    snap.start_count != start0 ||
+                    snap.reclaim_count != recl0) {
+                    state_left_starting = true;
+                }
+                /* Rebuild pfds[] fresh so newly accepted peers are polled immediately
+                 * and any closed peer fds from this batch are never touched stale. */
+                break;
+            }
+        }
+        if (state_left_starting) {
+            break;
+        }
+        if (lst->sm_ready_prop_seq != sm_seq0) {
+            /* servicemanager.ready=true just acknowledged: drain any companion prop
+             * request (e.g. vndservicemanager) and yield immediately so wait_sm_ready
+             * probes binder context manager with sub-millisecond latency. */
+            (void)cam_prov_pump_props_and_pipes_nb(lst);
+            break;
+        }
+    }
 }
 
 static int cam_prov_hook_epoll_timeout_ms(struct loop_state *lst) {
@@ -3752,9 +6035,37 @@ static void cam_prov_hook_arm_if_enabled(struct loop_state *lst, const char *con
     cam_prov_default_sys_ops(&ops);
     ops.spawn_service = cam_prov_sidecar_spawn_adapter;
     ops.probe_aidl_service = cam_prov_sidecar_probe_adapter;
+    ops.probe_sm_ready = cam_prov_sidecar_probe_sm_ready_adapter;
+    ops.sleep_ms = cam_prov_sidecar_sleep_ms_adapter;
     ops.log_line = cam_prov_sidecar_log_adapter;
     if (cam_prov_ctrl_init(&lst->cam_prov_ctrl, &cfg, &ops, lst) != 0) {
         return;
+    }
+#ifdef DIJUN_CAM_PROV_HOOK_TEST
+    if (g_cam_prov_test_sdsr_src && g_cam_prov_test_sdsr_src[0]) {
+        lst->cam_prov_ctrl.sdsr_ver_src = g_cam_prov_test_sdsr_src;
+    }
+    if (g_cam_prov_test_sdsr_dst && g_cam_prov_test_sdsr_dst[0]) {
+        lst->cam_prov_ctrl.sdsr_ver_dst = g_cam_prov_test_sdsr_dst;
+    }
+    if (g_cam_prov_test_etc_tz && g_cam_prov_test_etc_tz[0]) {
+        lst->cam_prov_ctrl.etc_timezone_path = g_cam_prov_test_etc_tz;
+    }
+#endif
+    if (g_cam_prov_cgroup_dirfd >= 0) {
+        int drc = cam_prov_ctrl_set_cgroup_dirfd(&lst->cam_prov_ctrl, g_cam_prov_cgroup_dirfd);
+        if (drc != 0) {
+            sc_log("cam_s1: ERROR arm cam_provider cgroup dirfd=%d failed rc=%d",
+                   g_cam_prov_cgroup_dirfd, drc);
+            cam_prov_ctrl_note_cgroup_io_err(&lst->cam_prov_ctrl);
+        }
+    } else if (g_cam_prov_cgroup_procs_path && g_cam_prov_cgroup_procs_path[0]) {
+        cam_prov_ctrl_set_cgroup_procs_path(&lst->cam_prov_ctrl, g_cam_prov_cgroup_procs_path);
+        sc_log("cam_s1: WARN cam_provider cgroup dirfd not pinned; armed with path=%s",
+               g_cam_prov_cgroup_procs_path);
+    } else {
+        sc_log("cam_s1: ERROR cam_provider cgroup dirfd and path both absent while armed");
+        cam_prov_ctrl_note_cgroup_io_err(&lst->cam_prov_ctrl);
     }
     int lock_fd = -1;
     int lfd = cam_prov_open_listen_socket_locked(cfg.control_sock_path, true, &lock_fd);
@@ -3776,6 +6087,13 @@ static void cam_prov_hook_arm_if_enabled(struct loop_state *lst, const char *con
             sc_log("cam_s1: warn attach cam_provider.v1 listen_fd=%d to epoll failed", lfd);
         }
     }
+    cam_prov_pipes_init(lst);
+    lst->cam_prov_wait_depth = 0u;
+    lst->cam_prov_active_ep_fd = -1;
+    lst->cam_prov_pre_peer_mask = 0u;
+    lst->cam_prov_wait_prop_pumps = 0ULL;
+    lst->cam_prov_wait_acq_pumps = 0ULL;
+    g_active_cam_prov_lst = lst;
     lst->cam_prov_armed = true;
     sc_log("cam_s1: Layer-4 isolated binderfs camera provider armed conf=%s sock=%s binderfs=%s mount_ns=%d epoll=%d (0 resident)",
            used_path ? used_path : CAM_PROV_DEFAULT_CONF_PATH,
@@ -3788,22 +6106,205 @@ static bool cam_prov_hook_handle_epoll_fd(struct loop_state *lst, int fd) {
     if (!lst || !lst->cam_prov_armed) {
         return false;
     }
+    if (cam_prov_pipe_handle_epoll_fd(lst, fd)) {
+        return true;
+    }
+    /* Snapshot currently occupied peer slots and active fd so cam_prov_sidecar_sleep_ms_adapter
+     * can safely service sibling peers / new listen_fd connections without ever re-entering
+     * the active slot currently executing on the stack. */
+    uint32_t prev_mask = lst->cam_prov_pre_peer_mask;
+    int prev_active_fd = lst->cam_prov_active_ep_fd;
+    uint32_t cur_mask = 0u;
+    for (size_t pi = 0u; pi < CAM_PROV_MAX_PEERS && pi < 32u; pi++) {
+        if (lst->cam_prov_srv.peers[pi].fd >= 0) {
+            cur_mask |= (1u << pi);
+        }
+    }
+    lst->cam_prov_pre_peer_mask = cur_mask;
+    lst->cam_prov_active_ep_fd = fd;
     /* Handle strictly this single epoll-ready fd (listen or one peer) without
      * closing sibling peer fds in the same epoll_wait batch or ticking N+1 times. */
-    return cam_prov_sock_server_handle_fd(&lst->cam_prov_srv, fd);
+    bool handled = cam_prov_sock_server_handle_fd(&lst->cam_prov_srv, fd);
+    lst->cam_prov_pre_peer_mask = prev_mask;
+    lst->cam_prov_active_ep_fd = prev_active_fd;
+    return handled;
 }
+
+static bool sidecar_periodic_sync_due(uint64_t now_ms, uint64_t *last_ms,
+                                      uint64_t interval_ms, bool defer_for_cam) {
+    if (defer_for_cam) return false;
+    if (*last_ms != 0ULL && now_ms >= *last_ms && (now_ms - *last_ms) < interval_ms) {
+        return false;
+    }
+    *last_ms = now_ms;
+    return true;
+}
+
+#ifdef DIJUN_CAM_PROV_HOOK_TEST
+bool dijun_test_sidecar_periodic_sync_due(uint64_t now_ms, uint64_t *last_ms,
+                                          uint64_t interval_ms, bool defer_for_cam) {
+    return sidecar_periodic_sync_due(now_ms, last_ms, interval_ms, defer_for_cam);
+}
+#endif
 
 static void cam_prov_hook_tick(struct loop_state *lst) {
     if (!lst || !lst->cam_prov_armed) return;
+    cam_prov_pipe_drain_all(lst);
     (void)cam_prov_sock_server_poll_once(&lst->cam_prov_srv, 0);
+    cam_prov_pipe_drain_all(lst);
 }
 
 static void cam_prov_hook_shutdown(struct loop_state *lst) {
     if (!lst || !lst->cam_prov_armed) return;
     cam_prov_sock_server_close(&lst->cam_prov_srv);
     cam_prov_ctrl_destroy(&lst->cam_prov_ctrl);
+    cam_prov_pipe_close_all(lst);
+    if (g_active_cam_prov_lst == lst) {
+        g_active_cam_prov_lst = NULL;
+    }
     lst->cam_prov_armed = false;
 }
+
+#ifdef DIJUN_CAM_PROV_HOOK_TEST
+void dijun_test_cam_prov_hook_set_paths(const char *sdsr_src,
+                                        const char *sdsr_dst,
+                                        const char *etc_tz_path) {
+    g_cam_prov_test_sdsr_src = sdsr_src;
+    g_cam_prov_test_sdsr_dst = sdsr_dst;
+    g_cam_prov_test_etc_tz = etc_tz_path;
+}
+
+pid_t dijun_test_cam_prov_spawn_adapter_direct(const struct cam_prov_spawn_req *req) {
+    return cam_prov_sidecar_spawn_adapter(req, NULL);
+}
+
+int dijun_sidecar_setup_pids_cgroups_for_test(const char *pids_root, pid_t self_pid) {
+    return setup_sidecar_pids_cgroups_in(pids_root, self_pid);
+}
+
+int dijun_sidecar_setup_pids_cgroups_with_dirfd_for_test(const char *pids_root,
+                                                         pid_t self_pid,
+                                                         int *out_cam_dirfd) {
+    return setup_sidecar_pids_cgroups_with_dirfd(pids_root, self_pid, out_cam_dirfd);
+}
+
+unsigned dijun_sidecar_pids_max_default_for_test(void) {
+    return SIDECAR_PIDS_MAX_DEFAULT;
+}
+
+unsigned dijun_sidecar_cam_pids_max_default_for_test(void) {
+    return SIDECAR_CAM_PIDS_MAX_DEFAULT;
+}
+
+void dijun_test_cam_prov_set_cgroup_procs_path(const char *path) {
+    g_cam_prov_cgroup_procs_path = (path && path[0]) ? path : SIDECAR_CAM_PIDS_PROCS_PATH;
+}
+
+int dijun_test_cam_prov_set_cgroup_dirfd(int dirfd) {
+    int dup_fd = -1;
+    if (dirfd >= 0) {
+        struct stat st;
+        if (fstat(dirfd, &st) != 0) return -errno;
+        if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+        dup_fd = fcntl(dirfd, F_DUPFD_CLOEXEC, 3);
+        if (dup_fd < 0) return -errno;
+    }
+    if (g_cam_prov_cgroup_dirfd >= 0) {
+        close(g_cam_prov_cgroup_dirfd);
+        g_cam_prov_cgroup_dirfd = -1;
+    }
+    g_cam_prov_cgroup_dirfd = dup_fd;
+    return 0;
+}
+
+uint64_t dijun_test_cam_prov_get_cgroup_enroll_err_count(void) {
+    return __atomic_load_n(&g_cam_prov_cgroup_enroll_err_count, __ATOMIC_RELAXED);
+}
+
+void dijun_test_cam_prov_reset_cgroup_enroll_err_count(void) {
+    __atomic_store_n(&g_cam_prov_cgroup_enroll_err_count, 0ULL, __ATOMIC_RELAXED);
+}
+
+pid_t dijun_test_spawn_sidecar_pdeathsig_probe_ex(const char *bin_path,
+                                                  const char *arg1,
+                                                  uint64_t caps_mask) {
+    if (!bin_path || !bin_path[0]) return -EINVAL;
+    char *argv_exec[3];
+    argv_exec[0] = (char *)bin_path;
+    argv_exec[1] = (char *)arg1;
+    argv_exec[2] = NULL;
+    struct daemon_spec sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.name = "pdeathsig_probe";
+    sp.uid = (caps_mask != 0ULL) ? geteuid() : 0u;
+    sp.caps_mask = caps_mask;
+    sp.pass_sock_fd = -1;
+    sp.argv = argv_exec;
+    sp.own_pgrp = true;
+    sp.stdio_pipe_wr_fd = -1;
+    return spawn_sidecar_daemon(&sp);
+}
+
+pid_t dijun_test_spawn_sidecar_pdeathsig_probe(const char *bin_path, const char *arg1) {
+    return dijun_test_spawn_sidecar_pdeathsig_probe_ex(bin_path, arg1, 0ULL);
+}
+
+void dijun_test_cam_prov_set_pipe_log_cb(void (*cb)(const char *slot_tag, const char *line, void *ctx),
+                                         void *ctx) {
+    g_cam_prov_pipe_test_cb = cb;
+    g_cam_prov_pipe_test_ctx = ctx;
+}
+
+int dijun_test_cam_prov_hook_run_premature_exit(const char *conf_path,
+                                                const struct cam_prov_sys_ops *override_ops,
+                                                void *ops_ctx,
+                                                struct cam_prov_snapshot *out_snap) {
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) return -errno;
+    struct loop_state lst;
+    memset(&lst, 0, sizeof(lst));
+    lst.cam_prov_ep_fd = ep;
+    cam_prov_hook_arm_if_enabled(&lst, conf_path);
+    if (!lst.cam_prov_armed) {
+        close(ep);
+        return -EPERM;
+    }
+    if (override_ops) {
+        if (override_ops->now_ms) lst.cam_prov_ctrl.ops.now_ms = override_ops->now_ms;
+        if (override_ops->sleep_ms) lst.cam_prov_ctrl.ops.sleep_ms = override_ops->sleep_ms;
+        if (override_ops->mount_binderfs) lst.cam_prov_ctrl.ops.mount_binderfs = override_ops->mount_binderfs;
+        if (override_ops->umount_binderfs) lst.cam_prov_ctrl.ops.umount_binderfs = override_ops->umount_binderfs;
+        if (override_ops->probe_aidl_service) lst.cam_prov_ctrl.ops.probe_aidl_service = override_ops->probe_aidl_service;
+        if (override_ops->log_line) lst.cam_prov_ctrl.ops.log_line = override_ops->log_line;
+        lst.cam_prov_ctrl.ops_ctx = ops_ctx;
+    }
+    uint64_t lid = 0ULL;
+    bool pending = false;
+    int rc = cam_prov_ctrl_begin_acquire_nb(&lst.cam_prov_ctrl, "pipe_test", false, &lid, &pending, NULL);
+    if (rc == 0 && pending) {
+        struct epoll_event evs[8];
+        uint64_t deadline = sc_monotonic_ms() + 1500ULL;
+        while (sc_monotonic_ms() < deadline) {
+            int en = epoll_wait(ep, evs, 8, 15);
+            for (int i = 0; i < en; i++) {
+                (void)cam_prov_hook_handle_epoll_fd(&lst, evs[i].data.fd);
+            }
+            cam_prov_hook_tick(&lst);
+            struct cam_prov_snapshot s;
+            cam_prov_ctrl_get_snapshot(&lst.cam_prov_ctrl, &s);
+            if ((s.state == CAM_PROV_STATE_BACKOFF || s.state == CAM_PROV_STATE_IDLE) &&
+                s.resident_procs == 0u) {
+                break;
+            }
+        }
+    }
+    cam_prov_pipe_drain_all(&lst);
+    if (out_snap) cam_prov_ctrl_get_snapshot(&lst.cam_prov_ctrl, out_snap);
+    cam_prov_hook_shutdown(&lst);
+    close(ep);
+    return 0;
+}
+#endif
 
 #ifdef DIJUN_CAM_PROV_HOOK_TEST
 int dijun_test_cam_prov_hook_arm_and_run(const char *conf_path,
@@ -3978,6 +6479,244 @@ int dijun_test_cam_prov_hook_arm_and_run(const char *conf_path,
     close(ep);
     return -ETIME;
 }
+
+/* R11-FaceT748 deterministic interlock test harness:
+ * Wires real dijun_prop_ctx dual property_service sockets + real epoll_wait T748 loop +
+ * cam_prov_hook_arm_if_enabled (keeping production cam_prov_sidecar_sleep_ms_adapter!),
+ * driving PREWARM, concurrent formal ACQUIRE coalescing during wait_sm_ready_locked,
+ * PREWARM->TTL expiry during wait_sm_ready_locked, and RECLAIM FORCE cancellation. */
+struct dijun_test_t748_interlock_result {
+    uint64_t prewarm_barrier_elapsed_ms;
+    uint64_t prop_pumps_during_wait;
+    uint64_t acq_pumps_during_wait;
+    uint64_t sm_ready_prop_seq;
+    bool     prop_val_is_true;
+    bool     coalesce_during_wait_ok;
+    bool     acquire_ready_ok;
+    bool     a10_reclaim_ok;
+    bool     prewarm_ttl_abort_ok;
+    bool     reclaim_force_cancel_ok;
+    uint32_t cap_250ms_warn_count;
+};
+
+int dijun_test_cam_prov_t748_interlock_e2e(
+    const char *conf_path,
+    const char *prop_dir,
+    const char *sock_std_path,
+    const char *sock_sys_path,
+    const struct cam_prov_sys_ops *override_ops,
+    void *ops_ctx,
+    int mode, /* 0=interlock+coalesce+reclaim, 1=prewarm_ttl_abort, 2=reclaim_force_cancel */
+    void (*on_entering_prewarm_bg)(const char *cam_sock_path, void *bg_ctx),
+    void *bg_ctx,
+    struct dijun_test_t748_interlock_result *out_res)
+{
+    if (!conf_path || !prop_dir || !sock_std_path || !sock_sys_path || !out_res) {
+        return -EINVAL;
+    }
+    memset(out_res, 0, sizeof(*out_res));
+
+    struct dijun_prop_ctx pctx;
+    int prc = dijun_prop_init(&pctx, prop_dir);
+    if (prc != 0) return prc;
+    prc = dijun_prop_open_sockets(&pctx, sock_std_path, sock_sys_path);
+    if (prc != 0) {
+        dijun_prop_close(&pctx);
+        return prc;
+    }
+
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) {
+        int e = -errno;
+        dijun_prop_close(&pctx);
+        return e;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.fd = pctx.sock_std;
+    (void)epoll_ctl(ep, EPOLL_CTL_ADD, pctx.sock_std, &ev);
+    ev.data.fd = pctx.sock_sys;
+    (void)epoll_ctl(ep, EPOLL_CTL_ADD, pctx.sock_sys, &ev);
+
+    struct loop_state lst;
+    memset(&lst, 0, sizeof(lst));
+    lst.pctx = &pctx;
+    lst.ep_fd = ep;
+    lst.workloads_started = true;
+    lst.workloads_done = true;
+    lst.bridge_started = true;
+    lst.cam_prov_ep_fd = ep;
+    lst.cam_prov_active_ep_fd = -1;
+
+    cam_prov_hook_arm_if_enabled(&lst, conf_path);
+    if (!lst.cam_prov_armed) {
+        close(ep);
+        dijun_prop_close(&pctx);
+        return -EPERM;
+    }
+    if (override_ops) {
+        if (override_ops->now_ms) lst.cam_prov_ctrl.ops.now_ms = override_ops->now_ms;
+        if (override_ops->sleep_ms) lst.cam_prov_ctrl.ops.sleep_ms = override_ops->sleep_ms;
+        if (override_ops->mount_binderfs) lst.cam_prov_ctrl.ops.mount_binderfs = override_ops->mount_binderfs;
+        if (override_ops->umount_binderfs) lst.cam_prov_ctrl.ops.umount_binderfs = override_ops->umount_binderfs;
+        if (override_ops->spawn_service) lst.cam_prov_ctrl.ops.spawn_service = override_ops->spawn_service;
+        if (override_ops->probe_aidl_service) lst.cam_prov_ctrl.ops.probe_aidl_service = override_ops->probe_aidl_service;
+        if (override_ops->probe_sm_ready) lst.cam_prov_ctrl.ops.probe_sm_ready = override_ops->probe_sm_ready;
+        if (override_ops->send_signal) lst.cam_prov_ctrl.ops.send_signal = override_ops->send_signal;
+        if (override_ops->waitpid_nb) lst.cam_prov_ctrl.ops.waitpid_nb = override_ops->waitpid_nb;
+        if (override_ops->log_line) lst.cam_prov_ctrl.ops.log_line = override_ops->log_line;
+        lst.cam_prov_ctrl.ops_ctx = ops_ctx;
+    }
+
+    int cfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (cfd < 0) {
+        int e = -errno;
+        lst.pctx = NULL;
+        cam_prov_hook_shutdown(&lst);
+        close(ep);
+        dijun_prop_close(&pctx);
+        return e;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t slen = strlen(lst.cam_prov_srv.sock_path);
+    if (slen >= sizeof(addr.sun_path)) {
+        close(cfd);
+        lst.pctx = NULL;
+        cam_prov_hook_shutdown(&lst);
+        close(ep);
+        dijun_prop_close(&pctx);
+        return -ENAMETOOLONG;
+    }
+    memcpy(addr.sun_path, lst.cam_prov_srv.sock_path, slen + 1u);
+    if (connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int e = -errno;
+        close(cfd);
+        lst.pctx = NULL;
+        cam_prov_hook_shutdown(&lst);
+        close(ep);
+        dijun_prop_close(&pctx);
+        return e;
+    }
+
+    if (on_entering_prewarm_bg) {
+        on_entering_prewarm_bg(lst.cam_prov_srv.sock_path, bg_ctx);
+    }
+
+    const char *req = (mode == 1) ? "PREWARM 200 face_pickup" : "PREWARM 1500 face_pickup";
+    if (send(cfd, req, strlen(req), MSG_NOSIGNAL) != (ssize_t)strlen(req)) {
+        close(cfd);
+        lst.pctx = NULL;
+        cam_prov_hook_shutdown(&lst);
+        close(ep);
+        dijun_prop_close(&pctx);
+        return -EIO;
+    }
+
+    uint64_t t0 = sc_monotonic_ms();
+    struct epoll_event evs[8];
+    int en = epoll_wait(ep, evs, 8, 200);
+    for (int i = 0; i < en; i++) {
+        drain_prop_listener_nonblock(&pctx, evs[i].data.fd, &lst);
+    }
+    uint64_t t1 = sc_monotonic_ms();
+    out_res->prewarm_barrier_elapsed_ms = (t1 >= t0) ? (t1 - t0) : 0ULL;
+    out_res->prop_pumps_during_wait = lst.cam_prov_wait_prop_pumps;
+    out_res->acq_pumps_during_wait = lst.cam_prov_wait_acq_pumps;
+    out_res->sm_ready_prop_seq = lst.sm_ready_prop_seq;
+
+    char pval[64];
+    memset(pval, 0, sizeof(pval));
+    if (dijun_prop_get(&pctx, "servicemanager.ready", pval, sizeof(pval)) >= 0 &&
+        strcmp(pval, "true") == 0) {
+        out_res->prop_val_is_true = true;
+    }
+
+    char resp[256];
+    memset(resp, 0, sizeof(resp));
+    ssize_t rn = recv(cfd, resp, sizeof(resp) - 1u, MSG_DONTWAIT);
+    if (mode == 0) {
+        /* Drive event loop until READY and pending coalesced ACQUIRE receives OK READY */
+        struct cam_prov_snapshot snap;
+        cam_prov_ctrl_get_snapshot(&lst.cam_prov_ctrl, &snap);
+        if (snap.singleflight_coalesced_count >= 1ULL && !snap.prewarm_active) {
+            out_res->coalesce_during_wait_ok = true;
+        }
+        uint64_t dl = sc_monotonic_ms() + 1500ULL;
+        while (sc_monotonic_ms() < dl) {
+            int to_ms = cam_prov_hook_epoll_timeout_ms(&lst);
+            int n2 = epoll_wait(ep, evs, 8, to_ms > 20 ? 20 : to_ms);
+            for (int i = 0; i < n2; i++) {
+                drain_prop_listener_nonblock(&pctx, evs[i].data.fd, &lst);
+            }
+            cam_prov_hook_tick(&lst);
+            cam_prov_ctrl_get_snapshot(&lst.cam_prov_ctrl, &snap);
+            if (snap.state == CAM_PROV_STATE_READY || snap.state == CAM_PROV_STATE_DRAINING) {
+                out_res->acquire_ready_ok = true;
+            }
+            if (out_res->acquire_ready_ok &&
+                snap.state == CAM_PROV_STATE_IDLE &&
+                snap.resident_procs == 0u &&
+                !snap.binderfs_mounted &&
+                snap.reclaim_count >= 1ULL) {
+                out_res->a10_reclaim_ok = true;
+                break;
+            }
+        }
+    } else if (mode == 1) {
+        /* PREWARM -> TTL expired during wait_sm_ready_locked: verify -ETIMEDOUT + clean A10 reclaim */
+        bool got_to_err = (rn > 0 && strstr(resp, "ERR -110") != NULL);
+        uint64_t dl = sc_monotonic_ms() + 1000ULL;
+        while (sc_monotonic_ms() < dl) {
+            int n2 = epoll_wait(ep, evs, 8, 15);
+            for (int i = 0; i < n2; i++) {
+                drain_prop_listener_nonblock(&pctx, evs[i].data.fd, &lst);
+            }
+            cam_prov_hook_tick(&lst);
+            struct cam_prov_snapshot snap;
+            cam_prov_ctrl_get_snapshot(&lst.cam_prov_ctrl, &snap);
+            if (snap.state == CAM_PROV_STATE_IDLE &&
+                snap.resident_procs == 0u &&
+                !snap.binderfs_mounted &&
+                snap.prewarm_expired_reclaim_count >= 1ULL) {
+                out_res->prewarm_ttl_abort_ok = got_to_err;
+                out_res->a10_reclaim_ok = true;
+                break;
+            }
+        }
+    } else if (mode == 2) {
+        /* RECLAIM FORCE during wait_sm_ready_locked: verify -ECANCELED + clean A10 reclaim */
+        bool got_cancel_err = (rn > 0 && strstr(resp, "ERR -125") != NULL);
+        uint64_t dl = sc_monotonic_ms() + 1000ULL;
+        while (sc_monotonic_ms() < dl) {
+            int n2 = epoll_wait(ep, evs, 8, 15);
+            for (int i = 0; i < n2; i++) {
+                drain_prop_listener_nonblock(&pctx, evs[i].data.fd, &lst);
+            }
+            cam_prov_hook_tick(&lst);
+            struct cam_prov_snapshot snap;
+            cam_prov_ctrl_get_snapshot(&lst.cam_prov_ctrl, &snap);
+            if (snap.state == CAM_PROV_STATE_IDLE &&
+                snap.resident_procs == 0u &&
+                !snap.binderfs_mounted) {
+                out_res->reclaim_force_cancel_ok = got_cancel_err;
+                out_res->a10_reclaim_ok = true;
+                break;
+            }
+        }
+    }
+
+    close(cfd);
+    lst.pctx = NULL;
+    lst.cam_prov_srv.ep_fd = -1;
+    lst.cam_prov_ep_fd = -1;
+    cam_prov_hook_shutdown(&lst);
+    close(ep);
+    dijun_prop_close(&pctx);
+    return 0;
+}
 #endif
 #endif
 
@@ -4019,6 +6758,9 @@ static void launch_xring_cam_host(struct loop_state *lst, bool is_restart) {
         3028, /* camera_host (OHOS /dev/video* & /dev/ois* DAC group; zero CAP_DAC_OVERRIDE) */
         3090, /* dev_camera (OHOS /dev/xrisp* & /dev/xvp* & /dev/video* DAC group) */
     };
+    char cam_notrace_preload[256];
+    (void)sidecar_compose_notrace_preload(true, NULL, DIJUN_SIDECAR_NOTRACE_SHIM_VND,
+                                          cam_notrace_preload, sizeof(cam_notrace_preload));
     struct daemon_spec sp = {
         .name = "xring_cam_host",
         .secon = "u:r:dijun_sidecar_cam:s0",
@@ -4027,6 +6769,7 @@ static void launch_xring_cam_host(struct loop_state *lst, bool is_restart) {
         .extra_gids = cam_gids,
         .extra_gid_cnt = sizeof(cam_gids) / sizeof(cam_gids[0]),
         .caps_mask = (1ull << CAP_SYS_NICE),
+        .ld_preload = cam_notrace_preload[0] ? cam_notrace_preload : NULL,
         .pass_sock_fd = -1,
         .argv = has_cap_dir ? cam_argv_cap : cam_argv_nocap,
     };
@@ -4097,11 +6840,16 @@ static void launch_dijun_vpu_bridge(struct loop_state *lst, bool is_restart) {
         } else {
             sc_log("W4.3: spawned supervised dijun_vpu_bridge pid=%d", (int)pid);
         }
-        for (int w = 0; w < 50; w++) {
-            if (access(SIDECAR_VPU_SOCK_PATH, F_OK) == 0) break;
-            usleep(20000);
+        if (is_restart) {
+            for (int w = 0; w < 50; w++) {
+                if (access(SIDECAR_VPU_SOCK_PATH, F_OK) == 0) break;
+                usleep(20000);
+            }
+            ensure_dijun_socket_perms();
+        } else {
+            /* Cold-boot parallelization: avoid 140..1000ms serial poll blocking camera/face/sensor */
+            lst->sock_perm_burst_until_ms = sc_monotonic_ms() + 2500ULL;
         }
-        ensure_dijun_socket_perms();
     } else {
         sc_log("W4.3: failed to spawn dijun_vpu_bridge rc=%d", (int)pid);
     }
@@ -4724,29 +7472,143 @@ static void maybe_launch_mtkfusionrild(struct loop_state *lst) {
     }
 }
 
+static const char *dijun_fastcharge_auth_tag(bool allow_fastcharge_auth) {
+    return allow_fastcharge_auth
+        ? "SIDECAR_FASTCHARGE_AUTH=retired_native_open_batterysecret"
+        : "SIDECAR_FASTCHARGE_GUARD=blocked_500ma_safe";
+}
+
+#ifdef DIJUN_SIDECAR_INIT_HOST_TEST
+const char *dijun_test_fastcharge_auth_tag(bool allow_fastcharge_auth) {
+    return dijun_fastcharge_auth_tag(allow_fastcharge_auth);
+}
+#endif
+
+static void maybe_launch_npu_runtime_probe(struct loop_state *lst) {
+    if (!lst || !lst->npu_probe_pending) return;
+    uint64_t now = sc_monotonic_ms();
+    if (access("/dev/unix/socket/dijun/npu.v1", F_OK) != 0 && now < lst->npu_probe_deadline_ms) {
+        return;
+    }
+    lst->npu_probe_pending = false;
+    if (access("/vendor/bin/dijun_npu_RuntimeProbe", X_OK) == 0) {
+        char *const npr_argv[] = {
+            "/vendor/bin/dijun_npu_RuntimeProbe",
+            "--socket", "/dev/unix/socket/dijun/npu.v1",
+            NULL
+        };
+        struct daemon_spec nprsp = {
+            .name = "dijun_npu_RuntimeProbe",
+            .secon = "u:r:dijun_sidecar_bridge:s0",
+            .uid = 0, .gid = 1000,
+            .caps_mask = (1ull << CAP_SYS_NICE),
+            .pass_sock_fd = -1,
+            .argv = npr_argv,
+        };
+        (void)spawn_sidecar_daemon(&nprsp);
+    }
+}
+
+static void maybe_finish_thin_modem_stage(struct dijun_prop_ctx *pctx, struct loop_state *lst) {
+    if (!lst || !lst->thin_modem_pending) return;
+    bool ready = lst->nvram_exited;
+    int nv_rc = lst->nvram_exit_rc;
+    if (!ready && pctx) {
+        char vbuf[32] = { 0 };
+        if (dijun_prop_get(pctx, "vendor.service.nvram_init", vbuf, sizeof(vbuf)) > 0 &&
+            strcmp(vbuf, "Ready") == 0) {
+            ready = true;
+            nv_rc = 0;
+        }
+    }
+    if (!ready && sc_monotonic_ms() >= lst->nvram_deadline_ms) {
+        ready = true;
+        nv_rc = -ETIMEDOUT;
+    }
+    if (!ready) return;
+
+    lst->thin_modem_pending = false;
+    if (lst->nvram_pid > 0 || lst->nvram_exited) {
+        sc_log("M6: nvram_daemon rc=%d (async)", nv_rc);
+        log_nvdata_key_files("M6: post_nvram_daemon", "");
+    }
+    if (access("/vendor/bin/hw/vendor.mediatek.hardware.nvram-service", X_OK) == 0) {
+        static const gid_t nvsvc_gids[] = { 1000, 1002, 1013, 1005, 1001 };
+        char *const nvsvc_argv[] = { "/vendor/bin/hw/vendor.mediatek.hardware.nvram-service", NULL };
+        struct daemon_spec sp = {
+            .name = "nvram-aidl",
+            .secon = "u:r:dijun_sidecar_ril:s0",
+            .fallback_secon = "u:r:dijun_sidecar_bridge:s0",
+            .uid = 0, .gid = 1000,
+            .extra_gids = nvsvc_gids,
+            .extra_gid_cnt = sizeof(nvsvc_gids) / sizeof(nvsvc_gids[0]),
+            .pass_sock_fd = -1,
+            .argv = nvsvc_argv,
+        };
+        (void)spawn_sidecar_daemon(&sp);
+    }
+    if (access("/vendor/bin/md_rfs", X_OK) == 0) {
+        prepare_md_rfs_nvram_state();
+        static const gid_t rfs_gids[] = { 1001, 1000, 1002, 1010, 1005, 1013, 3010 };
+        char *const rfs_argv[] = { "/vendor/bin/md_rfs", NULL };
+        struct daemon_spec sp = {
+            .name = "md_rfs",
+            .secon = "u:r:dijun_sidecar_ril:s0",
+            .fallback_secon = "u:r:dijun_sidecar_bridge:s0",
+            .uid = 1000, .gid = 1001,
+            .extra_gids = rfs_gids,
+            .extra_gid_cnt = sizeof(rfs_gids) / sizeof(rfs_gids[0]),
+            .caps_mask = (1ull << CAP_BLOCK_SUSPEND) | (1ull << CAP_SYS_ADMIN) |
+                         (1ull << CAP_SYS_NICE) | (1ull << CAP_DAC_OVERRIDE),
+            .pass_sock_fd = -1,
+            .argv = rfs_argv,
+        };
+        (void)spawn_sidecar_daemon(&sp);
+    }
+    if (access("/vendor/bin/mtk_thinmd", X_OK) == 0) {
+        static const gid_t tmd_gids[] = { 1001, 1000, 1007, 0, 3005 };
+        char *const th_argv[] = { "/vendor/bin/mtk_thinmd", NULL };
+        struct daemon_spec sp = {
+            .name = "mtk_thinmd",
+            .secon = "u:r:dijun_sidecar_ril:s0",
+            .fallback_secon = "u:r:dijun_sidecar_bridge:s0",
+            .uid = 1000, .gid = 1001,
+            .extra_gids = tmd_gids,
+            .extra_gid_cnt = sizeof(tmd_gids) / sizeof(tmd_gids[0]),
+            .caps_mask = (1ull << CAP_NET_ADMIN) | (1ull << CAP_SYS_ADMIN) |
+                         (1ull << CAP_SYS_NICE) | (1ull << CAP_DAC_OVERRIDE),
+            .pass_sock_fd = -1,
+            .argv = th_argv,
+        };
+        (void)spawn_sidecar_daemon(&sp);
+    }
+    if (access("/vendor/bin/mtk_remotefsd", X_OK) == 0) {
+        static const gid_t rem_gids[] = { 1000, 1021, 2000, 1007 };
+        char *const rem_argv[] = { "/vendor/bin/mtk_remotefsd", NULL };
+        struct daemon_spec sp = {
+            .name = "mtk_remotefsd",
+            .secon = "u:r:dijun_sidecar_ril:s0",
+            .fallback_secon = "u:r:dijun_sidecar_bridge:s0",
+            .uid = 1000, .gid = 1000,
+            .extra_gids = rem_gids,
+            .extra_gid_cnt = sizeof(rem_gids) / sizeof(rem_gids[0]),
+            .pass_sock_fd = -1,
+            .argv = rem_argv,
+        };
+        (void)spawn_sidecar_daemon(&sp);
+    }
+}
+
 static void launch_stage_workloads(const struct dijun_init_opts *opts, bool *w3_started,
                                    struct dijun_prop_ctx *pctx, struct loop_state *lst) {
     if (opts->stage == STAGE_S1 || opts->stage == STAGE_TIER1 || opts->stage == STAGE_TIER2) {
-        /* MANDATORY UNATTENDED FAST-CHARGE GUARD */
+        /* b000032 final policy: stock sidecar batterysecret is permanently retired;
+         * native OHOS /vendor/bin/open-batterysecret owns fast-charge auth. */
         if (!opts->allow_fastcharge_auth) {
-            sc_log("SIDECAR_FASTCHARGE_GUARD=blocked_500ma_safe (stage=%d, missing --allow-fastcharge-auth)",
-                   (int)opts->stage);
-        } else if (access("/vendor/bin/batterysecret", X_OK) == 0) {
-            static const char *const xm_nodes[] = {
-                "/sys/class/xm_power/fuelgauge/strategy_fg/authentic",
-                "/sys/class/xm_power/typec/strategy_pd_auth/verified",
-                "/sys/class/xm_power/typec/strategy_pd_auth/request_vdm_cmd",
-            };
-            for (size_t i = 0; i < 3; i++) (void)chmod(xm_nodes[i], 0664);
-            char *const bsec_argv[] = { "/vendor/bin/batterysecret", NULL };
-            struct daemon_spec sp = {
-                .name = "batterysecret",
-                .secon = "u:r:dijun_sidecar_bsec:s0",
-                .uid = 0, .gid = 0,
-                .pass_sock_fd = -1,
-                .argv = bsec_argv,
-            };
-            (void)spawn_sidecar_daemon(&sp);
+            sc_log("%s (stage=%d, missing --allow-fastcharge-auth)",
+                   dijun_fastcharge_auth_tag(false), (int)opts->stage);
+        } else {
+            sc_log("%s (stage=%d)", dijun_fastcharge_auth_tag(true), (int)opts->stage);
         }
     }
 
@@ -4841,6 +7703,7 @@ static void launch_stage_workloads(const struct dijun_init_opts *opts, bool *w3_
                 .argv = aud_argv,
             };
             (void)spawn_sidecar_daemon(&sp);
+            if (lst) lst->audio_spawn_ms = sc_monotonic_ms();
         }
         if (vib_sock >= 0) close(vib_sock);
     }
@@ -4894,25 +7757,10 @@ static void launch_stage_workloads(const struct dijun_init_opts *opts, bool *w3_
                 .argv = npu_argv,
             };
             (void)spawn_sidecar_daemon(&npusp);
-            for (int w = 0; w < 15; w++) {
-                if (access("/dev/unix/socket/dijun/npu.v1", F_OK) == 0) break;
-                usleep(20000);
-            }
-            if (access("/vendor/bin/dijun_npu_RuntimeProbe", X_OK) == 0) {
-                char *const npr_argv[] = {
-                    "/vendor/bin/dijun_npu_RuntimeProbe",
-                    "--socket", "/dev/unix/socket/dijun/npu.v1",
-                    NULL
-                };
-                struct daemon_spec nprsp = {
-                    .name = "dijun_npu_RuntimeProbe",
-                    .secon = "u:r:dijun_sidecar_bridge:s0",
-                    .uid = 0, .gid = 1000,
-                    .caps_mask = (1ull << CAP_SYS_NICE),
-                    .pass_sock_fd = -1,
-                    .argv = npr_argv,
-                };
-                (void)spawn_sidecar_daemon(&nprsp);
+            if (lst && access("/vendor/bin/dijun_npu_RuntimeProbe", X_OK) == 0) {
+                /* Launch dijun_npu_RuntimeProbe async once npu.v1 appears (eliminates 120..300ms serial poll) */
+                lst->npu_probe_pending = true;
+                lst->npu_probe_deadline_ms = sc_monotonic_ms() + 300ULL;
             }
         }
         if (access("/vendor/bin/dijun_ese_bridge", X_OK) == 0) {
@@ -5012,27 +7860,31 @@ static void launch_stage_workloads(const struct dijun_init_opts *opts, bool *w3_
                 "/vendor/bin/hw/android.hardware.graphics.allocator-V2-service",
                 NULL
             };
+            char alloc_notrace_preload[256];
+            (void)sidecar_compose_notrace_preload(true, NULL, DIJUN_SIDECAR_NOTRACE_SHIM_VND,
+                                                  alloc_notrace_preload, sizeof(alloc_notrace_preload));
             struct daemon_spec asp = {
                 .name = "allocator-V2",
                 .secon = "u:r:dijun_sidecar_cam:s0",
                 .fallback_secon = "u:r:dijun_sidecar_bridge:s0",
                 .uid = 1000, .gid = 1000,
                 .caps_mask = 0,
+                .ld_preload = alloc_notrace_preload[0] ? alloc_notrace_preload : NULL,
                 .pass_sock_fd = -1,
                 .argv = alloc_argv,
             };
             (void)spawn_sidecar_daemon(&asp);
-            usleep(20000);
         }
+#if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
+        /* CAM-S1/S2: Arm Layer-4 isolated binderfs camera provider control socket
+         * BEFORE launching xring_cam_host so cam_provider.v1 is immediately ready
+         * with zero cold-boot race when enable=1 / backend_mode=aidl_dual. */
+        cam_prov_hook_arm_if_enabled(lst, CAM_PROV_DEFAULT_CONF_PATH);
+#endif
         /* M5 Camera/ISP host inside container (non-blocking if binary absent; tracked for crash log & restart) */
         if (lst && access("/vendor/bin/xring_cam_host", X_OK) == 0) {
             launch_xring_cam_host(lst, false);
         }
-#if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
-        /* CAM-S1 (R10-P1-6): Conditional Layer-4 isolated binderfs camera provider hook
-         * (zero resident processes while idle; dual-switch coexistence with xring_cam_host). */
-        cam_prov_hook_arm_if_enabled(lst, CAM_PROV_DEFAULT_CONF_PATH);
-#endif
 
         /* Optional controlled NFC bridge (non-blocking if enabled, binary present & /dev/nxp-nci ready) */
         if (opts->enable_nfc_bridge &&
@@ -5055,7 +7907,9 @@ static void launch_stage_workloads(const struct dijun_init_opts *opts, bool *w3_
             (void)spawn_sidecar_daemon(&nsp);
         }
 
-        /* M6 Thin-Modem sequence when /dev/wwan* is present (never blocks Tier 1) */
+        /* M6 Thin-Modem sequence: spawn nvram_daemon non-blocking and let maybe_finish_thin_modem_stage()
+         * launch modem dependents on exit / Ready / 6s deadline without stalling face_misa.v1,
+         * dijun_sidecar_bridge (audio.v1), or dijun_sensor_bridge (sensor.v1 PICKUP) by 6000ms! */
         if (has_wwan_modem_node()) {
             if (access("/vendor/bin/nvram_daemon", X_OK) == 0) {
                 static const gid_t nv_gids[] = { 1000, 1001, 1010, 1005, 1002, 1013 };
@@ -5071,74 +7925,17 @@ static void launch_stage_workloads(const struct dijun_init_opts *opts, bool *w3_
                     .argv = nv_argv,
                 };
                 pid_t nv_pid = spawn_sidecar_daemon(&sp);
-                int nv_rc = wait_brief_with_props(pctx, nv_pid, 6000, lst);
-                sc_log("M6: nvram_daemon rc=%d", nv_rc);
-                log_nvdata_key_files("M6: post_nvram_daemon", "");
-            }
-            if (access("/vendor/bin/hw/vendor.mediatek.hardware.nvram-service", X_OK) == 0) {
-                static const gid_t nvsvc_gids[] = { 1000, 1002, 1013, 1005, 1001 };
-                char *const nvsvc_argv[] = { "/vendor/bin/hw/vendor.mediatek.hardware.nvram-service", NULL };
-                struct daemon_spec sp = {
-                    .name = "nvram-aidl",
-                    .secon = "u:r:dijun_sidecar_ril:s0",
-                    .fallback_secon = "u:r:dijun_sidecar_bridge:s0",
-                    .uid = 0, .gid = 1000,
-                    .extra_gids = nvsvc_gids,
-                    .extra_gid_cnt = sizeof(nvsvc_gids) / sizeof(nvsvc_gids[0]),
-                    .pass_sock_fd = -1,
-                    .argv = nvsvc_argv,
-                };
-                (void)spawn_sidecar_daemon(&sp);
-            }
-            if (access("/vendor/bin/md_rfs", X_OK) == 0) {
-                prepare_md_rfs_nvram_state();
-                static const gid_t rfs_gids[] = { 1001, 1000, 1002, 1010, 1005, 1013, 3010 };
-                char *const rfs_argv[] = { "/vendor/bin/md_rfs", NULL };
-                struct daemon_spec sp = {
-                    .name = "md_rfs",
-                    .secon = "u:r:dijun_sidecar_ril:s0",
-                    .fallback_secon = "u:r:dijun_sidecar_bridge:s0",
-                    .uid = 1000, .gid = 1001,
-                    .extra_gids = rfs_gids,
-                    .extra_gid_cnt = sizeof(rfs_gids) / sizeof(rfs_gids[0]),
-                    .caps_mask = (1ull << CAP_BLOCK_SUSPEND) | (1ull << CAP_SYS_ADMIN) |
-                                 (1ull << CAP_SYS_NICE) | (1ull << CAP_DAC_OVERRIDE),
-                    .pass_sock_fd = -1,
-                    .argv = rfs_argv,
-                };
-                (void)spawn_sidecar_daemon(&sp);
-            }
-            if (access("/vendor/bin/mtk_thinmd", X_OK) == 0) {
-                static const gid_t tmd_gids[] = { 1001, 1000, 1007, 0, 3005 };
-                char *const th_argv[] = { "/vendor/bin/mtk_thinmd", NULL };
-                struct daemon_spec sp = {
-                    .name = "mtk_thinmd",
-                    .secon = "u:r:dijun_sidecar_ril:s0",
-                    .fallback_secon = "u:r:dijun_sidecar_bridge:s0",
-                    .uid = 1000, .gid = 1001,
-                    .extra_gids = tmd_gids,
-                    .extra_gid_cnt = sizeof(tmd_gids) / sizeof(tmd_gids[0]),
-                    .caps_mask = (1ull << CAP_NET_ADMIN) | (1ull << CAP_SYS_ADMIN) |
-                                 (1ull << CAP_SYS_NICE) | (1ull << CAP_DAC_OVERRIDE),
-                    .pass_sock_fd = -1,
-                    .argv = th_argv,
-                };
-                (void)spawn_sidecar_daemon(&sp);
-            }
-            if (access("/vendor/bin/mtk_remotefsd", X_OK) == 0) {
-                static const gid_t rem_gids[] = { 1000, 2000, 1007 };
-                char *const rem_argv[] = { "/vendor/bin/mtk_remotefsd", NULL };
-                struct daemon_spec sp = {
-                    .name = "mtk_remotefsd",
-                    .secon = "u:r:dijun_sidecar_ril:s0",
-                    .fallback_secon = "u:r:dijun_sidecar_bridge:s0",
-                    .uid = 1000, .gid = 1000,
-                    .extra_gids = rem_gids,
-                    .extra_gid_cnt = sizeof(rem_gids) / sizeof(rem_gids[0]),
-                    .pass_sock_fd = -1,
-                    .argv = rem_argv,
-                };
-                (void)spawn_sidecar_daemon(&sp);
+                if (lst) {
+                    lst->nvram_pid = nv_pid;
+                    lst->nvram_exited = (nv_pid <= 0);
+                    lst->nvram_exit_rc = (nv_pid > 0) ? 0 : (int)nv_pid;
+                    lst->nvram_deadline_ms = sc_monotonic_ms() + 6000ULL;
+                    lst->thin_modem_pending = true;
+                }
+            } else if (lst) {
+                lst->nvram_exited = true;
+                lst->thin_modem_pending = true;
+                maybe_finish_thin_modem_stage(pctx, lst);
             }
             /* mtkfusionrild is launched lazily by maybe_launch_mtkfusionrild() once state=6 + wwanD0MIPC2 are ready */
         } else {
@@ -5180,6 +7977,33 @@ static void launch_stage_workloads(const struct dijun_init_opts *opts, bool *w3_
             } else {
                 if (mfd >= 0) close(mfd);
                 sc_log("tier1: warn Layer-4 face_misa.v1 bind failed rc=%d (continuing)", mfd);
+            }
+        }
+
+        /* Wave B-13 Plan 1: Conditional Layer-4 zero-resident socket activation for
+         * offline OCR (/dev/unix/socket/dijun/ocr.v1). Pre-binds & listens ONLY when
+         * Bionic worker, /odm/lib64/libocr_api.so, and plaintext ocr_aio are present.
+         * Absent ocr_aio (CLEAN builds) -> zero socket, zero worker, zero side effects. */
+        {
+            const char *ocr_model = ocr_resolve_model_path(SIDECAR_OCR_MODEL_PRIMARY,
+                                                           SIDECAR_OCR_MODEL_VENDOR,
+                                                           SIDECAR_OCR_MODEL_SHARED);
+            if (ocr_model &&
+                ocr_worker_should_arm_paths(SIDECAR_OCR_WORKER_BIN,
+                                            SIDECAR_OCR_API_LIB_PATH,
+                                            ocr_model,
+                                            DIJUN_SC_SOCK_DIR)) {
+                int ofd = ocr_open_listen_socket_at(SIDECAR_OCR_SOCK_PATH);
+                if (ofd >= 0 && lst) {
+                    lst->ocr_listen_fd = ofd;
+                    lst->ocr_armed = true;
+                    ocr_arm_listen_epoll(lst);
+                    sc_log("tier1: Layer-4 OCR socket-activation armed sock=%s fd=%d model=%s",
+                           SIDECAR_OCR_SOCK_PATH, ofd, ocr_model);
+                } else {
+                    if (ofd >= 0) close(ofd);
+                    sc_log("tier1: warn Layer-4 ocr.v1 bind failed rc=%d (continuing)", ofd);
+                }
             }
         }
     }
@@ -5359,6 +8183,58 @@ static void maybe_manage_spatializer_and_ht(struct loop_state *lst) {
     }
 }
 
+/* Wave H4 B-11: Supervise isolated Bionic PIE dijun_seaaudio_worker inside Sidecar.
+ * Reuses u:r:dijun_sidecar_bridge:s0 (zero new SELinux domain, zero neverallow delta).
+ * Uses exponential backoff capped at 2500 ms so kill -9 recovers inside the 3 s SLA. */
+static void maybe_manage_seaaudio_worker(struct loop_state *lst) {
+    if (!lst || !lst->workloads_done || !lst->bridge_started) return;
+    if (!lst->seaaudio_desired) {
+        if (lst->sea_worker_pid > 0) {
+            (void)kill(lst->sea_worker_pid, SIGTERM);
+        }
+        return;
+    }
+    bool has_linker = (access("/system/bin/linker64", X_OK) == 0) ||
+                      (access("/apex/com.android.runtime/bin/linker64", X_OK) == 0);
+    bool has_bin = (access(DIJUN_SEAAUDIO_WORKER_BIN, X_OK) == 0);
+    bool has_lib = (access(DIJUN_SEAAUDIO_LIB_DEFAULT, R_OK) == 0);
+    if (!has_linker || !has_bin || !has_lib) {
+        if (!lst->seaaudio_asset_warned) {
+            lst->seaaudio_asset_warned = true;
+            sc_log("B11: seaaudio runtime assets incomplete (linker/bin/lib); Track A fallback stays active");
+        }
+        return;
+    }
+    if (lst->sea_worker_pid > 0 || lst->sea_worker_restarts >= SIDECAR_SEA_MAX_RESTARTS) return;
+    uint64_t now = sc_monotonic_ms();
+    uint64_t backoff = lst->sea_worker_backoff_ms ? lst->sea_worker_backoff_ms : 200ULL;
+    if (lst->sea_worker_last_exit_ms != 0ULL && now >= lst->sea_worker_last_exit_ms &&
+        (now - lst->sea_worker_last_exit_ms) < backoff) {
+        return;
+    }
+    char *const sea_argv[] = {
+        DIJUN_SEAAUDIO_WORKER_BIN,
+        "--sock", DIJUN_SEAAUDIO_SOCK_PATH,
+        "--lib", DIJUN_SEAAUDIO_LIB_DEFAULT,
+        "--model", DIJUN_SEAAUDIO_MODEL_DEFAULT,
+        NULL
+    };
+    struct daemon_spec sp = {
+        .name = "dijun_seaaudio_worker",
+        .secon = "u:r:dijun_sidecar_bridge:s0",
+        .uid = 0, .gid = 1000,
+        .caps_mask = 0ULL,
+        .pass_sock_fd = -1,
+        .argv = sea_argv,
+    };
+    pid_t pid = spawn_sidecar_daemon(&sp);
+    if (pid > 0) {
+        lst->sea_worker_pid = pid;
+        sc_log("B11: spawned isolated dijun_seaaudio_worker pid=%d", (int)pid);
+        ensure_dijun_socket_perms();
+    }
+}
+
 static void spawn_bridge_once(struct loop_state *st) {
     if (!st || st->bridge_started) return;
     char stage_arg[32];
@@ -5386,6 +8262,7 @@ static void on_prop_changed(const char *key, const char *val, void *user) {
     struct loop_state *st = (struct loop_state *)user;
     sc_log("prop_set: %s=%s", key, val);
     if (strcmp(key, "servicemanager.ready") == 0 && strcmp(val, "true") == 0) {
+        if (st) st->sm_ready_prop_seq++;
         if (st && !st->workloads_started) {
             st->workloads_started = true;
             launch_stage_workloads(st->opts, &st->w3_started, st->pctx, st);
@@ -5396,8 +8273,13 @@ static void on_prop_changed(const char *key, const char *val, void *user) {
          * bridges, and defer launch_sensor_calib_and_bridge() strictly to top-level epoll loop! */
         if (st && st->workloads_done && !st->bridge_started) {
             if (st->w3_started) {
-                /* Give android.hardware.audio.service-aidl time to register IModule/default */
-                usleep(300000);
+                /* Wait only remaining delta up to 250ms since audio.service-aidl spawn */
+                uint64_t now_ms = sc_monotonic_ms();
+                uint64_t elapsed = (st->audio_spawn_ms > 0ULL && now_ms >= st->audio_spawn_ms)
+                                       ? (now_ms - st->audio_spawn_ms) : 0ULL;
+                if (elapsed < 250ULL) {
+                    usleep((useconds_t)((250ULL - elapsed) * 1000ULL));
+                }
             }
             spawn_bridge_once(st);
         }
@@ -5546,24 +8428,53 @@ int main(int argc, char **argv) {
     rc = step7_properties_init(&pctx, slot_suffix, nvram_tmpfs_ready);
     if (rc != 0) return 15;
 
-    /* Step 8: Dual servicemanager/vndservicemanager + /vendor/bin/dijun_sidecar_bridge */
+    /* Step 8: Dual servicemanager/vndservicemanager + optional hwservicemanager */
     char *const sm1_argv[] = { "/system/bin/servicemanager", NULL };
-    char *const vnd_argv_native[] = { "/vendor/bin/vndservicemanager", NULL };
+    char *const vnd_argv_native[] = { "/vendor/bin/vndservicemanager", "/dev/vndbinder", NULL };
     char *const vnd_argv_sm[] = { "/system/bin/servicemanager", "/dev/vndbinder", NULL };
+    char sm_sys_preload[384];
+    char sm_vnd_preload[256];
+    (void)sidecar_compose_notrace_preload(false, DIJUN_SIDECAR_SELINUX_SHIM_SO,
+                                          DIJUN_SIDECAR_NOTRACE_SHIM_SYS,
+                                          sm_sys_preload, sizeof(sm_sys_preload));
+    (void)sidecar_compose_notrace_preload(true, NULL, DIJUN_SIDECAR_NOTRACE_SHIM_VND,
+                                          sm_vnd_preload, sizeof(sm_vnd_preload));
     struct daemon_spec sm1 = {
         .name = "servicemanager(binder)",
         .secon = "u:r:dijun_sidecar_sm:s0",
         .uid = 1000, .gid = 1000,
         .caps_mask = (1ull << CAP_SYS_NICE),
-        .ld_preload = "/system/lib64/libsidecar_selinux_shim.so",
+        .ld_preload = sm_sys_preload[0] ? sm_sys_preload : DIJUN_SIDECAR_SELINUX_SHIM_SO,
         .pass_sock_fd = -1,
         .argv = sm1_argv,
     };
     struct daemon_spec sm2 = sm1;
     sm2.name = "vndservicemanager";
-    sm2.argv = (access("/vendor/bin/vndservicemanager", X_OK) == 0) ? vnd_argv_native : vnd_argv_sm;
+    {
+        struct stat vst;
+        bool has_reg_vndsm = (lstat("/vendor/bin/vndservicemanager", &vst) == 0 &&
+                              S_ISREG(vst.st_mode) &&
+                              access("/vendor/bin/vndservicemanager", X_OK) == 0);
+        sm2.argv = has_reg_vndsm ? vnd_argv_native : vnd_argv_sm;
+        if (has_reg_vndsm) {
+            sm2.ld_preload = sm_vnd_preload[0] ? sm_vnd_preload : NULL;
+        }
+    }
     (void)spawn_sidecar_daemon(&sm1);
     (void)spawn_sidecar_daemon(&sm2);
+    {
+        const char *hwsm_bin = find_sidecar_hwservicemanager_bin();
+        if (hwsm_bin != NULL) {
+            char *const hwsm_argv[] = { (char *)hwsm_bin, NULL };
+            struct daemon_spec sm3 = sm1;
+            sm3.name = "hwservicemanager";
+            sm3.argv = hwsm_argv;
+            if (strncmp(hwsm_bin, "/vendor/", 8u) == 0 || strncmp(hwsm_bin, "/odm/", 5u) == 0) {
+                sm3.ld_preload = sm_vnd_preload[0] ? sm_vnd_preload : NULL;
+            }
+            (void)spawn_sidecar_daemon(&sm3);
+        }
+    }
 
     ensure_dijun_socket_perms();
 
@@ -5587,6 +8498,17 @@ int main(int argc, char **argv) {
         .workloads_done = false,
         .w3_started = false,
         .mdl_started = false,
+        .npu_probe_pending = false,
+        .npu_probe_deadline_ms = 0,
+        .thin_modem_pending = false,
+        .nvram_exited = false,
+        .nvram_exit_rc = 0,
+        .nvram_pid = -1,
+        .nvram_deadline_ms = 0,
+        .audio_spawn_ms = 0,
+        .sock_perm_burst_until_ms = 0,
+        .last_periodic_dev_sync_ms = 0,
+        .last_periodic_sock_perm_ms = 0,
         .suspend_stub_started = false,
         .suspend_stub_pid = -1,
         .suspend_stub_restarts = 0,
@@ -5602,6 +8524,7 @@ int main(int argc, char **argv) {
         .cam_last_exit_ms = 0,
 #if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
         .cam_prov_ep_fd = ep,
+        .cam_prov_active_ep_fd = -1,
 #endif
         .vpu_pid = -1,
         .vpu_restarts = 0,
@@ -5638,6 +8561,12 @@ int main(int argc, char **argv) {
         .ht_daemon_pid = -1,
         .ht_daemon_restarts = 0,
         .ht_daemon_last_exit_ms = 0,
+        .seaaudio_desired = true,
+        .seaaudio_asset_warned = false,
+        .sea_worker_pid = -1,
+        .sea_worker_restarts = 0,
+        .sea_worker_last_exit_ms = 0,
+        .sea_worker_backoff_ms = 200ULL,
         .misa_track_a_armed = false,
         .misa_ep_registered = false,
         .misa_listen_fd = -1,
@@ -5645,6 +8574,13 @@ int main(int argc, char **argv) {
         .misa_consec_crashes = 0,
         .misa_last_exit_ms = 0,
         .misa_backoff_until_ms = 0,
+        .ocr_armed = false,
+        .ocr_ep_registered = false,
+        .ocr_listen_fd = -1,
+        .ocr_worker_pid = -1,
+        .ocr_consec_crashes = 0,
+        .ocr_last_exit_ms = 0,
+        .ocr_backoff_until_ms = 0,
     };
     if (opts.stage == STAGE_S1) {
         spawn_bridge_once(&lst);
@@ -5670,6 +8606,8 @@ int main(int argc, char **argv) {
             int lfd = events[i].data.fd;
             if (lst.misa_track_a_armed && lst.misa_listen_fd >= 0 && lfd == lst.misa_listen_fd) {
                 misa_activate_worker_on_demand(&lst);
+            } else if (lst.ocr_armed && lst.ocr_listen_fd >= 0 && lfd == lst.ocr_listen_fd) {
+                ocr_activate_worker_on_demand(&lst);
             } else {
                 drain_prop_listener_nonblock(&pctx, lfd, &lst);
             }
@@ -5699,25 +8637,42 @@ int main(int argc, char **argv) {
             (opts.stage == STAGE_TIER1 || opts.stage == STAGE_TIER2)) {
             launch_sensor_calib_and_bridge(&pctx, &lst);
         }
-        sync_dynamic_wwan_nodes();
-        sync_dynamic_cam_v4l_nodes();
-        sync_dynamic_shub_nodes();
-        sync_dynamic_audio_nodes();
+        /* Service camera provider state machine FIRST so 10ms STARTING/PREWARM ticks
+         * are never jittered by periodic /sys + /dev housekeeping rescans. */
+#if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
+        cam_prov_hook_tick(&lst);
+        bool cam_fast_trans = (lst.cam_prov_armed && ep_timeout_ms < 50);
+#else
+        bool cam_fast_trans = false;
+#endif
+        maybe_launch_npu_runtime_probe(&lst);
+        maybe_finish_thin_modem_stage(&pctx, &lst);
+        uint64_t loop_now_ms = sc_monotonic_ms();
+        if (sidecar_periodic_sync_due(loop_now_ms, &lst.last_periodic_dev_sync_ms, 1000ULL, cam_fast_trans)) {
+            sync_dynamic_wwan_nodes();
+            sync_dynamic_cam_v4l_nodes();
+            sync_dynamic_shub_nodes();
+        }
+        if (!cam_fast_trans) {
+            sync_dynamic_audio_nodes();
+        }
         maybe_promote_userauth_ro_bind();
         maybe_restart_suspend_stub(&lst);
         maybe_launch_netdagent(&lst);
         maybe_launch_mtkfusionrild(&lst);
         maybe_restart_xring_cam_host(&lst);
-#if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
-        cam_prov_hook_tick(&lst);
-#endif
         maybe_restart_dijun_vpu_bridge(&lst);
         maybe_launch_gnss_runner(&lst);
         maybe_restart_sensor_bridge(&lst);
         maybe_manage_mitee_pay_adapter(&lst);
         maybe_manage_spatializer_and_ht(&lst);
+        maybe_manage_seaaudio_worker(&lst);
         maybe_manage_misa_activation(&lst);
-        ensure_dijun_socket_perms();
+        maybe_manage_ocr_activation(&lst);
+        uint64_t perm_iv = (loop_now_ms < lst.sock_perm_burst_until_ms) ? 100ULL : 1000ULL;
+        if (sidecar_periodic_sync_due(loop_now_ms, &lst.last_periodic_sock_perm_ms, perm_iv, cam_fast_trans)) {
+            ensure_dijun_socket_perms();
+        }
         int wstatus = 0;
         pid_t reaped = 0;
         while ((reaped = waitpid(-1, &wstatus, WNOHANG)) > 0) {
@@ -5729,6 +8684,11 @@ int main(int argc, char **argv) {
                 lst.suspend_stub_pid = -1;
                 lst.suspend_stub_last_exit_ms = sc_monotonic_ms();
                 (void)unlink(SIDECAR_SUSPEND_READY_FILE);
+            } else if (lst.nvram_pid > 0 && reaped == lst.nvram_pid) {
+                lst.nvram_pid = -1;
+                lst.nvram_exited = true;
+                lst.nvram_exit_rc = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+                maybe_finish_thin_modem_stage(&pctx, &lst);
             } else if (lst.rild_pid > 0 && reaped == lst.rild_pid) {
                 sc_log("M6: mtkfusionrild pid=%d exited (%s) restarts=%d/5",
                        (int)reaped, sbuf, lst.rild_restarts);
@@ -5763,6 +8723,7 @@ int main(int argc, char **argv) {
 #if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
             } else if (lst.cam_prov_armed &&
                        cam_prov_ctrl_on_child_reaped(&lst.cam_prov_ctrl, reaped, wstatus)) {
+                cam_prov_pipe_drain_all(&lst);
                 cam_prov_sock_server_flush_pending(&lst.cam_prov_srv);
                 sc_log("cam_s1: reaped camera provider managed pid=%d (%s)", (int)reaped, sbuf);
 #endif
@@ -5838,6 +8799,20 @@ int main(int argc, char **argv) {
                 if (lst.spatializer_desired && (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0)) {
                     lst.ht_daemon_restarts++;
                 }
+            } else if (lst.sea_worker_pid > 0 && reaped == lst.sea_worker_pid) {
+                sc_log("B11: dijun_seaaudio_worker pid=%d exited (%s) restarts=%d/%d",
+                       (int)reaped, sbuf, lst.sea_worker_restarts, SIDECAR_SEA_MAX_RESTARTS);
+                lst.sea_worker_pid = -1;
+                lst.sea_worker_last_exit_ms = sc_monotonic_ms();
+                (void)unlink(DIJUN_SEAAUDIO_SOCK_PATH);
+                if (lst.seaaudio_desired && (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0)) {
+                    lst.sea_worker_restarts++;
+                    uint64_t next_bo = lst.sea_worker_backoff_ms ? (lst.sea_worker_backoff_ms * 2ULL) : 200ULL;
+                    if (next_bo > 2500ULL) next_bo = 2500ULL;
+                    lst.sea_worker_backoff_ms = next_bo;
+                } else {
+                    lst.sea_worker_backoff_ms = 200ULL;
+                }
             } else if (lst.misa_worker_pid > 0 && reaped == lst.misa_worker_pid) {
                 bool clean = WIFEXITED(wstatus) && (WEXITSTATUS(wstatus) == 0);
                 sc_log("layer4: dijun_misa_probe pid=%d exited (%s) clean=%d",
@@ -5854,6 +8829,22 @@ int main(int argc, char **argv) {
                     lst.misa_backoff_until_ms = lst.misa_last_exit_ms +
                         misa_saturating_backoff_ms(lst.misa_consec_crashes);
                 }
+            } else if (lst.ocr_worker_pid > 0 && reaped == lst.ocr_worker_pid) {
+                bool clean = WIFEXITED(wstatus) && (WEXITSTATUS(wstatus) == 0);
+                sc_log("layer4: dijun_ocr_bionic_worker pid=%d exited (%s) clean=%d",
+                       (int)reaped, sbuf, clean ? 1 : 0);
+                lst.ocr_worker_pid = -1;
+                lst.ocr_last_exit_ms = sc_monotonic_ms();
+                clear_sidecar_pidfile("ocr_worker.pid");
+                if (clean) {
+                    lst.ocr_consec_crashes = 0u;
+                    lst.ocr_backoff_until_ms = 0ULL;
+                    ocr_arm_listen_epoll(&lst);
+                } else {
+                    if (lst.ocr_consec_crashes < 1000u) lst.ocr_consec_crashes++;
+                    lst.ocr_backoff_until_ms = lst.ocr_last_exit_ms +
+                        misa_saturating_backoff_ms(lst.ocr_consec_crashes);
+                }
             }
         }
     }
@@ -5861,15 +8852,23 @@ int main(int argc, char **argv) {
     if (lst.misa_worker_pid > 0) {
         (void)kill(lst.misa_worker_pid, SIGTERM);
     }
+    if (lst.ocr_worker_pid > 0) {
+        (void)kill(lst.ocr_worker_pid, SIGTERM);
+    }
     if (lst.ht_daemon_pid > 0) {
         (void)kill(lst.ht_daemon_pid, SIGTERM);
     }
     if (lst.spat_worker_pid > 0) {
         (void)kill(lst.spat_worker_pid, SIGTERM);
     }
-    if (lst.ht_daemon_pid > 0 || lst.spat_worker_pid > 0 || lst.misa_worker_pid > 0) {
+    if (lst.sea_worker_pid > 0) {
+        (void)kill(lst.sea_worker_pid, SIGTERM);
+    }
+    if (lst.ht_daemon_pid > 0 || lst.spat_worker_pid > 0 || lst.sea_worker_pid > 0 ||
+        lst.misa_worker_pid > 0 || lst.ocr_worker_pid > 0) {
         uint64_t stop_end = sc_monotonic_ms() + 300ULL;
-        while ((lst.ht_daemon_pid > 0 || lst.spat_worker_pid > 0 || lst.misa_worker_pid > 0) &&
+        while ((lst.ht_daemon_pid > 0 || lst.spat_worker_pid > 0 || lst.sea_worker_pid > 0 ||
+                lst.misa_worker_pid > 0 || lst.ocr_worker_pid > 0) &&
                sc_monotonic_ms() < stop_end) {
             int wst = 0;
             pid_t r = waitpid(-1, &wst, WNOHANG);
@@ -5883,9 +8882,15 @@ int main(int argc, char **argv) {
             } else if (r == lst.spat_worker_pid) {
                 lst.spat_worker_pid = -1;
                 (void)unlink(DIJUN_SIDECAR_SPATIALIZER_SOCK);
+            } else if (r == lst.sea_worker_pid) {
+                lst.sea_worker_pid = -1;
+                (void)unlink(DIJUN_SEAAUDIO_SOCK_PATH);
             } else if (r == lst.misa_worker_pid) {
                 lst.misa_worker_pid = -1;
                 clear_sidecar_pidfile("misa_probe.pid");
+            } else if (r == lst.ocr_worker_pid) {
+                lst.ocr_worker_pid = -1;
+                clear_sidecar_pidfile("ocr_worker.pid");
             }
         }
         if (lst.misa_worker_pid > 0) {
@@ -5894,6 +8899,12 @@ int main(int argc, char **argv) {
             lst.misa_worker_pid = -1;
             clear_sidecar_pidfile("misa_probe.pid");
         }
+        if (lst.ocr_worker_pid > 0) {
+            (void)kill(lst.ocr_worker_pid, SIGKILL);
+            (void)waitpid(lst.ocr_worker_pid, NULL, 0);
+            lst.ocr_worker_pid = -1;
+            clear_sidecar_pidfile("ocr_worker.pid");
+        }
     }
     if (lst.misa_listen_fd >= 0) {
         misa_disarm_listen_epoll(&lst);
@@ -5901,13 +8912,25 @@ int main(int argc, char **argv) {
         lst.misa_listen_fd = -1;
         (void)unlink(SIDECAR_MISA_SOCK_PATH);
     }
+    if (lst.ocr_listen_fd >= 0) {
+        ocr_disarm_listen_epoll(&lst);
+        close(lst.ocr_listen_fd);
+        lst.ocr_listen_fd = -1;
+        (void)unlink(SIDECAR_OCR_SOCK_PATH);
+    }
 
     close(ep);
     dijun_prop_close(&pctx);
+    lst.pctx = NULL;
 #if !defined(DIJUN_SIDECAR_INIT_HOST_TEST) || defined(DIJUN_CAM_PROV_HOOK_TEST)
     lst.cam_prov_srv.ep_fd = -1;
+    lst.cam_prov_ep_fd = -1;
     cam_prov_hook_shutdown(&lst);
 #endif
+    if (g_cam_prov_cgroup_dirfd >= 0) {
+        close(g_cam_prov_cgroup_dirfd);
+        g_cam_prov_cgroup_dirfd = -1;
+    }
     return 0;
 }
 #else /* DIJUN_SIDECAR_INIT_HOST_TEST */
@@ -6048,6 +9071,178 @@ int dijun_sidecar_misa_activation_e2e_for_test(const char *worker_bin,
         lst.misa_worker_pid = -1;
     }
     misa_disarm_listen_epoll(&lst);
+    close(lfd);
+    close(ep);
+    (void)unlink(sock_path);
+    if (out_spawns) *out_spawns = spawns;
+    return rc;
+}
+
+const char *dijun_sidecar_ocr_resolve_model_for_test(const char *primary,
+                                                     const char *vendor_p,
+                                                     const char *shared_p) {
+    return ocr_resolve_model_path(primary, vendor_p, shared_p);
+}
+
+bool dijun_sidecar_ocr_worker_should_arm_for_test(const char *bin_path,
+                                                  const char *api_lib_path,
+                                                  const char *model_path,
+                                                  const char *sock_dir) {
+    return ocr_worker_should_arm_paths(bin_path, api_lib_path, model_path, sock_dir);
+}
+
+int dijun_sidecar_ocr_open_listen_socket_for_test(const char *sock_path) {
+    return ocr_open_listen_socket_at(sock_path);
+}
+
+/* Wave B-13 Plan 1: Exercises real epoll socket activation + spawn_sidecar_daemon(DIJUN_OCR_LISTEN_FD)
+ * + real dijun_ocr_bionic_worker --serve --adopt-fd --idle-exit + idle exit without unlinking socket
+ * + clean reap + epoll re-arm + 2nd reconnect cycle + model-removed Fail-Closed rejection (0 spawn). */
+int dijun_sidecar_ocr_activation_e2e_for_test(const char *worker_bin,
+                                              const char *api_lib_path,
+                                              const char *model_path,
+                                              const char *cache_dir,
+                                              const char *sock_dir,
+                                              const char *sock_path,
+                                              const char *idle_ms_str,
+                                              int cycles,
+                                              int *out_spawns) {
+    if (out_spawns) *out_spawns = 0;
+    if (!worker_bin || !api_lib_path || !model_path || !cache_dir ||
+        !sock_dir || !sock_path || !idle_ms_str || cycles <= 0) {
+        return -EINVAL;
+    }
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) return -errno;
+    int lfd = ocr_open_listen_socket_at(sock_path);
+    if (lfd < 0) {
+        close(ep);
+        return lfd;
+    }
+
+    struct loop_state lst;
+    memset(&lst, 0, sizeof(lst));
+    lst.ep_fd = ep;
+    lst.ocr_armed = true;
+    lst.ocr_listen_fd = lfd;
+    lst.ocr_worker_pid = -1;
+    lst.ocr_bin_override = worker_bin;
+    lst.ocr_lib_override = api_lib_path;
+    lst.ocr_model_override = model_path;
+    lst.ocr_cache_override = cache_dir;
+    lst.ocr_idle_ms_override = idle_ms_str;
+    lst.ocr_sdir_override = sock_dir;
+    ocr_arm_listen_epoll(&lst);
+
+    int spawns = 0;
+    int rc = 0;
+    for (int c = 0; c < cycles; c++) {
+        if (lst.ocr_worker_pid > 0) { rc = -EEXIST; break; }
+        struct epoll_event evs[4];
+        if (epoll_wait(ep, evs, 4, 0) != 0) { rc = -EBUSY; break; }
+
+        int cfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (cfd < 0) { rc = -errno; break; }
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+        if (connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            rc = -errno;
+            close(cfd);
+            break;
+        }
+
+        /* Wire DIJUN_OCR_MSG_PING (32 bytes): magic=0x52434F44, version=1, msg_type=1 */
+        uint32_t ping_pkt[8];
+        memset(ping_pkt, 0, sizeof(ping_pkt));
+        ping_pkt[0] = 0x52434F44U;
+        ping_pkt[1] = (1U) | (1U << 16U);
+        if (send(cfd, ping_pkt, sizeof(ping_pkt), MSG_EOR | MSG_NOSIGNAL) != (ssize_t)sizeof(ping_pkt)) {
+            rc = -EIO;
+            close(cfd);
+            break;
+        }
+
+        int n = epoll_wait(ep, evs, 4, 1000);
+        if (n <= 0 || evs[0].data.fd != lst.ocr_listen_fd) {
+            rc = -ETIMEDOUT;
+            close(cfd);
+            break;
+        }
+        ocr_activate_worker_on_demand(&lst);
+        if (lst.ocr_worker_pid <= 1) {
+            rc = -ECHILD;
+            close(cfd);
+            break;
+        }
+        spawns++;
+
+        struct timeval tv = { 3, 0 };
+        (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        uint32_t pong_pkt[24];
+        memset(pong_pkt, 0, sizeof(pong_pkt));
+        ssize_t rn = recv(cfd, pong_pkt, sizeof(pong_pkt), 0);
+        close(cfd);
+        /* DIJUN_OCR_MSG_PONG=2, status_code=0, resp_hdr=96 bytes */
+        if (rn != (ssize_t)sizeof(pong_pkt) || pong_pkt[0] != 0x52434F44U ||
+            (pong_pkt[1] & 0xFFFFU) != 1U || ((pong_pkt[1] >> 16U) & 0xFFFFU) != 2U ||
+            (int32_t)pong_pkt[2] != 0) {
+            rc = -EPROTO;
+        }
+
+        /* Reap worker after idle_ms auto-exit and verify socket was NOT unlinked */
+        int wst = 0;
+        pid_t r = waitpid(lst.ocr_worker_pid, &wst, 0);
+        lst.ocr_worker_pid = -1;
+        clear_sidecar_pidfile("ocr_worker.pid");
+        if (r <= 0 || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+            rc = -ECHILD;
+            break;
+        }
+        struct stat sst;
+        if (lstat(sock_path, &sst) != 0 || !S_ISSOCK(sst.st_mode)) {
+            rc = -ENOENT;
+            break;
+        }
+        lst.ocr_consec_crashes = 0u;
+        lst.ocr_backoff_until_ms = 0ULL;
+        maybe_manage_ocr_activation(&lst);
+        if (!lst.ocr_ep_registered) {
+            rc = -EINVAL;
+            break;
+        }
+        if (rc != 0) break;
+    }
+
+    if (rc == 0) {
+        /* Negative check: remove model -> connect rejected Fail-Closed with ZERO worker spawn */
+        (void)unlink(model_path);
+        int cfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (cfd >= 0) {
+            struct sockaddr_un addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sun_family = AF_UNIX;
+            snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+            if (connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                struct epoll_event evs[4];
+                if (epoll_wait(ep, evs, 4, 1000) > 0) {
+                    ocr_activate_worker_on_demand(&lst);
+                }
+                if (lst.ocr_worker_pid > 0) {
+                    rc = -EPERM;
+                }
+            }
+            close(cfd);
+        }
+    }
+
+    if (lst.ocr_worker_pid > 0) {
+        (void)kill(lst.ocr_worker_pid, SIGKILL);
+        (void)waitpid(lst.ocr_worker_pid, NULL, 0);
+        lst.ocr_worker_pid = -1;
+    }
+    ocr_disarm_listen_epoll(&lst);
     close(lfd);
     close(ep);
     (void)unlink(sock_path);

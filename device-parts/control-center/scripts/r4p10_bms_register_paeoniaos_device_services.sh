@@ -1,27 +1,27 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# Zero-side-effect preserve-/data upgrade helper for UniOHOSDeviceServices.hap (R4P10-r5)
+# Zero-side-effect preserve-/data upgrade helper for PaeoniaOSDeviceServices.hap (R4P10-r5)
 #
 # Purpose:
 #   On preserve-/data upgrades from older builds carrying com.dijun.control, BMS may
 #   retain the legacy bundle registration instead of auto-scanning the renamed prebuilt
-#   /system/app/UniOHOSDeviceServices/UniOHOSDeviceServices.hap.
+#   /system/app/PaeoniaOSDeviceServices/PaeoniaOSDeviceServices.hap.
 #   This helper runs strictly on-demand in a live maintenance window (NEVER during clean
 #   wipe OOBE), unregisters legacy com.dijun.control only after verifying the new HAP
-#   exists on disk, and registers org.uniohos.device.services via standard `bm` commands.
+#   exists on disk, and registers org.paeoniaos.device.services via standard `bm` commands.
 #
 # Usage (on device as root/shell):
-#   sh r4p10_bms_register_uniohos_device_services.sh --dry-run
-#   sh r4p10_bms_register_uniohos_device_services.sh --apply
-#   sh r4p10_bms_register_uniohos_device_services.sh --verify-only
+#   sh r4p10_bms_register_paeoniaos_device_services.sh --dry-run
+#   sh r4p10_bms_register_paeoniaos_device_services.sh --apply
+#   sh r4p10_bms_register_paeoniaos_device_services.sh --verify-only
 
 set -eu
 
 MODE="dry-run"
 BM_BIN="bm"
-HAP_PATH="/system/app/UniOHOSDeviceServices/UniOHOSDeviceServices.hap"
+HAP_PATH="/system/app/PaeoniaOSDeviceServices/PaeoniaOSDeviceServices.hap"
 OLD_BUNDLE="com.dijun.control"
-NEW_BUNDLE="org.uniohos.device.services"
+NEW_BUNDLE="org.paeoniaos.device.services"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in

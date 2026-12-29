@@ -35,6 +35,7 @@ typedef uint64_t VkSemaphore;
 typedef void *(*PFN_vkVoidFunction)(void);
 
 #define VK_SUCCESS                      0
+#define VK_INCOMPLETE                   5
 #define VK_ERROR_OUT_OF_HOST_MEMORY    (-1)
 #define VK_ERROR_INITIALIZATION_FAILED (-3)
 #define VK_ERROR_DEVICE_LOST           (-4)
@@ -511,7 +512,9 @@ static void (*g_raw_DestroyDebugReportCallbackEXT)(VkInstance, uint64_t, const v
 static void *(*g_vk_test_wrap_host_hook)(void *) = NULL;
 static int g_vk_test_wrap_host_override = 0;
 
-PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
+#define DIJUN_VK_ICD_EXPORT __attribute__((visibility("default")))
+
+DIJUN_VK_ICD_EXPORT PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
 
 #ifdef DIJUN_LAZY_HYBRIS_DLOPEN
 static dijun_hybris_api_t g_vk_hybris;
@@ -520,6 +523,12 @@ static dijun_hybris_api_t g_vk_hybris;
 #define VK_HYB_ROUTER_ENGINE_NAME(a)             g_vk_hybris.router_engine_name((a))
 #define VK_HYB_ROUTER_BEGIN_MALI(a)              g_vk_hybris.router_begin_mali_init((a))
 #define VK_HYB_ROUTER_END_MALI(a, b, c)          g_vk_hybris.router_end_mali_init((a), (b), (c))
+#define VK_HYB_ANGLE_TRIAD_RESOLVE(a, b, c, d, e, f, g, h) \
+    (g_vk_hybris.angle_triad_resolve_once \
+        ? g_vk_hybris.angle_triad_resolve_once((a), (b), (c), (d), (e), (f), (g), (h)) \
+        : ((dijun_angle_open_triad((b), (c), (d), (e), (f), (g), (h)) == 0) \
+            ? DIJUN_ANGLE_TRIAD_READY \
+            : ((a) ? DIJUN_ANGLE_TRIAD_FALLBACK_MALI : DIJUN_ANGLE_TRIAD_FAIL_CLOSED)))
 #define VK_HYB_RUNTIME_ACQUIRE(a, b)             g_vk_hybris.mali_runtime_acquire((a), (b))
 #define VK_HYB_DLSYM_RAW(a, b, c)                g_vk_hybris.bionic_ns_dlsym_raw((a), (b), (c))
 #define VK_HYB_TRAMP_WRAP(a)                     (g_vk_hybris.tramp_wrap_bionic_fn ? g_vk_hybris.tramp_wrap_bionic_fn((a)) : NULL)
@@ -542,12 +551,26 @@ static const dijun_ohos_surface_ops_t *vk_hyb_get_wsi_ops(void) {
     *(void **)(&fn) = dlsym(g_vk_hybris.hdl, "dijun_ohos_wsi_get_ops");
     return fn ? fn() : NULL;
 }
+static int vk_mali_devnode_preflight(char *err_buf, size_t err_cap) {
+    if (g_vk_hybris.mali_devnode_preflight) {
+        return g_vk_hybris.mali_devnode_preflight(err_buf, err_cap);
+    }
+#if defined(__aarch64__)
+    return dijun_inline_mali_devnode_preflight(err_buf, err_cap);
+#else
+    (void)err_buf;
+    (void)err_cap;
+    return 0;
+#endif
+}
 #else
 #define VK_HYB_ROUTER_EVAL(a, b, c)              dijun_router_eval((a), (b), (c))
 #define VK_HYB_ROUTER_MARK_FB(a, b)              dijun_router_mark_fallback((a), (b))
 #define VK_HYB_ROUTER_ENGINE_NAME(a)             dijun_router_engine_name((a))
 #define VK_HYB_ROUTER_BEGIN_MALI(a)              dijun_router_begin_mali_init((a))
 #define VK_HYB_ROUTER_END_MALI(a, b, c)          dijun_router_end_mali_init((a), (b), (c))
+#define VK_HYB_ANGLE_TRIAD_RESOLVE(a, b, c, d, e, f, g, h) \
+    dijun_angle_triad_resolve_once((a), (b), (c), (d), (e), (f), (g), (h))
 #define VK_HYB_RUNTIME_ACQUIRE(a, b)             dijun_mali_runtime_acquire((a), (b))
 #define VK_HYB_DLSYM_RAW(a, b, c)                dijun_bionic_ns_dlsym_raw((a), (b), (c))
 #define VK_HYB_TRAMP_WRAP(a)                     dijun_tramp_wrap_bionic_fn((a))
@@ -566,6 +589,9 @@ static const dijun_ohos_surface_ops_t *vk_hyb_get_wsi_ops(void) {
 #define VK_HYB_SEM_EXPORT(a, b, c, d, e)         dijun_sem_ledger_export_or_synth_fd((a), (b), (c), (d), (e))
 static const dijun_ohos_surface_ops_t *vk_hyb_get_wsi_ops(void) {
     return dijun_ohos_wsi_get_ops();
+}
+static int vk_mali_devnode_preflight(char *err_buf, size_t err_cap) {
+    return dijun_mali_devnode_preflight(err_buf, err_cap);
 }
 #endif
 
@@ -715,14 +741,52 @@ static void load_fallback_vk(const char *why) {
         "vk_icdGetInstanceProcAddr",
         (const void *)vk_icdGetInstanceProcAddr);
     if (!h) {
-        VK_HYB_TRACE("VK_FB", -1, "dlopen fallback Vulkan ICD failed: %s", dlerror());
+        VK_HYB_TRACE("VK_FB", -1, "dlopen fallback Vulkan ICD unavailable");
+        return;
+    }
+    PFN_vkVoidFunction (*gipa)(VkInstance, const char *) = NULL;
+    *(void **)(&gipa) = dlsym(h, "vk_icdGetInstanceProcAddr");
+    if (!gipa) {
+        dlclose(h);
+        VK_HYB_TRACE("VK_FB", -1, "fallback Vulkan ICD missing vk_icdGetInstanceProcAddr");
         return;
     }
     g_fb_vk_hdl = h;
     g_vk_use_mali = 0;
     *(void **)(&g_fb_neg) = dlsym(h, "vk_icdNegotiateLoaderICDInterfaceVersion");
-    *(void **)(&g_fb_gipa) = dlsym(h, "vk_icdGetInstanceProcAddr");
+    g_fb_gipa = gipa;
     *(void **)(&g_fb_gppa) = dlsym(h, "vk_icdGetPhysicalDeviceProcAddr");
+}
+
+static int load_angle_vk_icd(int auto_fallback_allowed, char *reason_out, size_t reason_cap) {
+    void *vk_h = NULL;
+    void *gles_h = NULL;
+    void *egl_h = NULL;
+    /* P0-2: Share the exact process-level atomic triad latch with EGL & GLES. */
+    int st = VK_HYB_ANGLE_TRIAD_RESOLVE(auto_fallback_allowed,
+                                        "vk_icdGetInstanceProcAddr",
+                                        (const void *)vk_icdGetInstanceProcAddr,
+                                        &vk_h, &gles_h, &egl_h,
+                                        reason_out, reason_cap);
+    if (st != DIJUN_ANGLE_TRIAD_READY || !vk_h) {
+        return st;
+    }
+    PFN_vkVoidFunction (*gipa)(VkInstance, const char *) = NULL;
+    *(void **)(&gipa) = dlsym(vk_h, "vk_icdGetInstanceProcAddr");
+    if (!gipa) {
+        if (reason_out && reason_cap) {
+            snprintf(reason_out, reason_cap, "angle_vk_icd_gipa_missing");
+        }
+        return auto_fallback_allowed
+            ? DIJUN_ANGLE_TRIAD_FALLBACK_MALI
+            : DIJUN_ANGLE_TRIAD_FAIL_CLOSED;
+    }
+    g_fb_vk_hdl = vk_h;
+    g_vk_use_mali = 0;
+    *(void **)(&g_fb_neg) = dlsym(vk_h, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    g_fb_gipa = gipa;
+    *(void **)(&g_fb_gppa) = dlsym(vk_h, "vk_icdGetPhysicalDeviceProcAddr");
+    return DIJUN_ANGLE_TRIAD_READY;
 }
 
 static void init_vk_dual_once(void) {
@@ -747,6 +811,29 @@ static void init_vk_dual_once(void) {
         return;
     }
 
+    if (g_vk_dec.selected_engine == DIJUN_ENGINE_ANGLE_PANVK) {
+        char areason[64] = {0};
+        int ast = load_angle_vk_icd(g_vk_dec.auto_fallback_allowed, areason, sizeof(areason));
+        if (ast == DIJUN_ANGLE_TRIAD_READY) {
+            VK_HYB_TRACE("VK_INIT", (int32_t)DIJUN_ENGINE_ANGLE_PANVK, "angle_panvk_icd_ready");
+            return;
+        }
+        if (ast == DIJUN_ANGLE_TRIAD_FALLBACK_MALI || g_vk_dec.auto_fallback_allowed) {
+            g_vk_dec.selected_engine = DIJUN_ENGINE_MALI_HYBRIS;
+            g_vk_dec.fallback_triggered = 1;
+            g_vk_dec.auto_fallback_allowed = 0; /* single-hop angle -> mali only */
+            snprintf(g_vk_dec.reason, sizeof(g_vk_dec.reason), "fallback_mali:%s",
+                     areason[0] ? areason : "angle_vk_load_failed");
+            VK_HYB_TRACE("VK_ANGLE_FB", 0, "reason=%s action=fallback_mali",
+                         areason[0] ? areason : "angle_vk_load_failed");
+            /* Fall through directly to Mali HMI initialization below */
+        } else {
+            VK_HYB_TRACE("VK_ANGLE_FAIL", -1, "reason=%s action=fail_closed",
+                         areason[0] ? areason : "angle_vk_load_failed");
+            return;
+        }
+    }
+
     if (VK_HYB_ROUTER_BEGIN_MALI(&g_vk_dec) != 0) {
         load_fallback_vk(NULL);
         return;
@@ -755,6 +842,12 @@ static void init_vk_dual_once(void) {
     char err[256] = {};
     dijun_mali_runtime_t *rt = VK_HYB_RUNTIME_ACQUIRE(err, sizeof(err));
     if (!rt) {
+        VK_HYB_TRACE("VK_INIT", -1, "mali_runtime_acquire failed: %s",
+                     err[0] ? err : "mali_runtime_acquire_failed");
+        if (g_vk_dec.fallback_triggered) {
+            VK_HYB_TRACE("VK_ANGLE_FB", -1, "mali_fallback_acquire_failed action=fail_closed");
+            return;
+        }
         if (g_vk_dec.auto_fallback_allowed) {
             VK_HYB_ROUTER_END_MALI(&g_vk_dec, 0, err[0] ? err : "mali_runtime_acquire_failed");
             load_fallback_vk(NULL);
@@ -922,7 +1015,7 @@ static void wrapped_DestroyDebugReportCallbackEXT(VkInstance inst, uint64_t cb, 
     fn(inst, cb, safe_alloc);
 }
 
-PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
+DIJUN_VK_ICD_EXPORT PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
 
 static PFN_vkVoidFunction mali_gipa_wrapped(VkInstance inst, const char *name) {
     if (!name) return NULL;
@@ -1023,8 +1116,158 @@ typedef struct pnext_patch_ctx {
     size_t                    node_cnt;
     bionic_AHardwareBuffer_t *ahbs[MAX_PATCH_PNEXT];
     size_t                    ahb_cnt;
+    bionic_AHardwareBuffer_t *native_buf_ahb;
+    size_t                    native_buf_ahb_idx;
+    int                       has_native_buf_ahb;
     int                       translate_failed;
 } pnext_patch_ctx_t;
+
+/* =========================================================================
+ * P1-A1: Retain wrapped VkNativeBufferOHOS AHB (and its dup'd dmabuf_fd)
+ * for the full VkImage lifetime so Mali's dev->crc_cache (Transaction
+ * Elimination 16x16 CRC buffer keyed by (PLANE_FDS dmabuf_fd, offset))
+ * never aliases distinct swapchain images onto a recycled fd number.
+ * ========================================================================= */
+typedef struct vk_img_ahb_entry {
+    VkDevice                  dev;
+    VkImage                   img;
+    bionic_AHardwareBuffer_t *ahb;
+} vk_img_ahb_entry_t;
+
+static pthread_mutex_t     g_vk_img_ahb_mu  = PTHREAD_MUTEX_INITIALIZER;
+static vk_img_ahb_entry_t *g_vk_img_ahb_tbl = NULL;
+static size_t              g_vk_img_ahb_cnt = 0U;
+static size_t              g_vk_img_ahb_cap = 0U;
+
+static void vk_img_ahb_drop_ref(bionic_AHardwareBuffer_t *ahb) {
+    if (!ahb) return;
+    void (*ahb_rel)(bionic_AHardwareBuffer_t *) =
+        (void (*)(bionic_AHardwareBuffer_t *))VK_HYB_WSI_LOOKUP("AHardwareBuffer_release");
+    if (ahb_rel) ahb_rel(ahb);
+}
+
+static int vk_img_ahb_retain(VkDevice dev, VkImage img, bionic_AHardwareBuffer_t *ahb) {
+    if (!dev || !img || !ahb) return -1;
+    bionic_AHardwareBuffer_t *replaced = NULL;
+    int rc = 0;
+    pthread_mutex_lock(&g_vk_img_ahb_mu);
+    for (size_t i = 0; i < g_vk_img_ahb_cnt; ++i) {
+        if (g_vk_img_ahb_tbl[i].dev == dev && g_vk_img_ahb_tbl[i].img == img) {
+            replaced = g_vk_img_ahb_tbl[i].ahb;
+            g_vk_img_ahb_tbl[i].ahb = ahb;
+            pthread_mutex_unlock(&g_vk_img_ahb_mu);
+            if (replaced && replaced != ahb) vk_img_ahb_drop_ref(replaced);
+            return 0;
+        }
+    }
+    if (g_vk_img_ahb_cnt >= g_vk_img_ahb_cap) {
+        size_t next_cap = g_vk_img_ahb_cap ? (g_vk_img_ahb_cap * 2U) : 64U;
+        if (next_cap > 16384U) {
+            rc = -1;
+        } else {
+            vk_img_ahb_entry_t *next_tbl = (vk_img_ahb_entry_t *)realloc(
+                g_vk_img_ahb_tbl, next_cap * sizeof(*next_tbl));
+            if (!next_tbl) {
+                rc = -1;
+            } else {
+                g_vk_img_ahb_tbl = next_tbl;
+                g_vk_img_ahb_cap = next_cap;
+            }
+        }
+    }
+    if (rc == 0) {
+        g_vk_img_ahb_tbl[g_vk_img_ahb_cnt].dev = dev;
+        g_vk_img_ahb_tbl[g_vk_img_ahb_cnt].img = img;
+        g_vk_img_ahb_tbl[g_vk_img_ahb_cnt].ahb = ahb;
+        g_vk_img_ahb_cnt++;
+    }
+    pthread_mutex_unlock(&g_vk_img_ahb_mu);
+    return rc;
+}
+
+static bionic_AHardwareBuffer_t *vk_img_ahb_detach_for_image(VkDevice dev, VkImage img) {
+    if (!dev || !img) return NULL;
+    bionic_AHardwareBuffer_t *ahb = NULL;
+    pthread_mutex_lock(&g_vk_img_ahb_mu);
+    for (size_t i = 0; i < g_vk_img_ahb_cnt; ++i) {
+        if (g_vk_img_ahb_tbl[i].dev == dev && g_vk_img_ahb_tbl[i].img == img) {
+            ahb = g_vk_img_ahb_tbl[i].ahb;
+            g_vk_img_ahb_cnt--;
+            if (i < g_vk_img_ahb_cnt) {
+                g_vk_img_ahb_tbl[i] = g_vk_img_ahb_tbl[g_vk_img_ahb_cnt];
+            }
+            break;
+        }
+    }
+    if (g_vk_img_ahb_cnt == 0U && g_vk_img_ahb_tbl != NULL) {
+        free(g_vk_img_ahb_tbl);
+        g_vk_img_ahb_tbl = NULL;
+        g_vk_img_ahb_cap = 0U;
+    }
+    pthread_mutex_unlock(&g_vk_img_ahb_mu);
+    return ahb;
+}
+
+static size_t vk_img_ahb_detach_for_device(VkDevice dev,
+                                           bionic_AHardwareBuffer_t **stack_buf,
+                                           size_t stack_cap,
+                                           bionic_AHardwareBuffer_t ***out_heap) {
+    if (out_heap) *out_heap = NULL;
+    if (!dev) return 0U;
+    size_t match_cnt = 0U;
+    bionic_AHardwareBuffer_t **dst = stack_buf;
+    bionic_AHardwareBuffer_t **heap_buf = NULL;
+
+    pthread_mutex_lock(&g_vk_img_ahb_mu);
+    for (size_t i = 0; i < g_vk_img_ahb_cnt; ++i) {
+        if (g_vk_img_ahb_tbl[i].dev == dev) match_cnt++;
+    }
+    if (match_cnt == 0U) {
+        pthread_mutex_unlock(&g_vk_img_ahb_mu);
+        return 0U;
+    }
+    if (match_cnt > stack_cap) {
+        heap_buf = (bionic_AHardwareBuffer_t **)malloc(match_cnt * sizeof(*heap_buf));
+        if (heap_buf) {
+            dst = heap_buf;
+        } else {
+            /* OOM fallback: detach up to stack_cap now; post-destroy loop drains any remainder */
+            match_cnt = stack_cap;
+        }
+    }
+    size_t out_n = 0U;
+    for (size_t i = 0; i < g_vk_img_ahb_cnt && out_n < match_cnt; ) {
+        if (g_vk_img_ahb_tbl[i].dev == dev) {
+            dst[out_n++] = g_vk_img_ahb_tbl[i].ahb;
+            g_vk_img_ahb_cnt--;
+            if (i < g_vk_img_ahb_cnt) {
+                g_vk_img_ahb_tbl[i] = g_vk_img_ahb_tbl[g_vk_img_ahb_cnt];
+            }
+        } else {
+            ++i;
+        }
+    }
+    if (g_vk_img_ahb_cnt == 0U && g_vk_img_ahb_tbl != NULL) {
+        free(g_vk_img_ahb_tbl);
+        g_vk_img_ahb_tbl = NULL;
+        g_vk_img_ahb_cap = 0U;
+    }
+    pthread_mutex_unlock(&g_vk_img_ahb_mu);
+    if (out_heap) *out_heap = heap_buf;
+    return out_n;
+}
+
+static void vk_img_ahb_release_for_device(VkDevice dev) {
+    if (!dev) return;
+    bionic_AHardwareBuffer_t *stack_batch[64];
+    for (;;) {
+        size_t batch_cnt = vk_img_ahb_detach_for_device(dev, stack_batch, 64U, NULL);
+        if (batch_cnt == 0U) break;
+        for (size_t i = 0; i < batch_cnt; ++i) {
+            vk_img_ahb_drop_ref(stack_batch[i]);
+        }
+    }
+}
 
 static int pnext_node_needs_translation(const vk_const_hdr_t *n) {
     if (!n) return 0;
@@ -1245,7 +1488,15 @@ static const void *translate_pnext_ohos_to_android(const void *pnext, pnext_patc
                 ctx->translate_failed = 1;
                 VK_HYB_TRACE("VK_NB_BAD", -3, "rejecting unwrappable VkNativeBufferOHOS handle=%p", in_nb->handle);
             }
-            if (ahb && ctx->ahb_cnt < MAX_PATCH_PNEXT) ctx->ahbs[ctx->ahb_cnt++] = ahb;
+            if (ahb && ctx->ahb_cnt < MAX_PATCH_PNEXT) {
+                size_t ahb_slot = ctx->ahb_cnt++;
+                ctx->ahbs[ahb_slot] = ahb;
+                if (!ctx->has_native_buf_ahb) {
+                    ctx->native_buf_ahb = ahb;
+                    ctx->native_buf_ahb_idx = ahb_slot;
+                    ctx->has_native_buf_ahb = 1;
+                }
+            }
         } else if (cur->sType == VK_STYPE_SWAPCHAIN_IMAGE_CREATE_INFO_OHOS) {
             dst->sType = VK_STYPE_SWAPCHAIN_IMAGE_CREATE_INFO_ANDROID;
         } else if (cur->sType == VK_STYPE_PHYS_DEV_PRESENTATION_PROPS_OHOS) {
@@ -1331,6 +1582,17 @@ static const void *translate_pnext_ohos_to_android(const void *pnext, pnext_patc
 
 static VkResult wrapped_CreateInstance(const vk_inst_create_info_t *ci, const void *alloc, void **inst) {
     if (!g_mali_create_inst || !ci) return VK_ERROR_INITIALIZATION_FAILED;
+    /* Defense-in-depth Fail-Closed guard: never enter libGLES_mali.so::vkCreateInstance
+     * when /dev/mali0..9 is unavailable (prevents 0xf38a5c NULL-deref SIGSEGV). */
+    char derr[160] = {0};
+    if (vk_mali_devnode_preflight(derr, sizeof(derr)) != 0) {
+        VK_HYB_TRACE("VK_CREATE_INST", VK_ERROR_INITIALIZATION_FAILED,
+                     "Fail-Closed: %s", derr[0] ? derr : "mali_devnode_unavailable");
+        if (!g_vk_test_mock_mode && g_vk_use_mali) {
+            VK_HYB_ROUTER_END_MALI(&g_vk_dec, 0, derr[0] ? derr : "mali_devnode_unavailable");
+        }
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     vk_alloc_callbacks_t local_alloc;
     const void *safe_alloc = NULL;
     if (vk_wrap_allocator_callbacks(alloc, &local_alloc, &safe_alloc) != 0) {
@@ -1525,6 +1787,11 @@ static void wrapped_DestroyDevice(VkDevice dev, const void *alloc) {
         }
     }
     pthread_rwlock_unlock(&g_dev_rwlock);
+    bionic_AHardwareBuffer_t *stack_detached[64];
+    bionic_AHardwareBuffer_t **heap_detached = NULL;
+    size_t detached_cnt = vk_img_ahb_detach_for_device(
+        dev, stack_detached, 64U, &heap_detached);
+    bionic_AHardwareBuffer_t **detached_arr = heap_detached ? heap_detached : stack_detached;
     if (raw_destroy) {
         vk_alloc_callbacks_t local_alloc;
         const void *safe_alloc = NULL;
@@ -1533,6 +1800,11 @@ static void wrapped_DestroyDevice(VkDevice dev, const void *alloc) {
         }
         raw_destroy(dev, safe_alloc);
     }
+    for (size_t i = 0; i < detached_cnt; ++i) {
+        vk_img_ahb_drop_ref(detached_arr[i]);
+    }
+    if (heap_detached) free(heap_detached);
+    vk_img_ahb_release_for_device(dev);
 }
 
 static void wrapped_GetDeviceQueue(VkDevice dev, uint32_t qfi, uint32_t qi, VkQueue *pQueue) {
@@ -1661,19 +1933,35 @@ static VkResult wrapped_CreateImage(VkDevice dev, const vk_image_create_info_t *
     vk_image_create_info_t local_ci = *ci;
     local_ci.pNext = final_pnext;
     VkResult rc = d.CreateImage(dev, &local_ci, safe_alloc, img);
+    if (rc == VK_SUCCESS && img && *img != 0 &&
+        ctx.has_native_buf_ahb && ctx.native_buf_ahb &&
+        ctx.native_buf_ahb_idx < ctx.ahb_cnt &&
+        ctx.ahbs[ctx.native_buf_ahb_idx] == ctx.native_buf_ahb) {
+        if (vk_img_ahb_retain(dev, *img, ctx.native_buf_ahb) == 0) {
+            ctx.ahbs[ctx.native_buf_ahb_idx] = NULL;
+        }
+    }
     patch_ctx_sync_out_and_cleanup(&ctx);
     return rc;
 }
 
 static void wrapped_DestroyImage(VkDevice dev, VkImage img, const void *alloc) {
+    /* Detach BEFORE d.DestroyImage to eliminate ABA handle-reuse races: if a
+     * concurrent thread receives the recycled VkImage handle from vkCreateImage
+     * right after d.DestroyImage frees it, T1 owns its local ahb pointer (with
+     * dmabuf_fd kept open during d.DestroyImage for Mali 0xb4e75c crc_cache
+     * eviction) and drops ONLY H1's AHB after d.DestroyImage returns. */
+    bionic_AHardwareBuffer_t *ahb = vk_img_ahb_detach_for_image(dev, img);
     vk_dev_dispatch_t d;
-    if (!lookup_dev_dispatch(dev, &d) || !d.DestroyImage) return;
-    vk_alloc_callbacks_t local_alloc;
-    const void *safe_alloc = NULL;
-    if (vk_wrap_allocator_callbacks(alloc, &local_alloc, &safe_alloc) != 0) {
-        safe_alloc = NULL;
+    if (lookup_dev_dispatch(dev, &d) && d.DestroyImage) {
+        vk_alloc_callbacks_t local_alloc;
+        const void *safe_alloc = NULL;
+        if (vk_wrap_allocator_callbacks(alloc, &local_alloc, &safe_alloc) != 0) {
+            safe_alloc = NULL;
+        }
+        d.DestroyImage(dev, img, safe_alloc);
     }
-    d.DestroyImage(dev, img, safe_alloc);
+    if (ahb) vk_img_ahb_drop_ref(ahb);
 }
 
 static VkResult wrapped_AllocateMemory(VkDevice dev, const vk_mem_alloc_info_t *ai,
@@ -2654,7 +2942,7 @@ static PFN_vkVoidFunction resolve_shared_physdev_proc(VkInstance instance, const
 }
 
 /* 3 Official OHOS Vulkan ICD exports */
-VkResult vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pSupportedVersion) {
+DIJUN_VK_ICD_EXPORT VkResult vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pSupportedVersion) {
     ensure_vk_init();
     if (!g_vk_use_mali) {
         return g_fb_neg ? g_fb_neg(pSupportedVersion) : VK_ERROR_INITIALIZATION_FAILED;
@@ -2668,6 +2956,253 @@ VkResult vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pSupportedVersion) {
 static PFN_vkVoidFunction (*g_fb_raw_gdpa)(VkDevice, const char *) = NULL;
 static VkResult (*g_fb_raw_create_surf_ohos)(VkInstance, const vk_ohos_surf_ci_t *, const void *, uint64_t *) = NULL;
 static VkResult (*g_fb_raw_swapchain_usage_ohos)(VkDevice, int32_t, VkFlags, uint64_t *) = NULL;
+static VkResult (*g_fb_raw_enum_dev_ext)(VkPhysicalDevice, const char *, uint32_t *, vk_ext_prop_t *) = NULL;
+static VkResult (*g_fb_raw_create_dev)(VkPhysicalDevice, const vk_device_create_info_t *, const void *, VkDevice *) = NULL;
+static void (*g_fb_raw_get_pd_feats2)(VkPhysicalDevice, void *) = NULL;
+static void (*g_fb_raw_get_pd_feats2_khr)(VkPhysicalDevice, void *) = NULL;
+static void (*g_fb_raw_get_pd_props2)(VkPhysicalDevice, void *) = NULL;
+static void (*g_fb_raw_get_pd_props2_khr)(VkPhysicalDevice, void *) = NULL;
+
+/* Exact Vulkan 1.4 sType values & layouts for PanVK RTUv2 DENY filtering (P2-2) */
+#define DIJUN_VK_STYPE_PD_ACCEL_STRUCT_FEATURES_KHR  1000150013
+#define DIJUN_VK_STYPE_PD_ACCEL_STRUCT_PROPS_KHR     1000150014
+#define DIJUN_VK_STYPE_PD_RAY_QUERY_FEATURES_KHR     1000348013
+#define DIJUN_VK_STYPE_PD_DESC_BUF_PROPS_EXT         1000316000
+
+typedef struct dijun_vk_as_features_khr {
+    int32_t  sType;
+    void    *pNext;
+    uint32_t accelerationStructure;
+    uint32_t accelerationStructureCaptureReplay;
+    uint32_t accelerationStructureIndirectBuild;
+    uint32_t accelerationStructureHostCommands;
+    uint32_t descriptorBindingAccelerationStructureUpdateAfterBind;
+} dijun_vk_as_features_khr_t;
+
+typedef struct dijun_vk_rq_features_khr {
+    int32_t  sType;
+    void    *pNext;
+    uint32_t rayQuery;
+} dijun_vk_rq_features_khr_t;
+
+typedef struct dijun_vk_as_props_khr {
+    int32_t  sType;
+    void    *pNext;
+    uint64_t maxGeometryCount;
+    uint64_t maxInstanceCount;
+    uint64_t maxPrimitiveCount;
+    uint32_t maxPerStageDescriptorAccelerationStructures;
+    uint32_t maxPerStageDescriptorUpdateAfterBindAccelerationStructures;
+    uint32_t maxDescriptorSetAccelerationStructures;
+    uint32_t maxDescriptorSetUpdateAfterBindAccelerationStructures;
+    uint32_t minAccelerationStructureScratchOffsetAlignment;
+} dijun_vk_as_props_khr_t;
+
+typedef struct dijun_vk_desc_buf_props_ext {
+    int32_t  sType;
+    void    *pNext;
+    uint32_t combinedImageSamplerDescriptorSingleArray;
+    uint32_t bufferlessPushDescriptors;
+    uint32_t allowSamplerImageViewPostSubmitCreation;
+    uint64_t descriptorBufferOffsetAlignment;
+    uint32_t maxDescriptorBufferBindings;
+    uint32_t maxResourceDescriptorBufferBindings;
+    uint32_t maxSamplerDescriptorBufferBindings;
+    uint32_t maxEmbeddedImmutableSamplerBindings;
+    uint32_t maxEmbeddedImmutableSamplers;
+    size_t   bufferCaptureReplayDescriptorDataSize;
+    size_t   imageCaptureReplayDescriptorDataSize;
+    size_t   imageViewCaptureReplayDescriptorDataSize;
+    size_t   samplerCaptureReplayDescriptorDataSize;
+    size_t   accelerationStructureCaptureReplayDescriptorDataSize;
+    size_t   samplerDescriptorSize;
+    size_t   combinedImageSamplerDescriptorSize;
+    size_t   sampledImageDescriptorSize;
+    size_t   storageImageDescriptorSize;
+    size_t   uniformTexelBufferDescriptorSize;
+    size_t   robustUniformTexelBufferDescriptorSize;
+    size_t   storageTexelBufferDescriptorSize;
+    size_t   robustStorageTexelBufferDescriptorSize;
+    size_t   uniformBufferDescriptorSize;
+    size_t   robustUniformBufferDescriptorSize;
+    size_t   storageBufferDescriptorSize;
+    size_t   robustStorageBufferDescriptorSize;
+    size_t   inputAttachmentDescriptorSize;
+    size_t   accelerationStructureDescriptorSize;
+    uint64_t maxSamplerDescriptorBufferRange;
+    uint64_t maxResourceDescriptorBufferRange;
+    uint64_t samplerDescriptorBufferAddressSpaceSize;
+    uint64_t resourceDescriptorBufferAddressSpaceSize;
+    uint64_t descriptorBufferAddressSpaceSize;
+} dijun_vk_desc_buf_props_ext_t;
+
+static void fb_strip_rtuv2_features_pnext(void *pnext) {
+    vk_struct_hdr_t *cur = (vk_struct_hdr_t *)pnext;
+    for (int step = 0; cur && step < (int)MAX_PATCH_PNEXT; ++step) {
+        if (cur->sType == DIJUN_VK_STYPE_PD_ACCEL_STRUCT_FEATURES_KHR) {
+            dijun_vk_as_features_khr_t *f = (dijun_vk_as_features_khr_t *)cur;
+            f->accelerationStructure = 0U;
+            f->accelerationStructureCaptureReplay = 0U;
+            f->accelerationStructureIndirectBuild = 0U;
+            f->accelerationStructureHostCommands = 0U;
+            f->descriptorBindingAccelerationStructureUpdateAfterBind = 0U;
+        } else if (cur->sType == DIJUN_VK_STYPE_PD_RAY_QUERY_FEATURES_KHR) {
+            dijun_vk_rq_features_khr_t *f = (dijun_vk_rq_features_khr_t *)cur;
+            f->rayQuery = 0U;
+        }
+        cur = (vk_struct_hdr_t *)cur->pNext;
+    }
+}
+
+static void fb_strip_rtuv2_props_pnext(void *pnext) {
+    vk_struct_hdr_t *cur = (vk_struct_hdr_t *)pnext;
+    for (int step = 0; cur && step < (int)MAX_PATCH_PNEXT; ++step) {
+        if (cur->sType == DIJUN_VK_STYPE_PD_ACCEL_STRUCT_PROPS_KHR) {
+            dijun_vk_as_props_khr_t *p = (dijun_vk_as_props_khr_t *)cur;
+            p->maxGeometryCount = 0ULL;
+            p->maxInstanceCount = 0ULL;
+            p->maxPrimitiveCount = 0ULL;
+            p->maxPerStageDescriptorAccelerationStructures = 0U;
+            p->maxPerStageDescriptorUpdateAfterBindAccelerationStructures = 0U;
+            p->maxDescriptorSetAccelerationStructures = 0U;
+            p->maxDescriptorSetUpdateAfterBindAccelerationStructures = 0U;
+            p->minAccelerationStructureScratchOffsetAlignment = 0U;
+        } else if (cur->sType == DIJUN_VK_STYPE_PD_DESC_BUF_PROPS_EXT) {
+            dijun_vk_desc_buf_props_ext_t *p = (dijun_vk_desc_buf_props_ext_t *)cur;
+            p->accelerationStructureCaptureReplayDescriptorDataSize = 0U;
+            p->accelerationStructureDescriptorSize = 0U;
+        }
+        cur = (vk_struct_hdr_t *)cur->pNext;
+    }
+}
+
+static void fb_physdev_feats2_common(VkPhysicalDevice pd, void *pFeats, int prefer_khr) {
+    void (*fn_core)(VkPhysicalDevice, void *) =
+        __atomic_load_n(&g_fb_raw_get_pd_feats2, __ATOMIC_ACQUIRE);
+    void (*fn_khr)(VkPhysicalDevice, void *) =
+        __atomic_load_n(&g_fb_raw_get_pd_feats2_khr, __ATOMIC_ACQUIRE);
+    void (*fn)(VkPhysicalDevice, void *) =
+        prefer_khr ? (fn_khr ? fn_khr : fn_core) : (fn_core ? fn_core : fn_khr);
+    if (!fn || !pFeats) return;
+    fn(pd, pFeats);
+    dijun_panvk_caps_policy_t pol;
+    dijun_panvk_eval_caps_policy(&pol);
+    if (pol.rtuv2_mode == DIJUN_PANVK_RTUV2_DENY) {
+        vk_struct_hdr_t *hdr = (vk_struct_hdr_t *)pFeats;
+        fb_strip_rtuv2_features_pnext(hdr->pNext);
+    }
+}
+
+static void fb_wrapped_GetPhysicalDeviceFeatures2(VkPhysicalDevice pd, void *pFeats) {
+    fb_physdev_feats2_common(pd, pFeats, 0);
+}
+
+static void fb_wrapped_GetPhysicalDeviceFeatures2KHR(VkPhysicalDevice pd, void *pFeats) {
+    fb_physdev_feats2_common(pd, pFeats, 1);
+}
+
+static void fb_physdev_props2_common(VkPhysicalDevice pd, void *pProps, int prefer_khr) {
+    void (*fn_core)(VkPhysicalDevice, void *) =
+        __atomic_load_n(&g_fb_raw_get_pd_props2, __ATOMIC_ACQUIRE);
+    void (*fn_khr)(VkPhysicalDevice, void *) =
+        __atomic_load_n(&g_fb_raw_get_pd_props2_khr, __ATOMIC_ACQUIRE);
+    void (*fn)(VkPhysicalDevice, void *) =
+        prefer_khr ? (fn_khr ? fn_khr : fn_core) : (fn_core ? fn_core : fn_khr);
+    if (!fn || !pProps) return;
+    fn(pd, pProps);
+    dijun_panvk_caps_policy_t pol;
+    dijun_panvk_eval_caps_policy(&pol);
+    if (pol.rtuv2_mode == DIJUN_PANVK_RTUV2_DENY) {
+        vk_struct_hdr_t *hdr = (vk_struct_hdr_t *)pProps;
+        fb_strip_rtuv2_props_pnext(hdr->pNext);
+    }
+}
+
+static void fb_wrapped_GetPhysicalDeviceProperties2(VkPhysicalDevice pd, void *pProps) {
+    fb_physdev_props2_common(pd, pProps, 0);
+}
+
+static void fb_wrapped_GetPhysicalDeviceProperties2KHR(VkPhysicalDevice pd, void *pProps) {
+    fb_physdev_props2_common(pd, pProps, 1);
+}
+
+static VkResult fb_wrapped_EnumerateDeviceExtensionProperties(VkPhysicalDevice pd,
+                                                              const char *layer,
+                                                              uint32_t *count,
+                                                              vk_ext_prop_t *props) {
+    VkResult (*fn)(VkPhysicalDevice, const char *, uint32_t *, vk_ext_prop_t *) =
+        __atomic_load_n(&g_fb_raw_enum_dev_ext, __ATOMIC_ACQUIRE);
+    if (!fn || !count) return VK_ERROR_INITIALIZATION_FAILED;
+
+    dijun_panvk_caps_policy_t pol;
+    dijun_panvk_eval_caps_policy(&pol);
+    if (pol.rtuv2_mode == DIJUN_PANVK_RTUV2_PASSTHROUGH) {
+        return fn(pd, layer, count, props);
+    }
+
+    /* RTUv2 DENY mode: filter out RTUv2 extensions from real PanVK report
+     * without fabricating any extension. */
+    uint32_t raw_count = 0U;
+    VkResult rc = fn(pd, layer, &raw_count, NULL);
+    if (rc != VK_SUCCESS) return rc;
+    if (raw_count == 0U) {
+        *count = 0U;
+        return VK_SUCCESS;
+    }
+    vk_ext_prop_t *tmp = (vk_ext_prop_t *)calloc(raw_count, sizeof(vk_ext_prop_t));
+    if (!tmp) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    rc = fn(pd, layer, &raw_count, tmp);
+    if (rc != VK_SUCCESS && rc != VK_INCOMPLETE) {
+        free(tmp);
+        return rc;
+    }
+
+    uint32_t filtered_total = 0U;
+    for (uint32_t i = 0U; i < raw_count; ++i) {
+        if (!dijun_panvk_is_rtuv2_extension_name(tmp[i].extensionName)) {
+            filtered_total++;
+        }
+    }
+    if (!props) {
+        *count = filtered_total;
+        free(tmp);
+        return VK_SUCCESS;
+    }
+
+    const uint32_t cap = *count;
+    uint32_t written = 0U;
+    for (uint32_t i = 0U; i < raw_count && written < cap; ++i) {
+        if (!dijun_panvk_is_rtuv2_extension_name(tmp[i].extensionName)) {
+            props[written++] = tmp[i];
+        }
+    }
+    free(tmp);
+    *count = written;
+    return (written < filtered_total) ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VkResult fb_wrapped_CreateDevice(VkPhysicalDevice pd,
+                                        const vk_device_create_info_t *ci,
+                                        const void *alloc,
+                                        VkDevice *out_dev) {
+    VkResult (*fn)(VkPhysicalDevice, const vk_device_create_info_t *, const void *, VkDevice *) =
+        __atomic_load_n(&g_fb_raw_create_dev, __ATOMIC_ACQUIRE);
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+
+    dijun_panvk_caps_policy_t pol;
+    dijun_panvk_eval_caps_policy(&pol);
+    if (pol.rtuv2_mode == DIJUN_PANVK_RTUV2_DENY && ci && ci->ppEnabledExtensionNames) {
+        for (uint32_t i = 0U; i < ci->enabledExtensionCount; ++i) {
+            const char *en = ci->ppEnabledExtensionNames[i];
+            if (dijun_panvk_is_rtuv2_extension_name(en)) {
+                VK_HYB_TRACE("VK_FB_RTU", -1,
+                             "Fail-Closed: RTUv2 extension denied by policy: %s", en);
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+        }
+    }
+    return fn(pd, ci, alloc, out_dev);
+}
 
 static VkResult fb_wrapped_CreateSurfaceOHOS(VkInstance inst, const vk_ohos_surf_ci_t *ci,
                                              const void *alloc, uint64_t *out_surf) {
@@ -2707,6 +3242,14 @@ static PFN_vkVoidFunction fb_wrapped_GetDeviceProcAddr(VkDevice dev, const char 
     if (is_huawei_vendor_vk_name(pName)) {
         return resolve_class_a_huawei_proc(pName);
     }
+    if (dijun_panvk_is_rtuv2_proc_name(pName)) {
+        dijun_panvk_caps_policy_t pol;
+        dijun_panvk_eval_caps_policy(&pol);
+        if (pol.rtuv2_mode == DIJUN_PANVK_RTUV2_DENY) {
+            return NULL;
+        }
+        return gdpa(dev, pName);
+    }
     if (strcmp(pName, "vkGetSwapchainGrallocUsageOHOS") == 0 ||
         strcmp(pName, "vkGetSwapchainGrallocUsageOpenHarmony") == 0) {
         const char *alt = (strcmp(pName, "vkGetSwapchainGrallocUsageOHOS") == 0)
@@ -2723,7 +3266,64 @@ static PFN_vkVoidFunction fb_wrapped_GetDeviceProcAddr(VkDevice dev, const char 
     return gdpa(dev, pName);
 }
 
-PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName) {
+static PFN_vkVoidFunction fb_resolve_shared_pd_proc(
+    VkInstance instance, const char *pName,
+    PFN_vkVoidFunction (*resolver)(VkInstance, const char *)) {
+    if (!resolver || !pName) return NULL;
+    if (strcmp(pName, "vkEnumerateDeviceExtensionProperties") == 0) {
+        PFN_vkVoidFunction raw_enum = resolver(instance, pName);
+        if (!raw_enum) return NULL;
+        __atomic_store_n(
+            &g_fb_raw_enum_dev_ext,
+            (VkResult (*)(VkPhysicalDevice, const char *, uint32_t *, vk_ext_prop_t *))raw_enum,
+            __ATOMIC_RELEASE);
+        return (PFN_vkVoidFunction)fb_wrapped_EnumerateDeviceExtensionProperties;
+    }
+    if (strcmp(pName, "vkCreateDevice") == 0) {
+        PFN_vkVoidFunction raw_cd = resolver(instance, pName);
+        if (!raw_cd) return NULL;
+        __atomic_store_n(
+            &g_fb_raw_create_dev,
+            (VkResult (*)(VkPhysicalDevice, const vk_device_create_info_t *, const void *, VkDevice *))raw_cd,
+            __ATOMIC_RELEASE);
+        return (PFN_vkVoidFunction)fb_wrapped_CreateDevice;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceFeatures2") == 0) {
+        PFN_vkVoidFunction raw_f2 = resolver(instance, pName);
+        if (!raw_f2) return NULL;
+        __atomic_store_n(&g_fb_raw_get_pd_feats2,
+                         (void (*)(VkPhysicalDevice, void *))raw_f2,
+                         __ATOMIC_RELEASE);
+        return (PFN_vkVoidFunction)fb_wrapped_GetPhysicalDeviceFeatures2;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceFeatures2KHR") == 0) {
+        PFN_vkVoidFunction raw_f2k = resolver(instance, pName);
+        if (!raw_f2k) return NULL;
+        __atomic_store_n(&g_fb_raw_get_pd_feats2_khr,
+                         (void (*)(VkPhysicalDevice, void *))raw_f2k,
+                         __ATOMIC_RELEASE);
+        return (PFN_vkVoidFunction)fb_wrapped_GetPhysicalDeviceFeatures2KHR;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceProperties2") == 0) {
+        PFN_vkVoidFunction raw_p2 = resolver(instance, pName);
+        if (!raw_p2) return NULL;
+        __atomic_store_n(&g_fb_raw_get_pd_props2,
+                         (void (*)(VkPhysicalDevice, void *))raw_p2,
+                         __ATOMIC_RELEASE);
+        return (PFN_vkVoidFunction)fb_wrapped_GetPhysicalDeviceProperties2;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceProperties2KHR") == 0) {
+        PFN_vkVoidFunction raw_p2k = resolver(instance, pName);
+        if (!raw_p2k) return NULL;
+        __atomic_store_n(&g_fb_raw_get_pd_props2_khr,
+                         (void (*)(VkPhysicalDevice, void *))raw_p2k,
+                         __ATOMIC_RELEASE);
+        return (PFN_vkVoidFunction)fb_wrapped_GetPhysicalDeviceProperties2KHR;
+    }
+    return NULL;
+}
+
+DIJUN_VK_ICD_EXPORT PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName) {
     ensure_vk_init();
     if (!pName) return NULL;
     if (!g_vk_use_mali) {
@@ -2765,8 +3365,18 @@ PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pN
                              __ATOMIC_RELEASE);
             return (PFN_vkVoidFunction)fb_wrapped_GetDeviceProcAddr;
         }
+        PFN_vkVoidFunction wrapped_pd = fb_resolve_shared_pd_proc(instance, pName, g_fb_gipa);
+        if (wrapped_pd) return wrapped_pd;
         if (is_huawei_vendor_vk_name(pName)) {
             return resolve_class_a_huawei_proc(pName);
+        }
+        if (dijun_panvk_is_rtuv2_proc_name(pName)) {
+            dijun_panvk_caps_policy_t pol;
+            dijun_panvk_eval_caps_policy(&pol);
+            if (pol.rtuv2_mode == DIJUN_PANVK_RTUV2_DENY) {
+                return NULL;
+            }
+            return g_fb_gipa(instance, pName);
         }
         return g_fb_gipa(instance, pName);
     }
@@ -2867,16 +3477,32 @@ PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *pN
     return mali_gipa_wrapped(instance, pName);
 }
 
-PFN_vkVoidFunction vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *pName) {
+DIJUN_VK_ICD_EXPORT PFN_vkVoidFunction vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *pName) {
     ensure_vk_init();
+    if (!pName) return NULL;
     if (!g_vk_use_mali) {
-        return g_fb_gppa ? g_fb_gppa(instance, pName) : NULL;
+        if (!g_fb_gppa) return NULL;
+        PFN_vkVoidFunction wrapped_pd = fb_resolve_shared_pd_proc(instance, pName, g_fb_gppa);
+        if (wrapped_pd) return wrapped_pd;
+        if (is_huawei_vendor_vk_name(pName)) {
+            return resolve_class_a_huawei_proc(pName);
+        }
+        if (dijun_panvk_is_rtuv2_proc_name(pName)) {
+            dijun_panvk_caps_policy_t pol;
+            dijun_panvk_eval_caps_policy(&pol);
+            if (pol.rtuv2_mode == DIJUN_PANVK_RTUV2_DENY) {
+                return NULL;
+            }
+            return g_fb_gppa(instance, pName);
+        }
+        return g_fb_gppa(instance, pName);
     }
     PFN_vkVoidFunction pd_fn = resolve_shared_physdev_proc(instance, pName);
     if (pd_fn) return pd_fn;
     return mali_gipa_wrapped(instance, pName);
 }
 
+#if !defined(DIJUN_PRODUCTION_BUILD) && !defined(DIJUN_LAZY_HYBRIS_DLOPEN)
 /* Host unit-test hooks exercising real pNext translation & multi-VkDevice ICD tables */
 void dijun_vk_test_bind_mock_backend(
     VkResult (*mock_create_dev)(VkPhysicalDevice, const void *, const void *, VkDevice *),
@@ -2969,14 +3595,27 @@ void dijun_vk_test_bind_panvk_fallback(
     g_vk_test_mock_mode = (fb_gipa != NULL) ? 1 : 0;
     g_vk_use_mali = 0;
     g_fb_gipa = fb_gipa;
+    g_fb_gppa = NULL;
     __atomic_store_n(&g_vk_test_nw_opt_hook, nw_opt_hook, __ATOMIC_RELEASE);
     if (!fb_gipa) {
         __atomic_store_n(&g_fb_raw_gdpa, NULL, __ATOMIC_RELEASE);
         __atomic_store_n(&g_fb_raw_create_surf_ohos, NULL, __ATOMIC_RELEASE);
         __atomic_store_n(&g_fb_raw_swapchain_usage_ohos, NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fb_raw_enum_dev_ext, NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fb_raw_create_dev, NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fb_raw_get_pd_feats2, NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fb_raw_get_pd_feats2_khr, NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fb_raw_get_pd_props2, NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_fb_raw_get_pd_props2_khr, NULL, __ATOMIC_RELEASE);
     }
+}
+
+void dijun_vk_test_bind_panvk_gppa(
+    PFN_vkVoidFunction (*fb_gppa)(VkInstance, const char *)) {
+    g_fb_gppa = fb_gppa;
 }
 
 int32_t dijun_vk_test_fmt_to_ohos_hint(int32_t vk_fmt) {
     return vk_fmt_to_ohos_fmt_hint(vk_fmt);
 }
+#endif /* !DIJUN_PRODUCTION_BUILD && !DIJUN_LAZY_HYBRIS_DLOPEN */

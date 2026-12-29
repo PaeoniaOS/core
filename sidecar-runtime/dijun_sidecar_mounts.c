@@ -131,6 +131,12 @@ bool dijun_is_cam_modem_bind_candidate(const char *host_path)
     if (strcmp(base, "sr200") == 0) return true;
     if (strcmp(base, "xr_meminfo") == 0) return true;
     if (strcmp(base, "graphics/dpu_iommu") == 0) return true;
+    if (strcmp(base, "graphics/dpu_iommu_dev") == 0) return true;
+    if (strcmp(base, "graphics/gcb_wb") == 0) return true;
+    if (strcmp(base, "graphics/cmdlist") == 0) return true;
+    if (strcmp(base, "dpu_iommu_dev") == 0) return true;
+    if (strcmp(base, "gcb_wb") == 0) return true;
+    if (strcmp(base, "cmdlist") == 0) return true;
     if (has_prefix(base, "dma_heap/") && base[9] != '\0' && strchr(base + 9, '/') == NULL) {
         return true;
     }
@@ -270,8 +276,46 @@ static void apply_owner_and_mode_path(const char *path, uid_t uid, gid_t gid, mo
     }
 }
 
-static int copy_one_reg_file(const char *src, const char *dst, const struct stat *st,
-                             size_t max_file_bytes, size_t *rem_total)
+static int write_all_fd(int fd, const char *buf, size_t len)
+{
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (w == 0) {
+            return -EIO;
+        }
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static int fsync_fd_strict(int fd)
+{
+    while (fsync(fd) != 0) {
+        if (errno == EINTR) continue;
+        if (errno == EINVAL || errno == EROFS) return 0;
+        return -errno;
+    }
+    return 0;
+}
+
+static int fsync_dir_path(const char *dir_path)
+{
+    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        return -errno;
+    }
+    int rc = fsync_fd_strict(dfd);
+    close(dfd);
+    return rc;
+}
+
+static int copy_one_reg_file_ex(const char *src, const char *dst, const struct stat *st,
+                                size_t max_file_bytes, size_t *rem_total, bool do_fsync)
 {
     if (!S_ISREG(st->st_mode)) return 0;
     if (st->st_size < 0 || (size_t)st->st_size > max_file_bytes) return -EFBIG;
@@ -290,26 +334,26 @@ static int copy_one_reg_file(const char *src, const char *dst, const struct stat
     ssize_t n;
     int rc = 0;
     while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
-        size_t off = 0;
-        while (off < (size_t)n) {
-            ssize_t w = write(out_fd, buf + off, (size_t)n - off);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                rc = -errno;
-                break;
-            }
-            off += (size_t)w;
+        if ((size_t)n > *rem_total) {
+            rc = -ENOSPC;
+            break;
         }
+        rc = write_all_fd(out_fd, buf, (size_t)n);
         if (rc != 0) break;
         *rem_total -= (size_t)n;
     }
     if (n < 0 && rc == 0) rc = -errno;
+    if (rc == 0 && do_fsync) {
+        rc = fsync_fd_strict(out_fd);
+    }
     close(out_fd);
     close(in_fd);
-    if (rc == 0) {
-        apply_owner_and_mode_path(dst, st->st_uid, st->st_gid, st->st_mode, true);
+    if (rc != 0) {
+        (void)unlink(dst);
+        return rc;
     }
-    return rc;
+    apply_owner_and_mode_path(dst, st->st_uid, st->st_gid, st->st_mode, true);
+    return 0;
 }
 
 static int copy_one_symlink(const char *src, const char *dst, const struct stat *st)
@@ -317,8 +361,9 @@ static int copy_one_symlink(const char *src, const char *dst, const struct stat 
     char target[1024];
     ssize_t tlen = readlink(src, target, sizeof(target) - 1);
     if (tlen < 0) return -errno;
+    if ((size_t)tlen >= sizeof(target) - 1u) return -ENAMETOOLONG;
     target[tlen] = '\0';
-    (void)unlink(dst);
+    if (unlink(dst) != 0 && errno != ENOENT) return -errno;
     if (symlink(target, dst) != 0) return -errno;
     apply_owner_and_mode_path(dst, st->st_uid, st->st_gid, st->st_mode, false);
     return 0;
@@ -342,21 +387,51 @@ static void mounts_diag_emit(const char *msg)
     }
 }
 
-static int copy_tree_rec(const char *src_dir, const char *dst_dir, int depth,
-                         size_t max_file_bytes, size_t *rem_total)
+static const char k_persist_sfs_marker_tmp[] = ".seeded_from_ro_persist.tmp";
+static const char k_persist_sfs_in_progress[] = ".seed_in_progress";
+static const char k_persist_sfs_staging_dir[] = ".seed_staging";
+
+static bool is_persist_sfs_control_name(const char *name)
+{
+    return strcmp(name, DIJUN_SIDECAR_PERSIST_SFS_SEED_MARKER) == 0 ||
+           strcmp(name, k_persist_sfs_marker_tmp) == 0 ||
+           strcmp(name, k_persist_sfs_in_progress) == 0 ||
+           strcmp(name, k_persist_sfs_staging_dir) == 0;
+}
+
+static int copy_tree_rec_ex(const char *src_dir, const char *dst_dir, int depth,
+                            size_t max_file_bytes, size_t *rem_total,
+                            bool do_fsync, bool strict_errors)
 {
     if (depth > 24) return -ELOOP;
-    DIR *d = opendir(src_dir);
-    if (!d) return -errno;
+    int sdfd = open(src_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sdfd < 0) return -errno;
+    DIR *d = fdopendir(sdfd);
+    if (!d) {
+        int err = -errno;
+        close(sdfd);
+        return err;
+    }
 
     struct stat dir_st;
     bool have_dir_st = (lstat(src_dir, &dir_st) == 0 && S_ISDIR(dir_st.st_mode));
 
     int rc = 0;
     struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        de = readdir(d);
+        if (!de) {
+            if (errno != 0 && strict_errors && rc == 0) {
+                rc = -errno;
+            }
+            break;
+        }
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
             strcmp(de->d_name, "lost+found") == 0) {
+            continue;
+        }
+        if (strict_errors && depth == 0 && is_persist_sfs_control_name(de->d_name)) {
             continue;
         }
         char sp[1024], dp[1024];
@@ -364,21 +439,52 @@ static int copy_tree_rec(const char *src_dir, const char *dst_dir, int depth,
         int dn = snprintf(dp, sizeof(dp), "%s/%s", dst_dir, de->d_name);
         if (sn < 0 || (size_t)sn >= sizeof(sp) || dn < 0 || (size_t)dn >= sizeof(dp)) {
             rc = -ENAMETOOLONG;
+            if (strict_errors) break;
             continue;
         }
         struct stat st;
-        if (lstat(sp, &st) != 0) continue;
+        if (lstat(sp, &st) != 0) {
+            if (strict_errors) {
+                rc = -errno;
+                break;
+            }
+            continue;
+        }
         if (S_ISDIR(st.st_mode)) {
-            if (mkdir_single(dp, 0700) == 0) {
-                int sub_rc = copy_tree_rec(sp, dp, depth + 1, max_file_bytes, rem_total);
+            int mrc = mkdir_single(dp, 0700);
+            if (mrc == 0) {
+                struct stat dst_sub_st;
+                if (strict_errors) {
+                    if (lstat(dp, &dst_sub_st) != 0) {
+                        rc = -errno;
+                        break;
+                    }
+                    if (!S_ISDIR(dst_sub_st.st_mode)) {
+                        rc = S_ISLNK(dst_sub_st.st_mode) ? -ELOOP : -ENOTDIR;
+                        break;
+                    }
+                }
+                int sub_rc = copy_tree_rec_ex(sp, dp, depth + 1, max_file_bytes, rem_total,
+                                              do_fsync, strict_errors);
                 if (sub_rc != 0 && rc == 0) rc = sub_rc;
+                if (rc == 0 && do_fsync) {
+                    int frc = fsync_dir_path(dp);
+                    if (frc != 0) rc = frc;
+                }
+                if (rc != 0 && strict_errors) break;
                 apply_owner_and_mode_path(dp, st.st_uid, st.st_gid, st.st_mode, true);
+            } else if (strict_errors) {
+                rc = mrc;
+                break;
             }
         } else if (S_ISLNK(st.st_mode)) {
             int lrc = copy_one_symlink(sp, dp, &st);
-            if (lrc != 0 && rc == 0) rc = lrc;
+            if (lrc != 0) {
+                if (rc == 0) rc = lrc;
+                if (strict_errors) break;
+            }
         } else if (S_ISREG(st.st_mode)) {
-            int frc = copy_one_reg_file(sp, dp, &st, max_file_bytes, rem_total);
+            int frc = copy_one_reg_file_ex(sp, dp, &st, max_file_bytes, rem_total, do_fsync);
             if (frc == -ENOSPC) {
                 char dmsg[512];
                 (void)snprintf(dmsg, sizeof(dmsg),
@@ -401,11 +507,15 @@ static int copy_tree_rec(const char *src_dir, const char *dst_dir, int depth,
                 }
                 mounts_diag_emit(dmsg);
                 if (rc == 0) rc = frc;
+                if (strict_errors) break;
             }
         }
     }
     closedir(d);
-    if (have_dir_st && depth == 0) {
+    if (rc == 0 && do_fsync) {
+        rc = fsync_dir_path(dst_dir);
+    }
+    if (rc == 0 && have_dir_st && depth == 0 && !strict_errors) {
         apply_owner_and_mode_path(dst_dir, dir_st.st_uid, dir_st.st_gid, dir_st.st_mode, true);
     }
     return rc;
@@ -518,7 +628,7 @@ int dijun_copy_tree_bounded(const char *src_dir, const char *dst_dir,
     if (!src_dir || !dst_dir) return -EINVAL;
     size_t rem = max_total_bytes;
     (void)mkdir_single(dst_dir, 0771);
-    return copy_tree_rec(src_dir, dst_dir, 0, max_file_bytes, &rem);
+    return copy_tree_rec_ex(src_dir, dst_dir, 0, max_file_bytes, &rem, false, false);
 }
 
 int dijun_parse_proc_devices_major(const char *proc_devices_text,
@@ -1156,6 +1266,676 @@ static bool has_ctrl_char(const char *s)
         if (*p < 0x20u || *p == 0x7fu) return true;
     }
     return false;
+}
+
+static int check_seed_reg_file_state(const char *path, bool *out_present)
+{
+    *out_present = false;
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (S_ISLNK(st.st_mode)) return -ELOOP;
+        if (S_ISDIR(st.st_mode)) return -EISDIR;
+        if (!S_ISREG(st.st_mode)) return -EINVAL;
+        *out_present = true;
+        return 0;
+    }
+    if (errno == ENOENT) {
+        return 0;
+    }
+    return -errno;
+}
+
+static int check_optional_dir_state(const char *path, bool *out_present)
+{
+    *out_present = false;
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (S_ISLNK(st.st_mode)) return -ELOOP;
+        if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+        *out_present = true;
+        return 0;
+    }
+    if (errno == ENOENT) {
+        return 0;
+    }
+    return -errno;
+}
+
+static int dir_has_non_dot_entry_checked(const char *dir_path, bool *out_has_entry)
+{
+    *out_has_entry = false;
+    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return -errno;
+    DIR *d = fdopendir(dfd);
+    if (!d) {
+        int err = -errno;
+        close(dfd);
+        return err;
+    }
+    int rc = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(d);
+        if (!de) {
+            if (errno != 0) rc = -errno;
+            break;
+        }
+        if (de->d_name[0] == '.') {
+            continue;
+        }
+        *out_has_entry = true;
+        break;
+    }
+    closedir(d);
+    return rc;
+}
+
+static int remove_tree_bounded(const char *path, int depth)
+{
+    if (depth > 24) return -ELOOP;
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return (errno == ENOENT) ? 0 : -errno;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (unlink(path) != 0 && errno != ENOENT) return -errno;
+        return 0;
+    }
+    (void)chmod(path, 0700);
+    int dfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        return (errno == ENOENT) ? 0 : -errno;
+    }
+    DIR *d = fdopendir(dfd);
+    if (!d) {
+        int err = -errno;
+        close(dfd);
+        return err;
+    }
+    int rc = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(d);
+        if (!de) {
+            if (errno != 0 && rc == 0) rc = -errno;
+            break;
+        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+            continue;
+        }
+        char child[1024];
+        int cn = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+        if (cn < 0 || (size_t)cn >= sizeof(child)) {
+            rc = -ENAMETOOLONG;
+            break;
+        }
+        int crc = remove_tree_bounded(child, depth + 1);
+        if (crc != 0) {
+            rc = crc;
+            break;
+        }
+    }
+    closedir(d);
+    if (rc != 0) return rc;
+    if (rmdir(path) != 0 && errno != ENOENT) return -errno;
+    return 0;
+}
+
+/* Cleans staging residue and any half-committed entries inside back_dir while keeping
+ * .seed_in_progress intact so repeated power-loss during recovery still triggers re-seed. */
+static int purge_backing_dir_for_reseed(const char *back_dir)
+{
+    int dfd = open(back_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return -errno;
+    DIR *d = fdopendir(dfd);
+    if (!d) {
+        int err = -errno;
+        close(dfd);
+        return err;
+    }
+    int rc = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(d);
+        if (!de) {
+            if (errno != 0 && rc == 0) rc = -errno;
+            break;
+        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
+            strcmp(de->d_name, k_persist_sfs_in_progress) == 0) {
+            continue;
+        }
+        char child[1024];
+        int cn = snprintf(child, sizeof(child), "%s/%s", back_dir, de->d_name);
+        if (cn < 0 || (size_t)cn >= sizeof(child)) {
+            rc = -ENAMETOOLONG;
+            break;
+        }
+        int crc = remove_tree_bounded(child, 0);
+        if (crc != 0) {
+            rc = crc;
+            break;
+        }
+    }
+    closedir(d);
+    if (rc != 0) return rc;
+    return fsync_dir_path(back_dir);
+}
+
+static int create_seed_in_progress_sentinel(const char *back_dir, const char *in_progress_path)
+{
+    bool present = false;
+    int st_rc = check_seed_reg_file_state(in_progress_path, &present);
+    if (st_rc != 0) return st_rc;
+
+    int fd = open(in_progress_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+        int err = errno ? -errno : -EINVAL;
+        close(fd);
+        return err;
+    }
+    static const char k_body[] = "seeding=1\n";
+    int rc = write_all_fd(fd, k_body, sizeof(k_body) - 1u);
+    if (rc == 0) {
+        rc = fsync_fd_strict(fd);
+    }
+    close(fd);
+    if (rc != 0) return rc;
+    return fsync_dir_path(back_dir);
+}
+
+/* Commits verified staging tree into back_dir using file:rename (ALLOW under Enforcing=1),
+ * mkdir for subdirs (avoids dir:rename/dir:reparent DENY), and readlink+symlink+unlink for
+ * symlinks (avoids lnk_file:rename DENY), fsyncing every committed directory. */
+static int commit_staging_tree_rec(const char *src_dir, const char *dst_dir, int depth)
+{
+    if (depth > 24) return -ELOOP;
+    int sdfd = open(src_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sdfd < 0) return -errno;
+    DIR *d = fdopendir(sdfd);
+    if (!d) {
+        int err = -errno;
+        close(sdfd);
+        return err;
+    }
+    int rc = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(d);
+        if (!de) {
+            if (errno != 0 && rc == 0) rc = -errno;
+            break;
+        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+            continue;
+        }
+        char sp[1024], dp[1024];
+        int sn = snprintf(sp, sizeof(sp), "%s/%s", src_dir, de->d_name);
+        int dn = snprintf(dp, sizeof(dp), "%s/%s", dst_dir, de->d_name);
+        if (sn < 0 || (size_t)sn >= sizeof(sp) || dn < 0 || (size_t)dn >= sizeof(dp)) {
+            rc = -ENAMETOOLONG;
+            break;
+        }
+        struct stat st;
+        if (lstat(sp, &st) != 0) {
+            rc = -errno;
+            break;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            int mrc = mkdir_single(dp, 0700);
+            if (mrc != 0) {
+                rc = mrc;
+                break;
+            }
+            struct stat dst_st;
+            if (lstat(dp, &dst_st) != 0) {
+                rc = -errno;
+                break;
+            }
+            if (!S_ISDIR(dst_st.st_mode)) {
+                rc = S_ISLNK(dst_st.st_mode) ? -ELOOP : -ENOTDIR;
+                break;
+            }
+            mode_t orig_mode = st.st_mode;
+            (void)chmod(sp, (orig_mode | 0700) & 07777);
+            int sub_rc = commit_staging_tree_rec(sp, dp, depth + 1);
+            if (sub_rc != 0) {
+                rc = sub_rc;
+                break;
+            }
+            int frc = fsync_dir_path(dp);
+            if (frc != 0) {
+                rc = frc;
+                break;
+            }
+            apply_owner_and_mode_path(dp, st.st_uid, st.st_gid, orig_mode, true);
+            if (rmdir(sp) != 0 && errno != ENOENT) {
+                rc = -errno;
+                break;
+            }
+        } else if (S_ISREG(st.st_mode)) {
+            if (rename(sp, dp) != 0) {
+                rc = -errno;
+                break;
+            }
+        } else if (S_ISLNK(st.st_mode)) {
+            int lrc = copy_one_symlink(sp, dp, &st);
+            if (lrc != 0) {
+                rc = lrc;
+                break;
+            }
+            if (unlink(sp) != 0 && errno != ENOENT) {
+                rc = -errno;
+                break;
+            }
+        } else {
+            rc = -EINVAL;
+            break;
+        }
+    }
+    closedir(d);
+    if (rc != 0) return rc;
+    int frc = fsync_dir_path(dst_dir);
+    if (frc != 0) return frc;
+    return fsync_dir_path(src_dir);
+}
+
+static int write_persist_sfs_seed_marker(const char *back_dir, const char *marker_path)
+{
+    char tmp_path[568];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/%s", back_dir, k_persist_sfs_marker_tmp);
+    if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
+        return -ENAMETOOLONG;
+    }
+
+    bool tmp_exists = false;
+    int trc = check_seed_reg_file_state(tmp_path, &tmp_exists);
+    if (trc != 0) return trc;
+    if (tmp_exists) {
+        if (unlink(tmp_path) != 0 && errno != ENOENT) return -errno;
+    }
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+
+    static const char k_body[] = "seeded=1\n";
+    int wrc = write_all_fd(fd, k_body, sizeof(k_body) - 1u);
+    if (wrc == 0) {
+        wrc = fsync_fd_strict(fd);
+    }
+    close(fd);
+    if (wrc != 0) {
+        (void)unlink(tmp_path);
+        return wrc;
+    }
+
+    bool marker_exists = false;
+    int mrc = check_seed_reg_file_state(marker_path, &marker_exists);
+    if (mrc != 0) {
+        (void)unlink(tmp_path);
+        return mrc;
+    }
+    if (rename(tmp_path, marker_path) != 0) {
+        int rerr = -errno;
+        (void)unlink(tmp_path);
+        return rerr;
+    }
+    return fsync_dir_path(back_dir);
+}
+
+int dijun_setup_persist_sfs_data_rw_bind(const char *ro_persist_dir,
+                                         const char *backing_dir,
+                                         size_t max_total_bytes,
+                                         size_t max_file_bytes,
+                                         dijun_mount_fn_t mount_fn)
+{
+    if (!ro_persist_dir || ro_persist_dir[0] != '/' ||
+        !backing_dir || backing_dir[0] != '/' ||
+        max_total_bytes == 0u || max_file_bytes == 0u) {
+        return -EINVAL;
+    }
+    if (has_ctrl_char(ro_persist_dir) || root_has_dotdot_segment(ro_persist_dir) ||
+        has_ctrl_char(backing_dir) || root_has_dotdot_segment(backing_dir)) {
+        return -EINVAL;
+    }
+
+    size_t rlen = strlen(ro_persist_dir);
+    while (rlen > 1u && ro_persist_dir[rlen - 1u] == '/') rlen--;
+    size_t blen = strlen(backing_dir);
+    while (blen > 1u && backing_dir[blen - 1u] == '/') blen--;
+
+    char ro_dir[512];
+    char back_dir[512];
+    if (rlen >= sizeof(ro_dir) || blen >= sizeof(back_dir)) {
+        return -ENAMETOOLONG;
+    }
+    memcpy(ro_dir, ro_persist_dir, rlen);
+    ro_dir[rlen] = '\0';
+    memcpy(back_dir, backing_dir, blen);
+    back_dir[blen] = '\0';
+
+    struct stat ro_st;
+    if (lstat(ro_dir, &ro_st) != 0) {
+        return -errno;
+    }
+    if (!S_ISDIR(ro_st.st_mode)) {
+        return -ENOTDIR;
+    }
+
+    bool created_back_dir = false;
+    struct stat bk_st;
+    if (lstat(back_dir, &bk_st) != 0) {
+        if (errno != ENOENT) return -errno;
+        int mrc = mkdir_tree_local(back_dir, 0770);
+        if (mrc != 0) return mrc;
+        if (lstat(back_dir, &bk_st) != 0) return -errno;
+        created_back_dir = true;
+    }
+    if (!S_ISDIR(bk_st.st_mode)) {
+        return -ENOTDIR;
+    }
+    if (created_back_dir) {
+        apply_owner_and_mode_path(back_dir, 1000u, 1000u, 0770u, true);
+    }
+
+    char ro_data_dir[544];
+    char marker_path[560];
+    char in_progress_path[560];
+    char staging_dir[560];
+    int dn = snprintf(ro_data_dir, sizeof(ro_data_dir), "%s/data", ro_dir);
+    int mn = snprintf(marker_path, sizeof(marker_path), "%s/%s",
+                      back_dir, DIJUN_SIDECAR_PERSIST_SFS_SEED_MARKER);
+    int pn = snprintf(in_progress_path, sizeof(in_progress_path), "%s/%s",
+                      back_dir, k_persist_sfs_in_progress);
+    int sn = snprintf(staging_dir, sizeof(staging_dir), "%s/%s",
+                      back_dir, k_persist_sfs_staging_dir);
+    if (dn < 0 || (size_t)dn >= sizeof(ro_data_dir) ||
+        mn < 0 || (size_t)mn >= sizeof(marker_path) ||
+        pn < 0 || (size_t)pn >= sizeof(in_progress_path) ||
+        sn < 0 || (size_t)sn >= sizeof(staging_dir)) {
+        return -ENAMETOOLONG;
+    }
+
+    /* Fail-Closed marker/sentinel/staging inspection BEFORE any seed or mount mutation. */
+    bool marker_present = false;
+    int m_rc = check_seed_reg_file_state(marker_path, &marker_present);
+    if (m_rc != 0) {
+        return m_rc;
+    }
+    bool in_progress_present = false;
+    int ip_rc = check_seed_reg_file_state(in_progress_path, &in_progress_present);
+    if (ip_rc != 0) {
+        return ip_rc;
+    }
+    bool staging_present = false;
+    int stg_rc = check_optional_dir_state(staging_dir, &staging_present);
+    if (stg_rc != 0) {
+        return stg_rc;
+    }
+
+    dijun_mount_fn_t fn = mount_fn ? mount_fn : mount;
+    struct stat data_st;
+    if (lstat(ro_data_dir, &data_st) == 0) {
+        if (!S_ISDIR(data_st.st_mode)) {
+            return S_ISLNK(data_st.st_mode) ? -ELOOP : -ENOTDIR;
+        }
+        /* Crash-safe transactional seed from factory RO /mnt/vendor/persist/data -> persistent
+         * RW backing_dir. Once a regular .seeded_from_ro_persist marker exists, reboots NEVER
+         * overwrite enrolled biometric templates or mutated MiTEE SFS objects. If an earlier
+         * seed failed or lost power (.seed_in_progress or .seed_staging present without marker),
+         * purge the partial residue and re-seed completely before publishing the marker. */
+        if (marker_present) {
+            if (staging_present) {
+                int rrc = remove_tree_bounded(staging_dir, 0);
+                if (rrc != 0) return rrc;
+                int frc = fsync_dir_path(back_dir);
+                if (frc != 0) return frc;
+            }
+            if (in_progress_present) {
+                if (unlink(in_progress_path) != 0 && errno != ENOENT) return -errno;
+                int frc = fsync_dir_path(back_dir);
+                if (frc != 0) return frc;
+            }
+            apply_owner_and_mode_path(back_dir, 1000u, 1000u, 0770u, true);
+        } else {
+            bool interrupted_seed = (in_progress_present || staging_present);
+            bool has_existing = false;
+            if (!interrupted_seed) {
+                int hrc = dir_has_non_dot_entry_checked(back_dir, &has_existing);
+                if (hrc != 0) return hrc;
+            }
+            if (interrupted_seed || !has_existing) {
+                int s_rc = create_seed_in_progress_sentinel(back_dir, in_progress_path);
+                if (s_rc != 0) return s_rc;
+                if (interrupted_seed) {
+                    int prc = purge_backing_dir_for_reseed(back_dir);
+                    if (prc != 0) return prc;
+                }
+                if (mkdir(staging_dir, 0700) != 0) {
+                    return -errno;
+                }
+                struct stat stg_verify;
+                if (lstat(staging_dir, &stg_verify) != 0) {
+                    return -errno;
+                }
+                if (!S_ISDIR(stg_verify.st_mode)) {
+                    return S_ISLNK(stg_verify.st_mode) ? -ELOOP : -ENOTDIR;
+                }
+                int f_rc = fsync_dir_path(back_dir);
+                if (f_rc != 0) return f_rc;
+
+                size_t rem = max_total_bytes;
+                int crc = copy_tree_rec_ex(ro_data_dir, staging_dir, 0,
+                                           max_file_bytes, &rem, true, true);
+                if (crc != 0) {
+                    /* Remove partial staging bytes; keep .seed_in_progress so next boot
+                     * explicitly recognizes the interrupted seed and retries cleanly. */
+                    (void)remove_tree_bounded(staging_dir, 0);
+                    (void)fsync_dir_path(back_dir);
+                    return crc;
+                }
+
+                int cm_rc = commit_staging_tree_rec(staging_dir, back_dir, 0);
+                if (cm_rc != 0) {
+                    return cm_rc;
+                }
+                if (rmdir(staging_dir) != 0 && errno != ENOENT) {
+                    return -errno;
+                }
+                apply_owner_and_mode_path(back_dir, 1000u, 1000u, 0770u, true);
+                f_rc = fsync_dir_path(back_dir);
+                if (f_rc != 0) return f_rc;
+
+                int wrc = write_persist_sfs_seed_marker(back_dir, marker_path);
+                if (wrc != 0) return wrc;
+
+                if (unlink(in_progress_path) != 0 && errno != ENOENT) {
+                    return -errno;
+                }
+                f_rc = fsync_dir_path(back_dir);
+                if (f_rc != 0) return f_rc;
+            } else {
+                apply_owner_and_mode_path(back_dir, 1000u, 1000u, 0770u, true);
+                int wrc = write_persist_sfs_seed_marker(back_dir, marker_path);
+                if (wrc != 0) return wrc;
+            }
+        }
+        if (fn(back_dir, ro_data_dir, NULL, MS_BIND, NULL) != 0) {
+            return errno ? -errno : -EIO;
+        }
+        return 0;
+    }
+
+    if (errno != ENOENT) {
+        return -errno;
+    }
+
+    /* Defensive fallback: factory RO persist lacks a data/ subdir (cannot mkdir on MS_RDONLY).
+     * Move the RO persist mount to <parent>/.ro_persist, place a small 4M tmpfs at ro_dir,
+     * symlink existing RO sibling entries (audio/camera/sensors), mkdir data/, and MS_BIND
+     * persistent RW backing_dir onto <ro_dir>/data. Raw UFS persist remains 100% MS_RDONLY.
+     * Any failure after mounting tmpfs rolls back completely via umount2(MNT_DETACH) + MS_MOVE. */
+    const char *slash = strrchr(ro_dir, '/');
+    if (!slash || slash == ro_dir) {
+        return -EINVAL;
+    }
+    char parent_dir[512];
+    size_t plen = (size_t)(slash - ro_dir);
+    if (plen >= sizeof(parent_dir)) {
+        return -ENAMETOOLONG;
+    }
+    memcpy(parent_dir, ro_dir, plen);
+    parent_dir[plen] = '\0';
+
+    struct stat parent_st;
+    if (lstat(parent_dir, &parent_st) != 0) {
+        return -errno;
+    }
+    if (!S_ISDIR(parent_st.st_mode)) {
+        return S_ISLNK(parent_st.st_mode) ? -ELOOP : -ENOTDIR;
+    }
+
+    char ro_moved[544];
+    int rn = snprintf(ro_moved, sizeof(ro_moved), "%s/.ro_persist", parent_dir);
+    if (rn < 0 || (size_t)rn >= sizeof(ro_moved)) {
+        return -ENAMETOOLONG;
+    }
+
+    bool ro_moved_exists = false;
+    int rm_chk = check_optional_dir_state(ro_moved, &ro_moved_exists);
+    if (rm_chk != 0) {
+        return rm_chk;
+    }
+    bool created_ro_moved = false;
+    if (!ro_moved_exists) {
+        if (mkdir(ro_moved, 0755) == 0) {
+            created_ro_moved = true;
+        } else if (errno != EEXIST) {
+            return -errno;
+        }
+        rm_chk = check_optional_dir_state(ro_moved, &ro_moved_exists);
+        if (rm_chk != 0) {
+            return rm_chk;
+        }
+        if (!ro_moved_exists) {
+            return -ENOENT;
+        }
+    }
+
+    if (fn(ro_dir, ro_moved, NULL, MS_MOVE, NULL) != 0) {
+        int err = errno ? -errno : -EIO;
+        if (created_ro_moved) {
+            (void)rmdir(ro_moved);
+        }
+        return err;
+    }
+    if (fn("tmpfs", ro_dir, "tmpfs", MS_NOSUID | MS_NODEV, "size=4M,mode=0755") != 0) {
+        int err = errno ? -errno : -EIO;
+        if (fn(ro_moved, ro_dir, NULL, MS_MOVE, NULL) == 0 && created_ro_moved) {
+            (void)rmdir(ro_moved);
+        }
+        return err;
+    }
+
+    int fb_rc = 0;
+    DIR *d = opendir(ro_moved);
+    if (!d) {
+        fb_rc = -errno;
+        goto rollback_fallback;
+    }
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(d);
+        if (!de) {
+            if (errno != 0) {
+                fb_rc = -errno;
+            }
+            break;
+        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
+            strcmp(de->d_name, "lost+found") == 0 || strcmp(de->d_name, "data") == 0) {
+            continue;
+        }
+        char link_dst[600];
+        char rel_tgt[300];
+        int ln1 = snprintf(link_dst, sizeof(link_dst), "%s/%s", ro_dir, de->d_name);
+        int ln2 = snprintf(rel_tgt, sizeof(rel_tgt), "../.ro_persist/%s", de->d_name);
+        if (ln1 <= 0 || (size_t)ln1 >= sizeof(link_dst) ||
+            ln2 <= 0 || (size_t)ln2 >= sizeof(rel_tgt)) {
+            fb_rc = -ENAMETOOLONG;
+            break;
+        }
+        if (symlink(rel_tgt, link_dst) != 0) {
+            fb_rc = -errno;
+            break;
+        }
+    }
+    closedir(d);
+    if (fb_rc != 0) {
+        goto rollback_fallback;
+    }
+
+    int drc = mkdir_single(ro_data_dir, 0770);
+    if (drc != 0) {
+        fb_rc = drc;
+        goto rollback_fallback;
+    }
+    struct stat fb_data_st;
+    if (lstat(ro_data_dir, &fb_data_st) != 0) {
+        fb_rc = -errno;
+        goto rollback_fallback;
+    }
+    if (S_ISLNK(fb_data_st.st_mode)) {
+        fb_rc = -ELOOP;
+        goto rollback_fallback;
+    }
+    if (!S_ISDIR(fb_data_st.st_mode)) {
+        fb_rc = -ENOTDIR;
+        goto rollback_fallback;
+    }
+    apply_owner_and_mode_path(ro_data_dir, 1000u, 1000u, 0770u, true);
+
+    if (staging_present) {
+        int rrc = remove_tree_bounded(staging_dir, 0);
+        if (rrc != 0) {
+            fb_rc = rrc;
+            goto rollback_fallback;
+        }
+    }
+    if (!marker_present) {
+        int wrc = write_persist_sfs_seed_marker(back_dir, marker_path);
+        if (wrc != 0) {
+            fb_rc = wrc;
+            goto rollback_fallback;
+        }
+    }
+    if (in_progress_present) {
+        if (unlink(in_progress_path) != 0 && errno != ENOENT) {
+            fb_rc = -errno;
+            goto rollback_fallback;
+        }
+        int frc = fsync_dir_path(back_dir);
+        if (frc != 0) {
+            fb_rc = frc;
+            goto rollback_fallback;
+        }
+    }
+    apply_owner_and_mode_path(back_dir, 1000u, 1000u, 0770u, true);
+
+    if (fn(back_dir, ro_data_dir, NULL, MS_BIND, NULL) != 0) {
+        fb_rc = errno ? -errno : -EIO;
+        goto rollback_fallback;
+    }
+    return 0;
+
+rollback_fallback:
+    (void)umount2(ro_dir, MNT_DETACH);
+    if (fn(ro_moved, ro_dir, NULL, MS_MOVE, NULL) == 0 && created_ro_moved) {
+        (void)rmdir(ro_moved);
+    }
+    return fb_rc;
 }
 
 static bool symlinkat_matches_target(int dirfd, const char *name, const char *target, size_t tlen)

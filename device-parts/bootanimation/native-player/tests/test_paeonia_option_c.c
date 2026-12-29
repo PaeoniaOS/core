@@ -12,12 +12,14 @@
  *   6. paeonia_uobp: malformed UOB1 container rejection.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "paeonia_assets_data.h"
@@ -343,24 +345,121 @@ static void test_audio(const char *tmp_dir)
     CHK(paeonia_audio_start("/nonexistent_boot.wav", NULL) == NULL, "missing WAV returns NULL silently");
 }
 
+static int count_open_fds(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int cnt = 0;
+    while (readdir(d) != NULL) cnt++;
+    closedir(d);
+    return cnt;
+}
+
+static void write_uob1_1x1_header(uint8_t u[52], uint16_t max_tw, uint16_t max_th, uint32_t st_off)
+{
+    memset(u, 0, 52u);
+    memcpy(u, "UOB1", 4);
+    wr_u16_le(u + 4, 16u);  wr_u16_le(u + 6, 16u);
+    wr_u16_le(u + 8, 120u); wr_u16_le(u + 10, 0u);
+    wr_u32_le(u + 12, 1u);  wr_u32_le(u + 16, 0u);
+    wr_u16_le(u + 20, max_tw); wr_u16_le(u + 22, max_th);
+    wr_u32_le(u + 24, st_off);
+    wr_u16_le(u + 36, 1u);  wr_u16_le(u + 38, 1u);
+    wr_u32_le(u + 40, 48u); wr_u32_le(u + 44, 4u);
+    u[48] = 0xFEu; u[49] = 0x10u; u[50] = 0x20u; u[51] = 0x30u;
+}
+
+static int write_file_exact(const char *path, const void *buf, size_t len)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    int ok = 1;
+    if (len > 0u && fwrite(buf, 1u, len, fp) != len) ok = 0;
+    if (fflush(fp) != 0) ok = 0;
+    if (fclose(fp) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+static int write_sparse_uob1_exact(const char *path, const uint8_t *hdr, size_t hdr_len, uint64_t target_size)
+{
+    if (target_size == 0u || target_size < (uint64_t)hdr_len) return -1;
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    int ok = 1;
+    if (hdr_len > 0u && fwrite(hdr, 1u, hdr_len, fp) != hdr_len) ok = 0;
+    if (ok && fseeko(fp, (off_t)(target_size - 1u), SEEK_SET) != 0) ok = 0;
+    uint8_t z = 0;
+    if (ok && fwrite(&z, 1u, 1u, fp) != 1u) ok = 0;
+    if (fflush(fp) != 0) ok = 0;
+    if (fclose(fp) != 0) ok = 0;
+    if (!ok) return -1;
+    struct stat st;
+    if (stat(path, &st) != 0 || (uint64_t)st.st_size != target_size) return -1;
+    return 0;
+}
+
 static void test_uobp_malformed(const char *tmp_dir)
 {
+    int fd_base = count_open_fds();
+    CHK(fd_base >= 0, "count_open_fds baseline readable");
     char p[512];
-    snprintf(p, sizeof(p), "%s/bad.uobp", tmp_dir);
-    FILE *fp = fopen(p, "wb");
-    if (fp) {
-        const char bad[40] = "BAD!12345678901234567890123456789012345";
-        fwrite(bad, 1, sizeof(bad), fp);
-        fclose(fp);
-    }
     paeonia_uobp_pack_t pk;
-    CHK(paeonia_uobp_load(p, &pk) == -1, "reject invalid UOB1 magic");
+    struct stat st;
+    int w_ok = 0;
+
+    /* Macro bounds sanity */
+    CHK(PAEONIA_UOBP_MAX_FILE_BYTES == (256u * 1024u * 1024u), "max file bytes == 256 MiB");
+    CHK(PAEONIA_UOBP_MAX_SCRATCH_BYTES == (48u * 1024u * 1024u), "max scratch bytes == 48 MiB");
+
+    /* Non-regular files (!S_ISREG): directory and FIFO must be rejected without blocking or leaking fd */
+    CHK(paeonia_uobp_load(tmp_dir, &pk) == -1 && pk.file_buf == NULL && pk.is_mmap == 0,
+        "reject directory (!S_ISREG)");
+    snprintf(p, sizeof(p), "%s/not_regular.fifo", tmp_dir);
+    (void)unlink(p);
+    int fifo_rc = mkfifo(p, 0600);
+    CHK(fifo_rc == 0, "create FIFO fixture");
+    if (fifo_rc == 0) {
+        CHK(paeonia_uobp_load(p, &pk) == -1 && pk.file_buf == NULL && pk.is_mmap == 0,
+            "reject FIFO (!S_ISREG) without blocking");
+        (void)unlink(p);
+    }
+
+    /* Empty (0-byte) and tiny (<32-byte) files must be rejected cleanly */
+    snprintf(p, sizeof(p), "%s/empty.uobp", tmp_dir);
+    w_ok = (write_file_exact(p, NULL, 0u) == 0 && stat(p, &st) == 0 && st.st_size == 0);
+    CHK(w_ok, "write empty 0-byte fixture");
+    if (w_ok) {
+        CHK(paeonia_uobp_load(p, &pk) == -1 && pk.file_buf == NULL && pk.is_mmap == 0,
+            "reject empty 0-byte file");
+    }
+    (void)unlink(p);
+
+    snprintf(p, sizeof(p), "%s/tiny.uobp", tmp_dir);
+    {
+        const char tiny[17] = "UOB1123456789012";
+        w_ok = (write_file_exact(p, tiny, 16u) == 0 && stat(p, &st) == 0 && st.st_size == 16);
+    }
+    CHK(w_ok, "write tiny 16-byte fixture");
+    if (w_ok) {
+        CHK(paeonia_uobp_load(p, &pk) == -1 && pk.file_buf == NULL && pk.is_mmap == 0,
+            "reject tiny <32-byte file");
+    }
+    (void)unlink(p);
+
+    snprintf(p, sizeof(p), "%s/bad.uobp", tmp_dir);
+    {
+        const char bad[40] = "BAD!12345678901234567890123456789012345";
+        w_ok = (write_file_exact(p, bad, sizeof(bad)) == 0);
+    }
+    CHK(w_ok, "write bad magic fixture");
+    if (w_ok) {
+        CHK(paeonia_uobp_load(p, &pk) == -1, "reject invalid UOB1 magic");
+    }
     (void)unlink(p);
 
     /* Valid 1-frame UOB1 header with OOB boff+blen must be rejected AT LOAD TIME */
     snprintf(p, sizeof(p), "%s/bad_oob.uobp", tmp_dir);
-    fp = fopen(p, "wb");
-    if (fp) {
+    {
         uint8_t u[48];
         memset(u, 0, sizeof(u));
         memcpy(u, "UOB1", 4);
@@ -370,16 +469,73 @@ static void test_uobp_malformed(const char *tmp_dir)
         wr_u16_le(u + 20, 16u); wr_u16_le(u + 22, 16u);
         wr_u16_le(u + 36, 4u);  wr_u16_le(u + 38, 4u);
         wr_u32_le(u + 40, 0xFFFFFFF0u); wr_u32_le(u + 44, 32u);
-        fwrite(u, 1, sizeof(u), fp);
-        fclose(fp);
+        w_ok = (write_file_exact(p, u, sizeof(u)) == 0);
     }
-    CHK(paeonia_uobp_load(p, &pk) == -1, "reject OOB/overflowing frame blob offset at load time");
+    CHK(w_ok, "write OOB fixture");
+    if (w_ok) {
+        CHK(paeonia_uobp_load(p, &pk) == -1, "reject OOB/overflowing frame blob offset at load time");
+    }
+    (void)unlink(p);
+
+    /* Scratch > 48 MiB and uint64_t/uint32_t multiplication overflow dimensions must be rejected */
+    snprintf(p, sizeof(p), "%s/bad_scratch_48m.uobp", tmp_dir);
+    {
+        uint8_t u[52];
+        write_uob1_1x1_header(u, 4097u, 4096u, 0u);
+        w_ok = (write_file_exact(p, u, sizeof(u)) == 0);
+    }
+    CHK(w_ok, "write scratch >48 MiB fixture");
+    if (w_ok) {
+        CHK(paeonia_uobp_load(p, &pk) == -1, "reject scratch > 48 MiB (4097x4096)");
+    }
+    (void)unlink(p);
+
+    snprintf(p, sizeof(p), "%s/bad_scratch_u32ovf.uobp", tmp_dir);
+    {
+        uint8_t u[52];
+        write_uob1_1x1_header(u, 65535u, 65535u, 0u);
+        w_ok = (write_file_exact(p, u, sizeof(u)) == 0);
+    }
+    CHK(w_ok, "write scratch overflow fixture");
+    if (w_ok) {
+        CHK(paeonia_uobp_load(p, &pk) == -1, "reject overflowing max_tw*max_th*3 (65535x65535)");
+    }
+    (void)unlink(p);
+
+    /* Static image > 48 MiB / overflow dimensions must be rejected cleanly */
+    snprintf(p, sizeof(p), "%s/bad_static_48m.uobp", tmp_dir);
+    {
+        uint8_t u[68];
+        memset(u, 0, sizeof(u));
+        write_uob1_1x1_header(u, 16u, 16u, 52u);
+        wr_u16_le(u + 56, 4097u); wr_u16_le(u + 58, 4096u);
+        wr_u32_le(u + 60, 4u);
+        w_ok = (write_file_exact(p, u, sizeof(u)) == 0);
+    }
+    CHK(w_ok, "write static >48 MiB fixture");
+    if (w_ok) {
+        CHK(paeonia_uobp_load(p, &pk) == -1, "reject static image > 48 MiB (4097x4096)");
+    }
+    (void)unlink(p);
+
+    snprintf(p, sizeof(p), "%s/bad_static_u32ovf.uobp", tmp_dir);
+    {
+        uint8_t u[68];
+        memset(u, 0, sizeof(u));
+        write_uob1_1x1_header(u, 16u, 16u, 52u);
+        wr_u16_le(u + 56, 65535u); wr_u16_le(u + 58, 65535u);
+        wr_u32_le(u + 60, 4u);
+        w_ok = (write_file_exact(p, u, sizeof(u)) == 0);
+    }
+    CHK(w_ok, "write static overflow fixture");
+    if (w_ok) {
+        CHK(paeonia_uobp_load(p, &pk) == -1, "reject static image overflow (65535x65535)");
+    }
     (void)unlink(p);
 
     /* Truncated/corrupt first non-empty QOI payload must be rejected at load time */
     snprintf(p, sizeof(p), "%s/bad_qoi.uobp", tmp_dir);
-    fp = fopen(p, "wb");
-    if (fp) {
+    {
         uint8_t u[50];
         memset(u, 0, sizeof(u));
         memcpy(u, "UOB1", 4);
@@ -390,16 +546,17 @@ static void test_uobp_malformed(const char *tmp_dir)
         wr_u16_le(u + 36, 4u);  wr_u16_le(u + 38, 4u);
         wr_u32_le(u + 40, 48u); wr_u32_le(u + 44, 2u);
         u[48] = 0xFEu; u[49] = 0x11u; /* truncated RGB literal */
-        fwrite(u, 1, sizeof(u), fp);
-        fclose(fp);
+        w_ok = (write_file_exact(p, u, sizeof(u)) == 0);
     }
-    CHK(paeonia_uobp_load(p, &pk) == -1, "reject truncated/corrupt QOI payload at load time");
+    CHK(w_ok, "write bad QOI fixture");
+    if (w_ok) {
+        CHK(paeonia_uobp_load(p, &pk) == -1, "reject truncated/corrupt QOI payload at load time");
+    }
     (void)unlink(p);
 
     /* Odd dimensions with sdiv=2 flag must be rejected at load time */
     snprintf(p, sizeof(p), "%s/bad_sdiv.uobp", tmp_dir);
-    fp = fopen(p, "wb");
-    if (fp) {
+    {
         uint8_t u[52];
         memset(u, 0, sizeof(u));
         memcpy(u, "UOB1", 4);
@@ -409,48 +566,127 @@ static void test_uobp_malformed(const char *tmp_dir)
         wr_u16_le(u + 20, 16u); wr_u16_le(u + 22, 16u);
         wr_u16_le(u + 36, 0x8003u); wr_u16_le(u + 38, 4u); /* dw=3, sdiv=2 */
         wr_u32_le(u + 40, 48u); wr_u32_le(u + 44, 4u);
-        fwrite(u, 1, sizeof(u), fp);
-        fclose(fp);
+        w_ok = (write_file_exact(p, u, sizeof(u)) == 0);
     }
-    CHK(paeonia_uobp_load(p, &pk) == -1, "reject odd dimension with sdiv=2 at load time");
+    CHK(w_ok, "write bad sdiv=2 fixture");
+    if (w_ok) {
+        CHK(paeonia_uobp_load(p, &pk) == -1, "reject odd dimension with sdiv=2 at load time");
+    }
     (void)unlink(p);
 
-    /* Valid 1-frame UOB1 (1x1 black pixel) must load cleanly */
+    /* Valid 1-frame UOB1 (1x1 RGB pixel) must load via mmap cleanly and tolerate double-free */
     snprintf(p, sizeof(p), "%s/good_1x1.uobp", tmp_dir);
-    fp = fopen(p, "wb");
-    if (fp) {
+    {
         uint8_t u[52];
-        memset(u, 0, sizeof(u));
-        memcpy(u, "UOB1", 4);
-        wr_u16_le(u + 4, 16u);  wr_u16_le(u + 6, 16u);
-        wr_u16_le(u + 8, 120u); wr_u16_le(u + 10, 0u);
-        wr_u32_le(u + 12, 1u);  wr_u32_le(u + 16, 0u);
-        wr_u16_le(u + 20, 16u); wr_u16_le(u + 22, 16u);
-        wr_u16_le(u + 36, 1u);  wr_u16_le(u + 38, 1u);
-        wr_u32_le(u + 40, 48u); wr_u32_le(u + 44, 4u);
-        u[48] = 0xFEu; u[49] = 0x10u; u[50] = 0x20u; u[51] = 0x30u;
-        fwrite(u, 1, sizeof(u), fp);
-        fclose(fp);
+        write_uob1_1x1_header(u, 16u, 16u, 0u);
+        w_ok = (write_file_exact(p, u, sizeof(u)) == 0 && stat(p, &st) == 0 && st.st_size == 52);
     }
-    CHK(paeonia_uobp_load(p, &pk) == 0, "load valid 1x1 QOI UOB1");
+    CHK(w_ok, "write valid 1x1 UOB1 fixture");
     paeonia_uobp_frame_t fr;
     int need = 0;
-    CHK(paeonia_uobp_get_frame(&pk, 0u, &fr, &need) == 0 && need == 1, "decode valid 1x1 QOI frame");
-    paeonia_uobp_free(&pk);
+    if (w_ok) {
+        CHK(paeonia_uobp_load(p, &pk) == 0, "load valid 1x1 QOI UOB1");
+        CHK(pk.is_mmap == 1 && pk.file_buf != NULL && pk.file_len == 52u, "valid load uses mmap");
+        CHK(paeonia_uobp_get_frame(&pk, 0u, &fr, &need) == 0 && need == 1 &&
+            pk.scratch_rgb[0] == 0x10u && pk.scratch_rgb[1] == 0x20u && pk.scratch_rgb[2] == 0x30u,
+            "decode valid 1x1 QOI frame via mmap");
+        paeonia_uobp_free(&pk);
+        CHK(pk.file_buf == NULL && pk.is_mmap == 0 && pk.file_len == 0u, "free zeroes mmap pack");
+        paeonia_uobp_free(&pk);
+        paeonia_uobp_free(NULL);
+    }
     (void)unlink(p);
 
-    /* Oversized (> 128 MiB) file must be rejected cleanly via sparse seek */
-    snprintf(p, sizeof(p), "%s/too_big.uobp", tmp_dir);
-    fp = fopen(p, "wb");
-    if (fp) {
-        if (fseeko(fp, (off_t)(128u * 1024u * 1024u), SEEK_SET) == 0) {
-            uint8_t z = 0;
-            fwrite(&z, 1, 1, fp);
+    /* Legacy heap-backed pack (is_mmap == 0) must still free cleanly */
+    memset(&pk, 0, sizeof(pk));
+    pk.file_buf = (uint8_t *)malloc(16u);
+    pk.file_len = 16u;
+    pk.is_mmap  = 0;
+    CHK(pk.file_buf != NULL, "alloc heap-backed compat pack");
+    paeonia_uobp_free(&pk);
+    CHK(pk.file_buf == NULL && pk.file_len == 0u, "free heap-backed compat pack");
+
+    /* Valid 130 MiB (>128 MiB old limit, <=256 MiB new limit) sparse UOB1 must load via mmap */
+    snprintf(p, sizeof(p), "%s/ok_130m.uobp", tmp_dir);
+    {
+        const uint64_t sz_130m = 130ull * 1024ull * 1024ull;
+        uint8_t u[52];
+        write_uob1_1x1_header(u, 16u, 16u, 0u);
+        w_ok = (write_sparse_uob1_exact(p, u, sizeof(u), sz_130m) == 0);
+        CHK(w_ok, "write sparse 130 MiB UOB1 fixture with exact stat size");
+        if (w_ok) {
+            CHK(paeonia_uobp_load(p, &pk) == 0 && pk.is_mmap == 1 &&
+                pk.file_len == (size_t)sz_130m,
+                "load 130 MiB sparse UOB1 via mmap");
+            need = 0;
+            CHK(paeonia_uobp_get_frame(&pk, 0u, &fr, &need) == 0 && need == 1 &&
+                pk.scratch_rgb[0] == 0x10u, "decode 130 MiB mmap frame");
+            paeonia_uobp_free(&pk);
+            paeonia_uobp_free(&pk);
         }
-        fclose(fp);
-        CHK(paeonia_uobp_load(p, &pk) == -1, "reject UOB1 file > 128 MiB");
         (void)unlink(p);
     }
+
+    /* Oversized (> 256 MiB) valid-header sparse file must be rejected cleanly */
+    snprintf(p, sizeof(p), "%s/too_big.uobp", tmp_dir);
+    {
+        const uint64_t sz_over = 256ull * 1024ull * 1024ull + 1ull;
+        uint8_t u[52];
+        write_uob1_1x1_header(u, 16u, 16u, 0u);
+        w_ok = (write_sparse_uob1_exact(p, u, sizeof(u), sz_over) == 0);
+        CHK(w_ok, "write sparse 256 MiB + 1 UOB1 fixture with exact stat size");
+        if (w_ok) {
+            CHK(paeonia_uobp_load(p, &pk) == -1 && pk.file_buf == NULL && pk.is_mmap == 0,
+                "reject UOB1 file > 256 MiB");
+        }
+        (void)unlink(p);
+    }
+
+    /* paeonia_uobp_map_time boundary & NaN/Inf/negative/+1e-6 debounce checks */
+    paeonia_uobp_pack_t mp;
+    memset(&mp, 0, sizeof(mp));
+    mp.fps = 120u;
+    mp.total_frames = 120u;
+    mp.loop_start = 20u;
+    mp.flags = 0u;
+    int fin = -1;
+    CHK(paeonia_uobp_map_time(NULL, 1.0, &fin) == 0u && fin == 0, "map_time NULL pack");
+    CHK(paeonia_uobp_map_time(&mp, NAN, &fin) == 0u && fin == 0, "map_time non-loop NaN");
+    CHK(paeonia_uobp_map_time(&mp, INFINITY, &fin) == 119u && fin == 1, "map_time non-loop +Inf");
+    CHK(paeonia_uobp_map_time(&mp, -INFINITY, &fin) == 0u && fin == 0, "map_time non-loop -Inf");
+    CHK(paeonia_uobp_map_time(&mp, -0.5, &fin) == 0u && fin == 0, "map_time non-loop negative");
+    CHK(paeonia_uobp_map_time(&mp, -0.0, &fin) == 0u && fin == 0, "map_time non-loop -0.0");
+    CHK(paeonia_uobp_map_time(&mp, 0.0, &fin) == 0u && fin == 0, "map_time non-loop 0.0");
+    CHK(paeonia_uobp_map_time(&mp, (3.0 / 120.0) - 5e-9, &fin) == 3u && fin == 0,
+        "map_time non-loop +1e-6 debounce snaps to frame 3");
+    CHK(paeonia_uobp_map_time(&mp, 1.0, &fin) == 119u && fin == 1, "map_time non-loop exact end");
+    CHK(paeonia_uobp_map_time(&mp, (119.0 / 120.0) + (0.999999 / 120.0), &fin) == 119u && fin == 1,
+        "map_time non-loop debounce near end clamps safely");
+    CHK(paeonia_uobp_map_time(&mp, 1e20, &fin) == 119u && fin == 1, "map_time non-loop huge finite");
+
+    mp.flags = 1u;
+    CHK(paeonia_uobp_map_time(&mp, NAN, &fin) == 0u && fin == 0, "map_time loop NaN");
+    CHK(paeonia_uobp_map_time(&mp, INFINITY, &fin) == 0u && fin == 0, "map_time loop +Inf");
+    CHK(paeonia_uobp_map_time(&mp, -INFINITY, &fin) == 0u && fin == 0, "map_time loop -Inf");
+    CHK(paeonia_uobp_map_time(&mp, -1.25, &fin) == 0u && fin == 0, "map_time loop negative");
+    CHK(paeonia_uobp_map_time(&mp, (3.0 / 120.0) - 5e-9, &fin) == 3u && fin == 0,
+        "map_time loop pre-total +1e-6 debounce");
+    CHK(paeonia_uobp_map_time(&mp, 1.0 + (5.0 / 120.0) - 5e-9, &fin) == 25u && fin == 0,
+        "map_time loop wrap +1e-6 debounce");
+    {
+        uint32_t lf = paeonia_uobp_map_time(&mp, 1e20, &fin);
+        CHK(lf >= 20u && lf < 120u && fin == 0, "map_time loop huge finite stays in loop range");
+    }
+    mp.loop_start = 119u;
+    CHK(paeonia_uobp_map_time(&mp, 2.5, &fin) == 119u && fin == 0, "map_time loop span==1");
+    mp.loop_start = 200u;
+    CHK(paeonia_uobp_map_time(&mp, 2.5, &fin) == 119u && fin == 0, "map_time loop_start>=total");
+    mp.fps = 0u;
+    CHK(paeonia_uobp_map_time(&mp, 0.5, &fin) == 0u && fin == 0, "map_time fps==0");
+
+    /* Confirm zero leaked file descriptors across all UOB1 tests */
+    int fd_after = count_open_fds();
+    CHK(fd_base >= 0 && fd_after == fd_base, "zero leaked file descriptors across UOB1 load/error/free paths");
 }
 
 int main(int argc, char **argv)

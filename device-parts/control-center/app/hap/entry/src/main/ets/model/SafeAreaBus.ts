@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Plain TypeScript safe-area & host-mode bus (zero functions stored in AppStorage) */
+import { getTorchThemePalette } from "./TorchTheme";
+import type { TorchThemePalette } from "./TorchTheme";
+
 declare const px2vp: any;
 declare const LocalStorage: any;
 
@@ -10,18 +13,21 @@ let currentRightVp: number = 0;
 let currentHostEmbedded: boolean = false;
 let currentDarkMode: boolean = false;
 let activeExtSession: any = undefined;
+let appAbilityContext: any = undefined;
+let activeExtensionContext: any = undefined;
 const extSessionStack: any[] = [];
 
 const listeners: Array<(topVp: number, botVp: number, leftVp: number, rightVp: number) => void> = [];
 const hostListeners: Array<(embedded: boolean) => void> = [];
 const darkListeners: Array<(dark: boolean) => void> = [];
 
-/* Plain hex tokens are preserved in getThemePalette() for direct runtime color-mode
- * sync (and offline es2abc compilation without ets-loader $r() macro lowering).
- * Each token aligns with a verified .130 SP10 SystemResources.hap sys.color.* ID
- * (type 10001) recorded in SYS_COLOR_TOKEN_MAP inside NativeUiKit.ts. */
-export interface ThemePalette {
+/* Core HarmonyOS 7.0 native semantic palette tokens aligned with verified .130 SP10
+ * SystemResources.hap sys.color.* IDs (SYS_COLOR_TOKEN_MAP in NativeUiKit.ts).
+ * QuickTile liquid-glass tokens live separately in TorchTheme.ts and are composed
+ * cleanly in getThemePalette() so QuickTile.ts stays zero-breakage. */
+export interface CoreThemePalette {
   pageBg: string;
+  headerGlassBg: string;
   cardBg: string;
   surfaceBg: string;
   pressedBg: string;
@@ -38,6 +44,9 @@ export interface ThemePalette {
   groupHeaderText: string;
   chevronColor: string;
   accent: string;
+  accentSolidBg: string;
+  dangerSolidBg: string;
+  warningSolidBg: string;
   accentGreen: string;
   accentOrange: string;
   toggleOffBg: string;
@@ -56,12 +65,25 @@ export interface ThemePalette {
   neutralBtnBg: string;
   sysBarContent: string;
   overlayScrim: string;
-  glassCardBg: string;
-  glassTileBg: string;
-  glassTileSelectedBg: string;
-  glassBtnBg: string;
-  glassTrackBg: string;
-  glassSliderTrack: string;
+  galleryScrimBottom: string;
+  galleryChipActiveBg: string;
+  galleryChipActiveFg: string;
+  segmentTrackBg: string;
+  segmentThumbBg: string;
+  segmentActiveText: string;
+  segmentInactiveText: string;
+  toastBg: string;
+  toastFg: string;
+  toastErrorBg: string;
+  badgeInfoBg: string;
+  badgeInfoFg: string;
+  badgeSuccessBg: string;
+  badgeSuccessFg: string;
+  badgeWarnBg: string;
+  badgeWarnFg: string;
+  badgeNeutralBg: string;
+  badgeNeutralFg: string;
+  iconMonoFg: string;
   iconBlueBg: string;
   iconBlueFg: string;
   iconPurpleBg: string;
@@ -76,135 +98,162 @@ export interface ThemePalette {
   iconOrangeFg: string;
   iconRedBg: string;
   iconRedFg: string;
-  torchAccent: string;
-  torchAccentText: string;
-  coolTint: string;
-  warmTint: string;
 }
 
-const LIGHT_THEME: ThemePalette = {
+export interface ThemePalette extends CoreThemePalette, TorchThemePalette {}
+
+const LIGHT_CORE_THEME: CoreThemePalette = {
   pageBg: "#F1F3F5",            /* sys.color.background_secondary (125831062) */
+  headerGlassBg: "#B3F1F3F5",   /* 70% translucent overlay for real Stack frosted-glass blur */
   cardBg: "#FFFFFF",            /* sys.color.comp_background_list_card (125831127) */
-  surfaceBg: "#F5F7FA",         /* sys.color.comp_background_tertiary (125831008) */
-  pressedBg: "#E6EAF0",
-  pillInactiveBg: "#EFF2F6",    /* sys.color.comp_background_tertiary (125831008) */
+  surfaceBg: "#F1F3F5",         /* sys.color.comp_background_tertiary (125831008) */
+  pressedBg: "#0D000000",
+  pillInactiveBg: "#0D000000",
   pillSoftBg: "#E6F0FF",
-  bannerBg: "#EAF2FF",
-  backBtnBg: "#E4E8F0",         /* sys.color.comp_background_tertiary (125831008) */
-  divider: "#DCE0E6",           /* sys.color.comp_divider (125831013) */
-  rowDivider: "#E5E8EE",        /* sys.color.comp_divider (125831013) */
-  cardBorder: "#D8DDE6",
+  bannerBg: "#E6F0FF",
+  backBtnBg: "#FFFFFF",         /* HarmonyOS 7.0 bright white floating circular back button */
+  divider: "#0D000000",         /* 0.5vp native hairline divider */
+  rowDivider: "#0D000000",
+  cardBorder: "#0D000000",
   textPrimary: "#182431",       /* sys.color.font_primary (125830982) */
-  textSecondary: "#5A6577",     /* sys.color.font_secondary (125830983) */
-  textMuted: "#687382",         /* sys.color.font_tertiary (125830984) */
-  groupHeaderText: "#5A6577",   /* sys.color.font_secondary (125830983) */
-  chevronColor: "#8B95A5",      /* sys.color.icon_fourth (125830994) */
-  accent: "#D62846",            /* sys.color.brand (125830976) */
-  accentGreen: "#00A870",       /* sys.color.confirm (125830981) */
-  accentOrange: "#D96B16",      /* sys.color.alert (125830980) */
-  toggleOffBg: "#8B95A5",
+  textSecondary: "#99000000",   /* 60% opacity black -> WCAG >= 5.56:1 on card/page */
+  textMuted: "#99000000",
+  groupHeaderText: "#99000000",
+  chevronColor: "#4D000000",    /* sys.color.icon_fourth (125830994) */
+  accent: "#D62846",            /* sys.color.brand (125830976) -> WCAG 5.55:1 on white */
+  accentSolidBg: "#D62846",     /* Solid primary button fill: #FFFFFF on #D62846 = 5.55:1 */
+  dangerSolidBg: "#BA1A1A",     /* Solid danger button fill: #FFFFFF on #BA1A1A = 6.46:1 */
+  warningSolidBg: "#9E4D00",    /* Solid warning button fill: #FFFFFF on #9E4D00 = 5.97:1 */
+  accentGreen: "#007A50",       /* WCAG >= 5.39:1 on white */
+  accentOrange: "#9E4D00",      /* WCAG >= 5.45:1 on warn/white */
+  toggleOffBg: "#73000000",     /* 45% black -> WCAG 2.1 Non-text 3.36:1 vs #FFFFFF card & thumb */
   toggleSelected: "#D62846",    /* sys.color.comp_background_emphasize (125831009) */
   toggleSwitchPoint: "#FFFFFF",
-  sliderTrack: "#DCE2EA",
-  sliderSelected: "#D62846",    /* sys.color.comp_background_emphasize (125831009) */
+  sliderTrack: "#24000000",
+  sliderSelected: "#D62846",
   sliderBlock: "#FFFFFF",
-  disabledBg: "#E5E9F0",
-  disabledText: "#8B95A5",
-  warningText: "#B85600",       /* sys.color.alert (125830980) */
+  disabledBg: "#14000000",
+  disabledText: "#96000000",    /* WCAG >= 4.92:1 even over dangerBg + disabledBg */
+  warningText: "#9E4D00",
   warningBg: "#FFF3E0",
-  dangerText: "#D93025",        /* sys.color.warning (125830979) */
+  dangerText: "#BA1A1A",        /* WCAG >= 5.66:1 on dangerBg/white */
   dangerBg: "#FDECEC",
-  successText: "#237A3B",       /* sys.color.confirm (125830981) */
-  neutralBtnBg: "#E8ECF2",
+  successText: "#007A50",
+  neutralBtnBg: "#0D000000",
   sysBarContent: "#182431",
   overlayScrim: "#66000000",
-  glassCardBg: "#F0F5F7FA",
-  glassTileBg: "#FFFFFF",
-  glassTileSelectedBg: "#E6F0FF",
-  glassBtnBg: "#E4E8F0",
-  glassTrackBg: "#DCE2EA",
-  glassSliderTrack: "#C5CEDB",
-  iconBlueBg: "#E6F0FF",
-  iconBlueFg: "#D62846",
-  iconPurpleBg: "#F0E8FF",
-  iconPurpleFg: "#6B4EFF",
-  iconTealBg: "#E0F5F2",
-  iconTealFg: "#00897B",
-  iconGreenBg: "#E3F7ED",
-  iconGreenFg: "#00A870",
-  iconIndigoBg: "#E8ECFF",
-  iconIndigoFg: "#3D5AFE",
-  iconOrangeBg: "#FFF0E0",
-  iconOrangeFg: "#D96B16",
-  iconRedBg: "#FDECEC",
-  iconRedFg: "#D93025",
-  torchAccent: "#C97D00",
-  torchAccentText: "#FFFFFF",
-  coolTint: "#4C84F5",
-  warmTint: "#E88B2E"
+  galleryScrimBottom: "#BF000000", /* 75% black -> #FFFFFF on pure white >= 10.37:1 */
+  galleryChipActiveBg: "#FFFFFF",
+  galleryChipActiveFg: "#D62846",  /* #D62846 on #FFFFFF = 5.55:1 */
+  segmentTrackBg: "#E6E8EC",
+  segmentThumbBg: "#FFFFFF",
+  segmentActiveText: "#D62846",
+  segmentInactiveText: "#47505C",
+  toastBg: "#EB182431",         /* 92% high-contrast solid dark capsule (zero BlurStyle) */
+  toastFg: "#FFFFFF",
+  toastErrorBg: "#EBBA1A1A",
+  badgeInfoBg: "#E6F0FF",
+  badgeInfoFg: "#0948CC",
+  badgeSuccessBg: "#E4F7EE",
+  badgeSuccessFg: "#007A50",
+  badgeWarnBg: "#FFF3E0",
+  badgeWarnFg: "#9E4D00",
+  badgeNeutralBg: "#E6E8EC",
+  badgeNeutralFg: "#47505C",
+  iconMonoFg: "#47505C",
+  iconBlueBg: "#D62846",
+  iconBlueFg: "#FFFFFF",
+  iconPurpleBg: "#6B5CE7",
+  iconPurpleFg: "#FFFFFF",
+  iconTealBg: "#00A6A6",
+  iconTealFg: "#FFFFFF",
+  iconGreenBg: "#00B578",
+  iconGreenFg: "#FFFFFF",
+  iconIndigoBg: "#4E5DF5",
+  iconIndigoFg: "#FFFFFF",
+  iconOrangeBg: "#FA8C16",
+  iconOrangeFg: "#FFFFFF",
+  iconRedBg: "#E84026",
+  iconRedFg: "#FFFFFF"
 };
 
-const DARK_THEME: ThemePalette = {
+const DARK_CORE_THEME: CoreThemePalette = {
   pageBg: "#000000",            /* sys.color.background_primary dark (125831061) */
+  headerGlassBg: "#B3000000",   /* 70% translucent OLED overlay for real Stack frosted-glass blur */
   cardBg: "#1C1C1E",            /* sys.color.comp_background_list_card dark (125831127) */
-  surfaceBg: "#262629",         /* sys.color.comp_background_tertiary dark (125831008) */
-  pressedBg: "#2E2E32",
-  pillInactiveBg: "#2A2A2E",    /* sys.color.comp_background_tertiary dark (125831008) */
+  surfaceBg: "#2C2C2E",         /* sys.color.comp_background_tertiary dark (125831008) */
+  pressedBg: "#1AFFFFFF",
+  pillInactiveBg: "#2C2C2E",
   pillSoftBg: "#1E2D47",
-  bannerBg: "#18253A",
-  backBtnBg: "#2C2C2E",         /* sys.color.comp_background_tertiary dark (125831008) */
-  divider: "#303238",           /* sys.color.comp_divider dark (125831013) */
-  rowDivider: "#2E3036",        /* sys.color.comp_divider dark (125831013) */
-  cardBorder: "#3A3A3F",
-  textPrimary: "#F2F4F7",       /* sys.color.font_primary dark (125830982) */
-  textSecondary: "#A3ACB9",     /* sys.color.font_secondary dark (125830983) */
-  textMuted: "#8E96A4",         /* sys.color.font_tertiary dark (125830984) */
-  groupHeaderText: "#98A0AD",   /* sys.color.font_secondary dark (125830983) */
-  chevronColor: "#757D8A",      /* sys.color.icon_fourth dark (125830994) */
-  accent: "#317AF7",            /* sys.color.brand dark (125830976) */
-  accentGreen: "#19B37D",       /* sys.color.confirm dark (125830981) */
-  accentOrange: "#E8822E",      /* sys.color.alert dark (125830980) */
-  toggleOffBg: "#525866",
-  toggleSelected: "#317AF7",    /* sys.color.comp_background_emphasize dark (125831009) */
+  bannerBg: "#1E2D47",
+  backBtnBg: "#24FFFFFF",       /* HarmonyOS 7.0 dark floating circular back button */
+  divider: "#1AFFFFFF",
+  rowDivider: "#1AFFFFFF",
+  cardBorder: "#1AFFFFFF",
+  textPrimary: "#FFFFFF",       /* sys.color.font_primary dark (125830982) */
+  textSecondary: "#B3FFFFFF",   /* 70% white -> WCAG 8.90:1 on dark card */
+  textMuted: "#B3FFFFFF",
+  groupHeaderText: "#B3FFFFFF",
+  chevronColor: "#66FFFFFF",    /* sys.color.icon_fourth dark (125830994) */
+  accent: "#7CB3FF",            /* WCAG >= 6.41:1 on dark card/pillSoft/segmentThumb */
+  accentSolidBg: "#155EE0",     /* Solid dark primary button fill: #FFFFFF on #155EE0 = 5.66:1 */
+  dangerSolidBg: "#C62828",     /* Solid dark danger button fill: #FFFFFF on #C62828 = 5.62:1 */
+  warningSolidBg: "#B45309",    /* Solid dark warning button fill: #FFFFFF on #B45309 = 5.02:1 */
+  accentGreen: "#36D399",       /* WCAG 8.86:1 on dark card */
+  accentOrange: "#FFB74D",      /* WCAG 8.93:1 on dark warnBg */
+  toggleOffBg: "#66FFFFFF",
+  toggleSelected: "#317AF7",
   toggleSwitchPoint: "#FFFFFF",
-  sliderTrack: "#3A3E48",
-  sliderSelected: "#317AF7",    /* sys.color.comp_background_emphasize dark (125831009) */
+  sliderTrack: "#2C2C2E",
+  sliderSelected: "#317AF7",
   sliderBlock: "#FFFFFF",
-  disabledBg: "#2B2D33",
-  disabledText: "#6E7582",
-  warningText: "#F59E42",       /* sys.color.alert dark (125830980) */
-  warningBg: "#382914",
-  dangerText: "#FF6B6B",        /* sys.color.warning dark (125830979) */
-  dangerBg: "#3A1E1E",
-  successText: "#5CD679",       /* sys.color.confirm dark (125830981) */
-  neutralBtnBg: "#2E3138",
-  sysBarContent: "#F2F4F7",
-  overlayScrim: "#990B0D12",
-  glassCardBg: "#CC1E2024",
-  glassTileBg: "#262A32",
-  glassTileSelectedBg: "#343E52",
-  glassBtnBg: "#343944",
-  glassTrackBg: "#2C313B",
-  glassSliderTrack: "#404654",
-  iconBlueBg: "#1A2E4C",
-  iconBlueFg: "#5C9BFF",
-  iconPurpleBg: "#2E2048",
-  iconPurpleFg: "#A68CFF",
-  iconTealBg: "#163834",
-  iconTealFg: "#3EC9B8",
-  iconGreenBg: "#163628",
-  iconGreenFg: "#2CD196",
-  iconIndigoBg: "#1F274D",
-  iconIndigoFg: "#7C94FF",
-  iconOrangeBg: "#3D2814",
-  iconOrangeFg: "#F59A45",
-  iconRedBg: "#3D1D1D",
-  iconRedFg: "#FF6B6B",
-  torchAccent: "#FFD86B",
-  torchAccentText: "#182431",
-  coolTint: "#9CC2FF",
-  warmTint: "#FFB86C"
+  disabledBg: "#2C2C2E",
+  disabledText: "#99FFFFFF",    /* WCAG 6.85:1 on dark card */
+  warningText: "#FFB74D",
+  warningBg: "#332100",
+  dangerText: "#FF7B73",        /* WCAG 5.99:1 on dark dangerBg */
+  dangerBg: "#3D1D1D",
+  successText: "#36D399",
+  neutralBtnBg: "#2C2C2E",
+  sysBarContent: "#FFFFFF",
+  overlayScrim: "#99000000",
+  galleryScrimBottom: "#CC000000", /* 80% black -> #FFFFFF on pure white >= 12.63:1 */
+  galleryChipActiveBg: "#FFFFFF",
+  galleryChipActiveFg: "#D62846",  /* #D62846 on #FFFFFF = 5.55:1 */
+  segmentTrackBg: "#2C2C2E",
+  segmentThumbBg: "#3A3A3D",
+  segmentActiveText: "#7CB3FF",
+  segmentInactiveText: "#D1D5DB",
+  toastBg: "#F22C2C2E",         /* 95% solid dark capsule (zero BlurStyle) */
+  toastFg: "#FFFFFF",
+  toastErrorBg: "#F29F1D18",
+  badgeInfoBg: "#1E2D47",
+  badgeInfoFg: "#7CB3FF",
+  badgeSuccessBg: "#133327",
+  badgeSuccessFg: "#36D399",
+  badgeWarnBg: "#332100",
+  badgeWarnFg: "#FFB74D",
+  badgeNeutralBg: "#2C2C2E",
+  badgeNeutralFg: "#D1D5DB",
+  iconMonoFg: "#D1D5DB",
+  iconBlueBg: "#317AF7",
+  iconBlueFg: "#FFFFFF",
+  iconPurpleBg: "#7B6CF6",
+  iconPurpleFg: "#FFFFFF",
+  iconTealBg: "#00A6A6",
+  iconTealFg: "#FFFFFF",
+  iconGreenBg: "#00B578",
+  iconGreenFg: "#FFFFFF",
+  iconIndigoBg: "#4E5DF5",
+  iconIndigoFg: "#FFFFFF",
+  iconOrangeBg: "#FA8C16",
+  iconOrangeFg: "#FFFFFF",
+  iconRedBg: "#E84026",
+  iconRedFg: "#FFFFFF"
 };
+
+const LIGHT_THEME: ThemePalette = Object.assign({}, LIGHT_CORE_THEME, getTorchThemePalette(false));
+const DARK_THEME: ThemePalette = Object.assign({}, DARK_CORE_THEME, getTorchThemePalette(true));
 
 export function getThemePalette(dark: boolean): ThemePalette {
   return dark ? DARK_THEME : LIGHT_THEME;
@@ -460,6 +509,25 @@ export function applyWindowThemeColors(winOrSession: any, dark: boolean): void {
   }
 }
 
+export function applyTransparentWindowBg(session: any): void {
+  if (!session) return;
+  try {
+    if (typeof session.setWindowBackgroundColor === "function") {
+      session.setWindowBackgroundColor("#00000000");
+    }
+  } catch (_eBg) {
+  }
+  try {
+    if (typeof session.getUIExtensionWindowProxy === "function") {
+      const winProxy = session.getUIExtensionWindowProxy();
+      if (winProxy && typeof winProxy.setWindowBackgroundColor === "function") {
+        winProxy.setWindowBackgroundColor("#00000000");
+      }
+    }
+  } catch (_eWp) {
+  }
+}
+
 export function configureStandaloneWindow(
   mainWin: any,
   onFullScreenResult?: (active: boolean) => void
@@ -634,7 +702,8 @@ export function requestHostBack(sessionOverride?: any): boolean {
 /* Per-session host registry (isolated from Settings extSessionStack/hostEmbedded) so
  * QuickControlTileExtAbility / PowerDialogExtAbility NEVER send {action:"pop"} to a
  * background SettingsMenuExtAbility / TouchAssistExtAbility session. */
-export const HOST_SESSION_TOKEN_KEY: string = "uniohosHostSessionToken";
+export const HOST_SESSION_TOKEN_KEY: string = "paeoniaosHostSessionToken";
+export const HOST_FLOATING_TILE_KEY: string = "paeoniaosFloatingTileHost";
 
 export type HostSessionKind = "settings" | "panel";
 
@@ -689,15 +758,113 @@ function removePendingHostToken(page: string, token: string): void {
   }
 }
 
-export function createHostSessionLocalStorage(token: string): any {
+export function createHostSessionLocalStorage(
+  token: string,
+  extraData?: Record<string, string>
+): any {
   if (!token || typeof LocalStorage !== "function") return undefined;
   try {
     const initData: Record<string, string> = {};
     initData[HOST_SESSION_TOKEN_KEY] = token;
+    if (extraData && typeof extraData === "object") {
+      const keys = Object.keys(extraData);
+      for (let i = 0; i < keys.length; ++i) {
+        const k = keys[i];
+        initData[k] = extraData[k];
+      }
+    }
     return new LocalStorage(initData);
   } catch (_e) {
     return undefined;
   }
+}
+
+function readFloatingFlagFromStorage(storage: any): boolean {
+  try {
+    if (storage && typeof storage.get === "function") {
+      return String(storage.get(HOST_FLOATING_TILE_KEY) || "") === "1";
+    }
+  } catch (_e) {
+  }
+  return false;
+}
+
+export function setAppAbilityContext(ctx: any): void {
+  appAbilityContext = (ctx !== undefined && ctx !== null) ? ctx : undefined;
+}
+
+export function setActiveExtensionContext(ctx: any): void {
+  activeExtensionContext = (ctx !== undefined && ctx !== null) ? ctx : undefined;
+}
+
+export function clearActiveExtensionContext(ctx?: any): void {
+  if (ctx === undefined || ctx === null || activeExtensionContext === ctx) {
+    activeExtensionContext = undefined;
+  }
+}
+
+export function getActiveAbilityContext(view?: any): any {
+  const fromSession = getHostContextForSession("", view);
+  if (fromSession !== undefined && fromSession !== null) {
+    return fromSession;
+  }
+  if (activeExtensionContext !== undefined && activeExtensionContext !== null) {
+    return activeExtensionContext;
+  }
+  return appAbilityContext;
+}
+
+export function getHostContextForSession(boundToken: string = "", view?: any): any {
+  const tok = typeof boundToken === "string" ? boundToken.trim() : "";
+  if (tok.length > 0) {
+    const rec = hostSessionByToken.get(tok);
+    if (rec && rec.context !== undefined && rec.context !== null) {
+      return rec.context;
+    }
+  }
+  const fromView = readHostContextFromView(view);
+  if (fromView !== undefined && fromView !== null) {
+    return fromView;
+  }
+  return appAbilityContext;
+}
+
+export function isFloatingTileSession(
+  boundToken: string = "",
+  view?: any,
+  explicitStorage?: any
+): boolean {
+  if (readFloatingFlagFromStorage(explicitStorage)) {
+    return true;
+  }
+  if (view && typeof view === "object" && readFloatingFlagFromStorage(view.localStorage_)) {
+    return true;
+  }
+  try {
+    if (view && typeof view.getUIContext === "function") {
+      const uiCtx = view.getUIContext();
+      if (uiCtx && typeof uiCtx.getSharedLocalStorage === "function" &&
+          readFloatingFlagFromStorage(uiCtx.getSharedLocalStorage())) {
+        return true;
+      }
+    }
+  } catch (_e) {
+  }
+  if (readFloatingFlagFromStorage(readSharedHostLocalStorage())) {
+    return true;
+  }
+  const tok = typeof boundToken === "string" ? boundToken.trim() : "";
+  if (tok.length > 0) {
+    const rec = hostSessionByToken.get(tok);
+    if (rec && rec.abilityName === "QuickControlTileExtAbility") {
+      return true;
+    }
+  }
+  const hostCtx = readHostContextFromView(view);
+  const extName = (hostCtx && hostCtx.extensionAbilityInfo && typeof hostCtx.extensionAbilityInfo.name === "string")
+    ? hostCtx.extensionAbilityInfo.name
+    : "";
+  return extName === "QuickControlTileExtAbility";
 }
 
 export function readSharedHostLocalStorage(): any {
@@ -930,6 +1097,16 @@ function dismissContextOrOwnSendData(rec: HostSessionRecord): boolean {
 function dismissPanelRecord(rec: HostSessionRecord): boolean {
   if (!isHostSessionActive(rec)) {
     return false;
+  }
+  if (rec.abilityName === "QuickControlTileExtAbility") {
+    /* SceneBoard SubPageLayout ignores onTerminated and closes only on { method: "hideSubPage" }. */
+    try {
+      if (rec.session && typeof rec.session.sendData === "function") {
+        rec.session.sendData({ method: "hideSubPage" });
+        return true;
+      }
+    } catch (_e) {
+    }
   }
   try {
     if (rec.session && typeof rec.session.terminateSelf === "function") {

@@ -2,23 +2,35 @@
   "string": [
     {
       "name": "app_name",
-      "value": "Device Services"
+      "value": "PaeoniaOS Device Services"
     },
     {
       "name": "module_desc",
-      "value": "Embedded device enhancement services for Settings, advanced power proxy, 256-level torch dimmer, game bridge, and dual-stack privacy purify"
+      "value": "Embedded PaeoniaOS device enhancement services for Settings, advanced power proxy, 256-level torch dimmer, game bridge, and dual-stack privacy purify"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "Device Services Settings Sections"
+      "value": "PaeoniaOS Device Services Settings Sections"
     },
     {
       "name": "EntryAbility_label",
-      "value": "Device Services"
+      "value": "PaeoniaOS Device Services"
     },
     {
       "name": "SearchPathSystem_label",
-      "value": "System"
+      "value": "System & updates"
+    },
+    {
+      "name": "SearchPathDisplay_label",
+      "value": "Display & brightness"
+    },
+    {
+      "name": "SearchPathBattery_label",
+      "value": "Battery"
+    },
+    {
+      "name": "SearchPathAppService_label",
+      "value": "Apps & services"
     },
     {
       "name": "SearchPathAccessibility_label",
@@ -38,7 +50,15 @@
     },
     {
       "name": "SectionSystemTools_summary",
-      "value": "Advanced power menu toggle, sanitized diagnostic logs, and game bridge telemetry"
+      "value": "Advanced power menu and local sanitized diagnostic logs"
+    },
+    {
+      "name": "SectionDisplayColor_label",
+      "value": "Xiaomi Multi-Panel Color"
+    },
+    {
+      "name": "SectionDisplayColor_summary",
+      "value": "Xiaomi CIE 2015 multi-panel color calibration, DC dimming, uniformity, and eye-care"
     },
     {
       "name": "SectionBattery_label",
@@ -46,7 +66,7 @@
     },
     {
       "name": "SectionBattery_summary",
-      "value": "Charge limit, bypass charging, wattage cap, and 10W reverse wireless charging"
+      "value": "Charge limit, fast charge cap, and bypass power"
     },
     {
       "name": "SectionAudioHaptics_label",
@@ -62,7 +82,7 @@
     },
     {
       "name": "SectionTouchAssist_summary",
-      "value": "4-level edge palm rejection, wet touch, and glove/screen-protector boost"
+      "value": "4-level edge palm rejection and game touch status"
     },
     {
       "name": "SectionPrivacyPurify_label",
@@ -118,7 +138,7 @@
     },
     {
       "name": "QuickTile_desc",
-      "value": "256-level stepless torch dimmer and advanced power companion"
+      "value": "Control Center 256-level stepless flashlight dimmer panel"
     },
     {
       "name": "QuickTile_label",
@@ -139,6 +159,34 @@
     {
       "name": "perm_vibrate_reason",
       "value": "Provides linear haptic feedback when adjusting flashlight brightness levels"
+    },
+    {
+      "name": "perm_internet_reason",
+      "value": "Connects to user-configured update sources to check for updates and stream system update packages"
+    },
+    {
+      "name": "EuiccManager_label",
+      "value": "Physical eSIM Manager"
+    },
+    {
+      "name": "EuiccManager_desc",
+      "value": "Embedded Settings Mobile Network tool for physical eUICC QR download, slot status, and profile management"
+    },
+    {
+      "name": "SoftwareUpdate_label",
+      "value": "Software Update"
+    },
+    {
+      "name": "SoftwareUpdate_desc",
+      "value": "Embedded Settings Software Update tool for online checks, resumable downloads, local package verification, seamless A/B updates, and cross-key atomic recovery handoff"
+    },
+    {
+      "name": "LocalBackup_label",
+      "value": "Local Encrypted Backup & Restore"
+    },
+    {
+      "name": "LocalBackup_summary",
+      "value": "AES-256-GCM chunked authenticated encryption for HDC, OTG USB drives, and LAN fnOS NAS"
     }
   ]
 }

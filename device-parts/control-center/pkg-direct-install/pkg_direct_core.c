@@ -21,6 +21,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -48,7 +49,7 @@ _Static_assert(PKG_MAX_STREAM_APK_BYTES == PKG_DIRECT_MAX_APK_BYTES &&
 #define PKG_MAX_SINGLE_ENTRY      HAP_MAX_SINGLE_ENTRY
 #define PKG_MAX_APP_CHILD_BYTES   HAP_MAX_SINGLE_ENTRY
 #define PKG_MAX_ZIP_ENTRIES       65535U
-#define PKG_MAX_APP_CHILDREN      64U
+#define PKG_MAX_APP_CHILDREN      PKG_DIRECT_MAX_APP_CHILDREN
 #define PKG_MAX_APK_CD_BYTES      HAP_MAX_CD_BYTES
 #define PKG_MAX_JSON_META_BYTES   HAP_MAX_JSON_META_BYTES
 #define PKG_MAX_SIGN_BLOCK_BYTES  HAP_MAX_SIGN_BLOCK_BYTES
@@ -201,7 +202,7 @@ static uint64_t pkg_mono_ms(void) {
 
 static int open_regular_pkg_fd(const char *path, uint64_t *size_out) {
     if (!path || !path[0] || !size_out) return -1;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 22 ||
@@ -213,25 +214,24 @@ static int open_regular_pkg_fd(const char *path, uint64_t *size_out) {
     return fd;
 }
 
-static int stream_copy_file_64k(const char *src_path, const char *dst_path) {
-    int sfd = open(src_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (sfd < 0) return -1;
+static int stream_copy_fd_to_file_64k_bounded(int sfd, const char *dst_path, uint64_t max_bytes) {
+    if (sfd < 0 || !dst_path || !dst_path[0]) return -1;
     struct stat sst;
     if (fstat(sfd, &sst) != 0 || !S_ISREG(sst.st_mode)) {
-        close(sfd);
         return -2;
+    }
+    if (max_bytes == 0ULL || sst.st_size < 0 || (uint64_t)sst.st_size > max_bytes) {
+        return -EFBIG;
     }
 
     char tmp_p[640];
     uint32_t seq = __atomic_fetch_add(&g_pkg_tmp_seq, 1U, __ATOMIC_RELAXED);
     int tn = snprintf(tmp_p, sizeof(tmp_p), "%s.tmp.%ld.%u", dst_path, (long)getpid(), seq);
     if (tn <= 0 || (size_t)tn >= sizeof(tmp_p)) {
-        close(sfd);
         return -3;
     }
     int dfd = open(tmp_p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (dfd < 0) {
-        close(sfd);
         return -4;
     }
 
@@ -239,10 +239,10 @@ static int stream_copy_file_64k(const char *src_path, const char *dst_path) {
     if (!chunk) {
         close(dfd);
         (void)unlink(tmp_p);
-        close(sfd);
         return -5;
     }
 
+    uint64_t total_written = 0ULL;
     int rc = 0;
     for (;;) {
         ssize_t r = read(sfd, chunk, PKG_STREAM_CHUNK_BYTES);
@@ -252,15 +252,19 @@ static int stream_copy_file_64k(const char *src_path, const char *dst_path) {
             break;
         }
         if (r == 0) break;
+        if ((uint64_t)r > max_bytes - total_written) {
+            rc = -EFBIG;
+            break;
+        }
         if (write_all_fd(dfd, chunk, (size_t)r) != 0) {
             rc = -7;
             break;
         }
+        total_written += (uint64_t)r;
     }
     free(chunk);
-    close(sfd);
     if (rc == 0 && fsync(dfd) != 0) rc = -7;
-    if (close(dfd) != 0) rc = -7;
+    if (close(dfd) != 0 && rc == 0) rc = -7;
     if (rc != 0) {
         (void)unlink(tmp_p);
         return rc;
@@ -270,6 +274,22 @@ static int stream_copy_file_64k(const char *src_path, const char *dst_path) {
         return -8;
     }
     return 0;
+}
+
+int pkg_direct_stream_copy_fd_bounded(int sfd, const char *dst_path, uint64_t max_bytes) {
+    return stream_copy_fd_to_file_64k_bounded(sfd, dst_path, max_bytes);
+}
+
+static int stream_copy_fd_to_file_64k(int sfd, const char *dst_path) {
+    return stream_copy_fd_to_file_64k_bounded(sfd, dst_path, PKG_MAX_ARCHIVE_BYTES);
+}
+
+static int stream_copy_file_64k(const char *src_path, const char *dst_path) {
+    int sfd = open(src_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (sfd < 0) return -1;
+    int rc = stream_copy_fd_to_file_64k(sfd, dst_path);
+    close(sfd);
+    return rc;
 }
 
 static int is_safe_zip_entry_name(const char *name, size_t nlen) {
@@ -614,28 +634,20 @@ static uint32_t stream_detect_apk_sig_scheme(int fd, uint64_t cd_off) {
  *   1 if classified and fully populated as PKG_KIND_ANDROID_APK
  *   0 if valid non-APK ZIP (caller proceeds with HAP/HSP/APP inspection)
  *  <0 on corrupt / ZipSlip / unreadable archive */
-static int stream_preinspect_apk(const char *pkg_path, pkg_direct_info_t *out_info,
-                                 char *err_buf, size_t err_cap) {
-    int fd = open(pkg_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) {
-        set_err(err_buf, err_cap, "cannot open package file");
-        return -2;
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 22 ||
-        (uint64_t)st.st_size > PKG_MAX_STREAM_APK_BYTES) {
-        close(fd);
+static int stream_preinspect_apk_fd(int fd, uint64_t fsz, const char *display_hint,
+                                    pkg_direct_info_t *out_info,
+                                    char *err_buf, size_t err_cap) {
+    if (fd < 0 || !out_info || fsz < 22ULL || fsz > PKG_MAX_STREAM_APK_BYTES) {
         set_err(err_buf, err_cap, "package size invalid or exceeds 4095 MiB (4,293,918,720 B) limit");
         return -2;
     }
-    uint64_t fsz = (uint64_t)st.st_size;
     out_info->archive_size_bytes = fsz;
 
     size_t tail_len = (fsz > 65557ULL) ? 65557U : (size_t)fsz;
     uint8_t *tail = (uint8_t *)malloc(tail_len);
-    if (!tail) { close(fd); return -2; }
+    if (!tail) return -2;
     if (pread_exact_u64(fd, tail, tail_len, fsz - (uint64_t)tail_len) != 0) {
-        free(tail); close(fd);
+        free(tail);
         set_err(err_buf, err_cap, "failed reading ZIP tail");
         return -3;
     }
@@ -652,7 +664,7 @@ static int stream_preinspect_apk(const char *pkg_path, pkg_direct_info_t *out_in
         if (pos == 0U) break;
     }
     if (eocd_rel == SIZE_MAX) {
-        free(tail); close(fd);
+        free(tail);
         set_err(err_buf, err_cap, "not a valid ZIP/HAP/APP/APK archive");
         return -3;
     }
@@ -663,15 +675,14 @@ static int stream_preinspect_apk(const char *pkg_path, pkg_direct_info_t *out_in
     free(tail);
 
     if ((uint64_t)cd_off + (uint64_t)cd_size > eocd_abs || cd_size > PKG_MAX_APK_CD_BYTES) {
-        close(fd);
         set_err(err_buf, err_cap, "corrupt ZIP central directory bounds");
         return -4;
     }
 
     uint8_t *cd = (uint8_t *)malloc(cd_size ? cd_size : 1U);
-    if (!cd) { close(fd); return -4; }
+    if (!cd) return -4;
     if (cd_size > 0U && pread_exact_u64(fd, cd, cd_size, (uint64_t)cd_off) != 0) {
-        free(cd); close(fd);
+        free(cd);
         set_err(err_buf, err_cap, "failed reading ZIP central directory");
         return -4;
     }
@@ -684,7 +695,7 @@ static int stream_preinspect_apk(const char *pkg_path, pkg_direct_info_t *out_in
     size_t pos = 0U;
     while (pos + 46U <= cd_size) {
         if (rd_le32(cd + pos) != 0x02014B50U) {
-            free(cd); close(fd);
+            free(cd);
             set_err(err_buf, err_cap, "invalid central directory signature");
             return -4;
         }
@@ -698,18 +709,18 @@ static int stream_preinspect_apk(const char *pkg_path, pkg_direct_info_t *out_in
 
         uint64_t next_pos = (uint64_t)pos + 46ULL + (uint64_t)fn_len + (uint64_t)ex_len + (uint64_t)cm_len;
         if (next_pos > (uint64_t)cd_size || entry_cnt >= PKG_MAX_ZIP_ENTRIES) {
-            free(cd); close(fd);
+            free(cd);
             set_err(err_buf, err_cap, "ZIP central directory overflow");
             return -4;
         }
         const char *fn_ptr = (const char *)(cd + pos + 46U);
         if (!is_safe_zip_entry_name(fn_ptr, fn_len)) {
-            free(cd); close(fd);
+            free(cd);
             set_err(err_buf, err_cap, "unsafe ZipSlip entry path rejected");
             return -4;
         }
         if ((uint64_t)lfh_off + 30ULL > (uint64_t)cd_off) {
-            free(cd); close(fd);
+            free(cd);
             set_err(err_buf, err_cap, "ZIP local header offset out of bounds");
             return -4;
         }
@@ -731,7 +742,8 @@ static int stream_preinspect_apk(const char *pkg_path, pkg_direct_info_t *out_in
     }
     free(cd);
 
-    if (!has_module_json && has_android_manifest && (has_dex || has_suffix_icase(pkg_path, ".apk"))) {
+    if (!has_module_json && has_android_manifest &&
+        (has_dex || (display_hint && has_suffix_icase(display_hint, ".apk")))) {
         out_info->kind = PKG_KIND_ANDROID_APK;
         out_info->entry_count = entry_cnt;
         snprintf(out_info->module_type, sizeof(out_info->module_type), "apk");
@@ -766,11 +778,9 @@ static int stream_preinspect_apk(const char *pkg_path, pkg_direct_info_t *out_in
                 }
             }
         }
-        close(fd);
         return 1;
     }
 
-    close(fd);
     return 0;
 }
 
@@ -811,7 +821,8 @@ static int is_regular_nonempty_file(const char *path) {
     return (path && path[0] && lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) ? 1 : 0;
 }
 
-static int check_sovereign_signing_certs(const char *cert_dir, char *err_buf, size_t err_cap) {
+static uint32_t count_missing_signing_certs(const char *cert_dir,
+                                            const char **first_missing_out) {
     static const char *const kRequiredFiles[5] = {
         "dijun_sub_ca.cert.pem",
         "dijun_app_signing.cert.pem",
@@ -832,6 +843,16 @@ static int check_sovereign_signing_certs(const char *cert_dir, char *err_buf, si
             missing++;
         }
     }
+    if (first_missing_out) *first_missing_out = first_missing;
+    return missing;
+}
+
+static int check_sovereign_signing_certs(const char *cert_dir, char *err_buf, size_t err_cap) {
+    const char *eff_dir = (cert_dir && cert_dir[0])
+                              ? cert_dir
+                              : "/data/service/el1/public/dijun_hap_installd/certs";
+    const char *first_missing = NULL;
+    uint32_t missing = count_missing_signing_certs(eff_dir, &first_missing);
     if (missing > 0U) {
         if (err_buf && err_cap > 0U) {
             snprintf(err_buf, err_cap,
@@ -842,6 +863,43 @@ static int check_sovereign_signing_certs(const char *cert_dir, char *err_buf, si
         }
         return -5;
     }
+    return 0;
+}
+
+static int is_safe_device_profile_str(const char *s) {
+    if (!s || !s[0]) return 0;
+    size_t n = strlen(s);
+    if (n > 63U) return 0;
+    for (size_t i = 0U; i < n; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) return 0;
+    }
+    return 1;
+}
+
+int pkg_direct_probe_caps(const char *cert_dir_opt, pkg_direct_caps_t *out_caps) {
+    if (!out_caps) return -1;
+    memset(out_caps, 0, sizeof(*out_caps));
+    snprintf(out_caps->engine, sizeof(out_caps->engine), "%s", "paeonia-pkg-direct");
+    snprintf(out_caps->compat_binary, sizeof(out_caps->compat_binary), "%s", "dijun_pkg_direct_install");
+    const char *env_prof = getenv("PAEONIA_DEVICE_PROFILE");
+    if (is_safe_device_profile_str(env_prof)) {
+        snprintf(out_caps->device_profile, sizeof(out_caps->device_profile), "%s", env_prof);
+    } else {
+        snprintf(out_caps->device_profile, sizeof(out_caps->device_profile), "%s", "dijun");
+    }
+    out_caps->max_native_libs = CSB_MAX_NATIVE_LIBS;
+    out_caps->max_archive_bytes = PKG_DIRECT_MAX_APK_BYTES;
+    out_caps->supports_in_dir = 1U;
+    out_caps->supports_on_device_resign = 1U;
+
+    const char *eff_dir = (cert_dir_opt && cert_dir_opt[0])
+                              ? cert_dir_opt
+                              : "/data/service/el1/public/dijun_hap_installd/certs";
+    snprintf(out_caps->cert_dir, sizeof(out_caps->cert_dir), "%s", eff_dir);
+    uint32_t missing = count_missing_signing_certs(eff_dir, NULL);
+    out_caps->missing_cert_count = missing;
+    out_caps->local_certs_ready = (missing == 0U) ? 1U : 0U;
     return 0;
 }
 
@@ -1088,33 +1146,34 @@ static int inspect_hmos_module_path(const char *path, const char *filename_hint,
     return irc;
 }
 
-int pkg_direct_inspect(const char *pkg_path, const char *cert_dir_opt,
-                       pkg_direct_info_t *out_info,
-                       char *err_buf, size_t err_cap) {
+int pkg_direct_inspect_fd(int pkg_fd, const char *display_path, const char *cert_dir_opt,
+                          pkg_direct_info_t *out_info,
+                          char *err_buf, size_t err_cap) {
     if (err_buf && err_cap > 0U) err_buf[0] = '\0';
-    if (!pkg_path || !out_info) return -1;
+    if (pkg_fd < 0 || !out_info) return -1;
     memset(out_info, 0, sizeof(*out_info));
 
+    struct stat st;
+    if (fstat(pkg_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 22 ||
+        (uint64_t)st.st_size > PKG_MAX_STREAM_APK_BYTES) {
+        set_err(err_buf, err_cap, "package size invalid or exceeds 4095 MiB (4,293,918,720 B) limit");
+        return -2;
+    }
+    uint64_t fsz = (uint64_t)st.st_size;
+    const char *hint = display_path ? display_path : "";
+
     /* Streaming 64-bit pre-inspection first: handles up to 4 GiB APKs with <16 MiB RAM! */
-    int s_rc = stream_preinspect_apk(pkg_path, out_info, err_buf, err_cap);
+    int s_rc = stream_preinspect_apk_fd(pkg_fd, fsz, hint, out_info, err_buf, err_cap);
     if (s_rc < 0) return s_rc;
     if (s_rc == 1) return 0;
 
-    uint64_t fsz = 0ULL;
-    int fd = open_regular_pkg_fd(pkg_path, &fsz);
-    if (fd < 0) {
-        set_err(err_buf, err_cap, "cannot read package file");
-        return -2;
-    }
-
     hap_reader_t r;
     hap_fd_reader_ctx_t fctx;
-    hap_reader_init_fd(&r, &fctx, fd, fsz);
+    hap_reader_init_fd(&r, &fctx, pkg_fd, fsz);
 
     hap_layout_t lay;
     int lrc = hap_parse_layout_reader(&r, &lay);
     if (lrc != 0) {
-        close(fd);
         if (lrc == -2) {
             set_err(err_buf, err_cap,
                     "SIGNATURE_TAMPERED: HAP signing block header is corrupted or exceeds limit");
@@ -1126,7 +1185,6 @@ int pkg_direct_inspect(const char *pkg_path, const char *cert_dir_opt,
 
     zip_cd_list_t cd_list;
     if (parse_cd_items_reader(&r, &lay, &cd_list, err_buf, err_cap) != 0) {
-        close(fd);
         return -4;
     }
     out_info->entry_count = (uint32_t)cd_list.count;
@@ -1139,7 +1197,6 @@ int pkg_direct_inspect(const char *pkg_path, const char *cert_dir_opt,
         if (streq_icase(nm, "encrypt/metadata.info")) {
             out_info->has_code_protect_enc = 1U;
             free_cd_list(&cd_list);
-            close(fd);
             set_err(err_buf, err_cap,
                     "CODE_PROTECT_ENCRYPTED: Huawei codeProtect encrypted package (encrypt/metadata.info) "
                     "cannot be installed or re-signed without Huawei HiTEE hardware root-of-trust; "
@@ -1173,7 +1230,6 @@ int pkg_direct_inspect(const char *pkg_path, const char *cert_dir_opt,
             size_t plen = 0U;
             if (hap_extract_entry_reader(&r, &lay, "pack.info", PKG_MAX_JSON_META_BYTES, &pinfo, &plen) != 0) {
                 free_cd_list(&cd_list);
-                close(fd);
                 set_err(err_buf, err_cap, "pack.info corrupted or exceeds 16 MiB limit");
                 return -5;
             }
@@ -1187,12 +1243,11 @@ int pkg_direct_inspect(const char *pkg_path, const char *cert_dir_opt,
             snprintf(out_info->bundle_or_pkg, sizeof(out_info->bundle_or_pkg), "com.ohos.app.bundle");
         }
         free_cd_list(&cd_list);
-        close(fd);
         return 0;
     }
 
     /* Case B: Android .apk archive */
-    if (has_android_manifest && (has_dex || has_suffix_icase(pkg_path, ".apk"))) {
+    if (has_android_manifest && (has_dex || has_suffix_icase(hint, ".apk"))) {
         out_info->kind = PKG_KIND_ANDROID_APK;
         snprintf(out_info->module_type, sizeof(out_info->module_type), "apk");
         uint8_t *axml = NULL;
@@ -1204,23 +1259,38 @@ int pkg_direct_inspect(const char *pkg_path, const char *cert_dir_opt,
             snprintf(out_info->bundle_or_pkg, sizeof(out_info->bundle_or_pkg), "com.android.sideload.app");
         }
         free_cd_list(&cd_list);
-        close(fd);
         return 0;
     }
 
     /* Case C: Single .hap / .hsp module (including bundleType="atomicService") */
     if (has_module_json) {
-        int mrc = inspect_hmos_module_reader(&r, &lay, &cd_list, pkg_path, cert_dir_opt,
+        int mrc = inspect_hmos_module_reader(&r, &lay, &cd_list, hint, cert_dir_opt,
                                              out_info, err_buf, err_cap);
         free_cd_list(&cd_list);
-        close(fd);
         return mrc;
     }
 
     free_cd_list(&cd_list);
-    close(fd);
     set_err(err_buf, err_cap, "unrecognized archive content (no module.json or AndroidManifest.xml)");
     return -5;
+}
+
+int pkg_direct_inspect(const char *pkg_path, const char *cert_dir_opt,
+                       pkg_direct_info_t *out_info,
+                       char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0U) err_buf[0] = '\0';
+    if (!pkg_path || !out_info) return -1;
+    uint64_t fsz = 0ULL;
+    int fd = open_regular_pkg_fd(pkg_path, &fsz);
+    if (fd < 0) {
+        set_err(err_buf, err_cap,
+                (fd == -2) ? "package size invalid or exceeds 4095 MiB (4,293,918,720 B) limit"
+                           : "cannot open package file");
+        return -2;
+    }
+    int rc = pkg_direct_inspect_fd(fd, pkg_path, cert_dir_opt, out_info, err_buf, err_cap);
+    close(fd);
+    return rc;
 }
 
 typedef struct {
@@ -1272,6 +1342,7 @@ static int fd_crc_sink(void *ctx, const uint8_t *chunk, size_t len) {
 
 static int stream_copy_range_crc(const hap_reader_t *r, uint64_t start_off, uint64_t len,
                                  int out_fd, uint8_t *io_buf, uint32_t *crc_io) {
+    if (len > PKG_MAX_ARCHIVE_BYTES) return -EFBIG;
     uint64_t off = 0ULL;
     uint32_t c = crc_io ? *crc_io : 0xFFFFFFFFU;
     while (off < len) {
@@ -1286,14 +1357,13 @@ static int stream_copy_range_crc(const hap_reader_t *r, uint64_t start_off, uint
     return 0;
 }
 
-int pkg_direct_repack_align_4k(const char *in_zip_path, const char *out_zip_path,
-                               uint32_t *out_realigned_count,
-                               char *err_buf, size_t err_cap) {
-    if (!in_zip_path || !out_zip_path) return -1;
-
-    uint64_t in_sz = 0ULL;
-    int in_fd = open_regular_pkg_fd(in_zip_path, &in_sz);
-    if (in_fd < 0) {
+static int repack_align_4k_fd(int in_fd, uint64_t in_sz, const char *out_zip_path,
+                              uint32_t *out_realigned_count,
+                              char *err_buf, size_t err_cap) {
+    if (in_fd < 0 || !out_zip_path) return -1;
+    struct stat ist;
+    if (fstat(in_fd, &ist) != 0 || !S_ISREG(ist.st_mode) || in_sz < 22ULL ||
+        in_sz > PKG_MAX_ARCHIVE_BYTES) {
         set_err(err_buf, err_cap, "cannot open input HAP/HSP for 4K alignment");
         return -1;
     }
@@ -1304,14 +1374,12 @@ int pkg_direct_repack_align_4k(const char *in_zip_path, const char *out_zip_path
 
     hap_layout_t lay;
     if (hap_parse_layout_reader(&r, &lay) != 0) {
-        close(in_fd);
         set_err(err_buf, err_cap, "invalid ZIP layout in repack");
         return -2;
     }
 
     zip_cd_list_t cd_list;
     if (parse_cd_items_reader(&r, &lay, &cd_list, err_buf, err_cap) != 0) {
-        close(in_fd);
         return -3;
     }
 
@@ -1322,7 +1390,6 @@ int pkg_direct_repack_align_4k(const char *in_zip_path, const char *out_zip_path
         free(tmp_p);
         free(io_buf);
         free_cd_list(&cd_list);
-        close(in_fd);
         return -5;
     }
     uint32_t seq = __atomic_fetch_add(&g_pkg_tmp_seq, 1U, __ATOMIC_RELAXED);
@@ -1333,7 +1400,6 @@ int pkg_direct_repack_align_4k(const char *in_zip_path, const char *out_zip_path
         free(tmp_p);
         free(io_buf);
         free_cd_list(&cd_list);
-        close(in_fd);
         set_err(err_buf, err_cap, "cannot create temp aligned ZIP");
         return -8;
     }
@@ -1537,6 +1603,20 @@ int pkg_direct_repack_align_4k(const char *in_zip_path, const char *out_zip_path
     free(tmp_p);
     free(io_buf);
     free_cd_list(&cd_list);
+    return rc;
+}
+
+int pkg_direct_repack_align_4k(const char *in_zip_path, const char *out_zip_path,
+                               uint32_t *out_realigned_count,
+                               char *err_buf, size_t err_cap) {
+    if (!in_zip_path || !out_zip_path) return -1;
+    uint64_t in_sz = 0ULL;
+    int in_fd = open_regular_pkg_fd(in_zip_path, &in_sz);
+    if (in_fd < 0) {
+        set_err(err_buf, err_cap, "cannot open input HAP/HSP for 4K alignment");
+        return -1;
+    }
+    int rc = repack_align_4k_fd(in_fd, in_sz, out_zip_path, out_realigned_count, err_buf, err_cap);
     close(in_fd);
     return rc;
 }
@@ -1680,6 +1760,10 @@ int pkg_direct_sign_hmos_module(const char *aligned_in_path, const char *signed_
         rc = -7;
         goto cleanup;
     }
+    if (lay.sb_start > 0xFFFFFFFFULL - 48ULL) {
+        rc = -8;
+        goto cleanup;
+    }
     if (codesign_build_block_reader(&r, &lay, (uint32_t)(lay.sb_start + 48ULL),
                                     &app_cert, &sub_cert, app_priv, sig_time,
                                     &cs_der, &cs_len, &cs_libs) != 0) {
@@ -1734,7 +1818,7 @@ static int run_subproc_cmd_stdin(const pkg_direct_cfg_t *cfg, const char *const 
     if (pid < 0) return -1;
     if (pid == 0) {
         int in_fd = (stdin_path && stdin_path[0])
-                        ? open(stdin_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                        ? open(stdin_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
                         : open("/dev/null", O_RDWR);
         if (in_fd >= 0) {
             (void)dup2(in_fd, STDIN_FILENO);
@@ -1835,36 +1919,29 @@ static int cleanup_sa_stage_dir(const char *stage_dir, char *err_out, size_t err
  * (u:r:dijun_anco_container:s0) with concurrent stdout/stderr capture and bounded timeout.
  * Zero extra user-storage SELinux rules on dijun_anco_container, zero double-copy on flash,
  * thread-safe SIGPIPE masking, guaranteed fd_delta == 0. */
-static int run_opt1_pkg_ctl_stream_apk(const char *const argv[], const char *apk_path,
-                                       uint32_t timeout_ms, char *child_msg, size_t child_cap,
-                                       pid_t *child_pid) {
+static int run_opt1_pkg_ctl_stream_apk_fd(const char *const argv[], int sfd,
+                                          uint32_t timeout_ms, char *child_msg, size_t child_cap,
+                                          pid_t *child_pid) {
     if (child_msg && child_cap > 0U) child_msg[0] = '\0';
-    if (!argv || !argv[0] || !apk_path || !apk_path[0]) return -EINVAL;
+    if (!argv || !argv[0] || sfd < 0) return -EINVAL;
 
-    int sfd = open(apk_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (sfd < 0) return -errno;
     struct stat sst;
     if (fstat(sfd, &sst) != 0 || !S_ISREG(sst.st_mode) || sst.st_size < 64) {
-        close(sfd);
         return -EBADMSG;
     }
     if ((uint64_t)sst.st_size > PKG_MAX_STREAM_APK_BYTES) {
-        close(sfd);
         return -EFBIG;
     }
 
     int in_pipe[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
     if (pipe2(in_pipe, O_CLOEXEC) != 0) {
-        int e = -errno;
-        close(sfd);
-        return e;
+        return -errno;
     }
     if (pipe2(out_pipe, O_CLOEXEC) != 0) {
         int e = -errno;
         close(in_pipe[0]);
         close(in_pipe[1]);
-        close(sfd);
         return e;
     }
 
@@ -1880,7 +1957,6 @@ static int run_opt1_pkg_ctl_stream_apk(const char *const argv[], const char *apk
         close(in_pipe[1]);
         close(out_pipe[0]);
         close(out_pipe[1]);
-        close(sfd);
         return e;
     }
     if (pid == 0) {
@@ -1913,6 +1989,8 @@ static int run_opt1_pkg_ctl_stream_apk(const char *const argv[], const char *apk
     int src_eof = (buf == NULL) ? 1 : 0;
     size_t msg_got = 0U;
     int invalid_output = 0;
+    int too_big = 0;
+    uint64_t read_off = 0ULL;
     uint64_t sent = 0;
     uint64_t deadline = pkg_mono_ms() + (timeout_ms ? timeout_ms : 110000U);
     int timed_out = 0;
@@ -1933,10 +2011,17 @@ static int run_opt1_pkg_ctl_stream_apk(const char *const argv[], const char *apk
         int rem_ms = (int)((deadline - now > 1000ULL) ? 1000ULL : (deadline - now));
 
         if (in_open && buf_off == buf_len && !src_eof) {
-            ssize_t r = read(sfd, buf, PKG_STREAM_CHUNK_BYTES);
+            ssize_t r = pread(sfd, buf, PKG_STREAM_CHUNK_BYTES, (off_t)read_off);
             if (r > 0) {
-                buf_len = (size_t)r;
-                buf_off = 0U;
+                if ((uint64_t)r > PKG_MAX_STREAM_APK_BYTES - read_off) {
+                    too_big = 1;
+                    close(in_pipe[1]);
+                    in_open = 0;
+                } else {
+                    read_off += (uint64_t)r;
+                    buf_len = (size_t)r;
+                    buf_off = 0U;
+                }
             } else if (r == 0) {
                 src_eof = 1;
                 close(in_pipe[1]);
@@ -2022,7 +2107,6 @@ static int run_opt1_pkg_ctl_stream_apk(const char *const argv[], const char *apk
     free(buf);
     if (in_open) close(in_pipe[1]);
     if (out_open) close(out_pipe[0]);
-    close(sfd);
 
     int st = 0;
     pid_t wr = 0;
@@ -2068,6 +2152,7 @@ static int run_opt1_pkg_ctl_stream_apk(const char *const argv[], const char *apk
         (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
     }
 
+    if (too_big) return -EFBIG;
     if (invalid_output || out_open || timed_out || wr != pid || !WIFEXITED(st)) child_msg[0] = 0;
     if (timed_out) return -ETIMEDOUT;
     if (wr != pid) return -ECHILD;
@@ -2111,8 +2196,13 @@ static int run_subproc_cmd(const pkg_direct_cfg_t *cfg, const char *const argv[]
 static int read_small_text_file(const char *path, char *out, size_t cap) {
     if (!path || !out || cap < 2U) return -1;
     out[0] = '\0';
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
     size_t got = 0U;
     while (got + 1U < cap) {
         ssize_t r = read(fd, out + got, cap - 1U - got);
@@ -2191,12 +2281,833 @@ static int extract_zip_entry_streaming_to_file(const hap_reader_t *r, const zip_
     return rc;
 }
 
-int pkg_direct_install_file(const pkg_direct_cfg_t *cfg, const char *pkg_path,
-                            pkg_direct_result_t *out_res,
-                            char *err_buf, size_t err_cap) {
+typedef struct {
+    char    path[640];
+    uint8_t is_hsp;
+} hmos_staged_child_t;
+
+typedef struct {
+    char     bundle_name[192];
+    char     bundle_type[32];
+    char     dir_path[576];
+    uint32_t module_cnt;
+} hmos_bundle_bucket_t;
+
+typedef struct {
+    char                  app_work_dir[448];
+    char                  bundle_dir[512];
+    char                  hsp_dir[512];
+    char                  tmp_dir[512];
+    hmos_staged_child_t  *staged;
+    hmos_bundle_bucket_t *buckets;
+    uint32_t              staged_cnt;
+    uint32_t              staged_hap_cnt;
+    uint32_t              staged_hsp_cnt;
+    uint32_t              bucket_cnt;
+    int                   certs_checked;
+    int                   needs_bundle_backfill;
+} hmos_batch_ctx_t;
+
+static int hmos_batch_init(hmos_batch_ctx_t *b, const char *work_root,
+                           int needs_bundle_backfill,
+                           char *err_buf, size_t err_cap) {
+    memset(b, 0, sizeof(*b));
+    b->needs_bundle_backfill = needs_bundle_backfill;
+    uint32_t app_seq = __atomic_fetch_add(&g_pkg_tmp_seq, 1U, __ATOMIC_RELAXED);
+    if (snprintf(b->app_work_dir, sizeof(b->app_work_dir), "%s/app_work_%ld_%u",
+                 work_root, (long)getpid(), app_seq) >= (int)sizeof(b->app_work_dir) ||
+        snprintf(b->bundle_dir, sizeof(b->bundle_dir), "%s/haps", b->app_work_dir) >= (int)sizeof(b->bundle_dir) ||
+        snprintf(b->hsp_dir, sizeof(b->hsp_dir), "%s/hsps", b->app_work_dir) >= (int)sizeof(b->hsp_dir) ||
+        snprintf(b->tmp_dir, sizeof(b->tmp_dir), "%s/tmp", b->app_work_dir) >= (int)sizeof(b->tmp_dir)) {
+        set_err(err_buf, err_cap, "staging path too long");
+        return -23;
+    }
+    if (mkdir_p_mode(b->bundle_dir, 0755) != 0 ||
+        mkdir_p_mode(b->hsp_dir, 0755) != 0 ||
+        mkdir_p_mode(b->tmp_dir, 0755) != 0) {
+        cleanup_dir_tree_safe(b->app_work_dir, 0);
+        set_err(err_buf, err_cap, "cannot create staging subdirectories");
+        return -23;
+    }
+    b->staged = (hmos_staged_child_t *)calloc(PKG_MAX_APP_CHILDREN, sizeof(hmos_staged_child_t));
+    b->buckets = (hmos_bundle_bucket_t *)calloc(PKG_MAX_APP_CHILDREN, sizeof(hmos_bundle_bucket_t));
+    if (!b->staged || !b->buckets) {
+        free(b->staged);
+        free(b->buckets);
+        b->staged = NULL;
+        b->buckets = NULL;
+        cleanup_dir_tree_safe(b->app_work_dir, 0);
+        set_err(err_buf, err_cap, "out of memory preparing module batch");
+        return -23;
+    }
+    return 0;
+}
+
+static void hmos_batch_cleanup(hmos_batch_ctx_t *b, pkg_direct_result_t *out_res) {
+    free(b->buckets);
+    free(b->staged);
+    b->buckets = NULL;
+    b->staged = NULL;
+    if (b->app_work_dir[0]) {
+        cleanup_dir_tree_safe(b->app_work_dir, 0);
+        if (out_res) {
+            struct stat st;
+            if (lstat(b->app_work_dir, &st) != 0 && errno == ENOENT) {
+                out_res->staging_cleaned = 1U;
+            } else {
+                out_res->staging_cleaned = 0U;
+                out_res->has_warnings = 1U;
+                if (!out_res->warning_detail[0]) {
+                    snprintf(out_res->warning_detail, sizeof(out_res->warning_detail),
+                             "staging_dir_cleanup_incomplete");
+                }
+            }
+        }
+    }
+}
+
+static int hmos_batch_add_raw_module(hmos_batch_ctx_t *b, const pkg_direct_cfg_t *cfg,
+                                     const char *cert_dir, const char *raw_p,
+                                     const char *orig_name, int ext_hsp,
+                                     const char *fallback_bundle,
+                                     pkg_direct_result_t *out_res,
+                                     char *err_buf, size_t err_cap) {
+    pkg_direct_info_t cinfo;
+    int irc = inspect_hmos_module_path(raw_p, orig_name, cert_dir,
+                                       &cinfo, err_buf, err_cap);
+    if (irc != 0) {
+        (void)unlink(raw_p);
+        return (irc == -6) ? -28 : -23;
+    }
+
+    if (b->needs_bundle_backfill && cinfo.bundle_or_pkg[0]) {
+        snprintf(out_res->bundle_or_pkg, sizeof(out_res->bundle_or_pkg), "%s", cinfo.bundle_or_pkg);
+        b->needs_bundle_backfill = 0;
+    }
+
+    int is_hsp = (strcmp(cinfo.module_type, "shared") == 0 || ext_hsp);
+    int use_shared_flag = is_inter_app_shared_hsp(is_hsp, cinfo.bundle_type);
+    const char *ext = is_hsp ? "hsp" : "hap";
+    const char *target_dir = b->hsp_dir;
+
+    if (!use_shared_flag) {
+        const char *bname = cinfo.bundle_or_pkg[0] ? cinfo.bundle_or_pkg : out_res->bundle_or_pkg;
+        const char *btype = cinfo.bundle_type[0] ? cinfo.bundle_type : "app";
+        uint32_t b_idx = b->bucket_cnt;
+        for (uint32_t k = 0U; k < b->bucket_cnt; ++k) {
+            if (strcmp(b->buckets[k].bundle_name, bname) == 0 &&
+                strcmp(b->buckets[k].bundle_type, btype) == 0) {
+                b_idx = k;
+                break;
+            }
+        }
+        if (b_idx == b->bucket_cnt) {
+            if (b_idx >= PKG_MAX_APP_CHILDREN) {
+                (void)unlink(raw_p);
+                set_err(err_buf, err_cap, "bundle bucket limit exceeded");
+                return -23;
+            }
+            snprintf(b->buckets[b_idx].bundle_name, sizeof(b->buckets[b_idx].bundle_name), "%s", bname);
+            snprintf(b->buckets[b_idx].bundle_type, sizeof(b->buckets[b_idx].bundle_type), "%s", btype);
+            if (snprintf(b->buckets[b_idx].dir_path, sizeof(b->buckets[b_idx].dir_path),
+                         "%s/b_%02u", b->bundle_dir, b_idx) >= (int)sizeof(b->buckets[b_idx].dir_path) ||
+                mkdir_p_mode(b->buckets[b_idx].dir_path, 0755) != 0) {
+                (void)unlink(raw_p);
+                set_err(err_buf, err_cap, "cannot create per-bundle staging directory");
+                return -23;
+            }
+            b->bucket_cnt++;
+        }
+        b->buckets[b_idx].module_cnt++;
+        target_dir = b->buckets[b_idx].dir_path;
+    }
+
+    char dst_p[640];
+    if (snprintf(dst_p, sizeof(dst_p), "%s/mod_%02u.%s",
+                 target_dir, b->staged_cnt, ext) >= (int)sizeof(dst_p)) {
+        (void)unlink(raw_p);
+        set_err(err_buf, err_cap, "child module staging path too long");
+        return -23;
+    }
+
+    int can_passthrough = (cinfo.kind == PKG_KIND_HMOS_COMMERCIAL_HAP && cinfo.has_valid_codesign);
+    if (can_passthrough) {
+        if (rename(raw_p, dst_p) != 0) {
+            if (errno != EXDEV || stream_copy_file_64k(raw_p, dst_p) != 0) {
+                (void)unlink(raw_p);
+                set_err(err_buf, err_cap, "failed staging pre-signed module");
+                return -24;
+            }
+            (void)unlink(raw_p);
+        }
+        out_res->passthrough_modules++;
+    } else {
+        if (!b->certs_checked) {
+            if (check_sovereign_signing_certs(cert_dir, err_buf, err_cap) != 0) {
+                (void)unlink(raw_p);
+                return -25;
+            }
+            b->certs_checked = 1;
+        }
+        char aln_p[640];
+        if (snprintf(aln_p, sizeof(aln_p), "%s/aln_%02u.%s",
+                     b->tmp_dir, b->staged_cnt, ext) >= (int)sizeof(aln_p)) {
+            (void)unlink(raw_p);
+            set_err(err_buf, err_cap, "child temp path too long");
+            return -24;
+        }
+
+        uint32_t realn = 0U;
+        int r1 = pkg_direct_repack_align_4k(raw_p, aln_p, &realn, err_buf, err_cap);
+        (void)unlink(raw_p);
+        if (r1 != 0) {
+            (void)unlink(aln_p);
+            return -24;
+        }
+
+        const char *child_bundle = cinfo.bundle_or_pkg[0] ? cinfo.bundle_or_pkg : fallback_bundle;
+        int r2 = pkg_direct_sign_hmos_module(aln_p, dst_p, cert_dir, child_bundle,
+                                             cfg->signing_time_utc, err_buf, err_cap);
+        (void)unlink(aln_p);
+        if (r2 != 0) {
+            return -25;
+        }
+        out_res->realigned_entries += realn;
+        out_res->signed_modules++;
+    }
+
+    snprintf(b->staged[b->staged_cnt].path, sizeof(b->staged[b->staged_cnt].path), "%s", dst_p);
+    b->staged[b->staged_cnt].is_hsp = use_shared_flag ? 1U : 0U;
+    if (use_shared_flag) b->staged_hsp_cnt++;
+    else b->staged_hap_cnt++;
+    b->staged_cnt++;
+    return 0;
+}
+
+static int hmos_batch_commit(hmos_batch_ctx_t *b, const pkg_direct_cfg_t *cfg,
+                             pkg_direct_result_t *out_res,
+                             char *err_buf, size_t err_cap) {
+    if (b->staged_cnt == 0U) {
+        set_err(err_buf, err_cap, "no installable .hap/.hsp modules found");
+        return -23;
+    }
+
+    for (uint32_t idx = 0U; idx < b->staged_cnt; ++idx) {
+        if (!b->staged[idx].is_hsp) continue;
+        const char *hsp_argv[] = { "/system/bin/bm", "install", "-r", "-s", b->staged[idx].path, "-u", "100", NULL };
+        if (run_subproc_cmd(cfg, hsp_argv) != 0) {
+            set_err(err_buf, err_cap, "bm install -s child HSP failed");
+            return -26;
+        }
+        out_res->bm_invocations++;
+    }
+
+    for (uint32_t bi = 0U; bi < b->bucket_cnt; ++bi) {
+        const char *hap_argv[] = { "/system/bin/bm", "install", "-r", "-p", b->buckets[bi].dir_path, "-u", "100", NULL };
+        if (run_subproc_cmd(cfg, hap_argv) != 0) {
+            set_err(err_buf, err_cap, "bm install multi-HAP directory failed");
+            return -27;
+        }
+        out_res->bm_invocations++;
+    }
+
+    const char *reported_dir = (b->bucket_cnt > 0U) ? b->buckets[0].dir_path : b->hsp_dir;
+    snprintf(out_res->staged_output_path, sizeof(out_res->staged_output_path), "%.*s",
+             (int)(sizeof(out_res->staged_output_path) - 1U), reported_dir);
+    return 0;
+}
+
+static int has_dotdot_path_segment(const char *p) {
+    if (!p) return 0;
+    const char *s = p;
+    while (*s) {
+        if (s[0] == '.' && s[1] == '.' && (s[2] == '/' || s[2] == '\0')) {
+            if (s == p || s[-1] == '/') return 1;
+        }
+        s++;
+    }
+    return 0;
+}
+
+static int cmp_str_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+static int open_dir_nofollow_walk(const char *dir_path, char *err_buf, size_t err_cap) {
+    if (!dir_path || !dir_path[0]) {
+        set_err(err_buf, err_cap, "install directory path is empty");
+        return -2;
+    }
+    char clean_dir[PATH_MAX];
+    size_t dlen = strlen(dir_path);
+    if (dlen >= sizeof(clean_dir)) {
+        set_err(err_buf, err_cap, "install directory path too long");
+        return -2;
+    }
+    memcpy(clean_dir, dir_path, dlen + 1U);
+    while (dlen > 1U && clean_dir[dlen - 1U] == '/') {
+        clean_dir[--dlen] = '\0';
+    }
+    if (has_dotdot_path_segment(clean_dir)) {
+        set_err(err_buf, err_cap, "install directory path traversal rejected");
+        return -2;
+    }
+
+    int is_abs = (clean_dir[0] == '/');
+    int cur_fd = open(is_abs ? "/" : ".",
+                      O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (cur_fd < 0) {
+        set_err(err_buf, err_cap, "cannot anchor install directory walk");
+        return -2;
+    }
+
+    const char *p = is_abs ? (clean_dir + 1) : clean_dir;
+    size_t seg_count = 0U;
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != '/') p++;
+        size_t slen = (size_t)(p - start);
+        const char *rest = p;
+        while (*rest == '/') rest++;
+        int is_leaf = (*rest == '\0');
+        if (slen == 0U || slen > 255U) {
+            close(cur_fd);
+            set_err(err_buf, err_cap, "invalid path component in install directory");
+            return -2;
+        }
+        char seg[256];
+        memcpy(seg, start, slen);
+        seg[slen] = '\0';
+        if (strcmp(seg, ".") == 0 || strcmp(seg, "..") == 0) {
+            close(cur_fd);
+            set_err(err_buf, err_cap, "install directory path traversal or dot segment rejected");
+            return -2;
+        }
+        int seg_flags = is_leaf
+                            ? (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                            : (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int next_fd = openat(cur_fd, seg, seg_flags);
+        int saved_e = errno;
+        if (next_fd < 0) {
+            if (saved_e == ENOTDIR) {
+                struct stat sst;
+                if (fstatat(cur_fd, seg, &sst, AT_SYMLINK_NOFOLLOW) == 0 &&
+                    S_ISLNK(sst.st_mode)) {
+                    saved_e = ELOOP;
+                }
+            }
+            close(cur_fd);
+            if (saved_e == ELOOP) {
+                set_err(err_buf, err_cap, "install directory symlink (or parent symlink) rejected");
+            } else if (saved_e == ENOTDIR) {
+                set_err(err_buf, err_cap, "install directory must be a real directory (symlinks rejected)");
+            } else {
+                set_err(err_buf, err_cap, "install directory does not exist or cannot be safely opened");
+            }
+            return -2;
+        }
+        close(cur_fd);
+        cur_fd = next_fd;
+        seg_count++;
+    }
+
+    if (is_abs && seg_count == 0U) {
+        close(cur_fd);
+        set_err(err_buf, err_cap, "root directory cannot be installed");
+        return -2;
+    }
+    struct stat st;
+    if (fstat(cur_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        close(cur_fd);
+        set_err(err_buf, err_cap, "install directory must be a real directory (symlinks rejected)");
+        return -2;
+    }
+    return cur_fd;
+}
+
+static int indir_validate_filename(const char *name) {
+    if (!name || !name[0] || name[0] == '.') return -1;
+    size_t len = strlen(name);
+    if (len < 5U || len > 180U) return -1;
+    if (strstr(name, "..") != NULL) return -1;
+    for (size_t i = 0U; i < len; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
+            return -1;
+        }
+    }
+    if (!has_suffix_icase(name, ".hap") && !has_suffix_icase(name, ".hsp")) {
+        return -1;
+    }
+    return 0;
+}
+
+static void indir_unlink_regular_files_only(const char *dir_path) {
+    if (!dir_path || !dir_path[0]) return;
+    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (dfd < 0) return;
+    DIR *d = fdopendir(dfd);
+    if (!d) {
+        close(dfd);
+        return;
+    }
+    struct dirent *de = NULL;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        struct stat st;
+        if (fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (!S_ISDIR(st.st_mode)) {
+            (void)unlinkat(dirfd(d), de->d_name, 0);
+        }
+    }
+    closedir(d);
+}
+
+int pkg_direct_install_dir_fd(const pkg_direct_cfg_t *cfg, int dir_fd, const char *display_path,
+                              pkg_direct_result_t *out_res,
+                              char *err_buf, size_t err_cap) {
+    (void)display_path;
     if (err_buf && err_cap > 0U) err_buf[0] = '\0';
-    if (!cfg || !pkg_path || !out_res) return -1;
+    if (!cfg || dir_fd < 0 || !out_res) {
+        set_err(err_buf, err_cap, "invalid directory fd install arguments");
+        return -1;
+    }
     memset(out_res, 0, sizeof(*out_res));
+    out_res->kind = PKG_KIND_HMOS_MULTI_APP;
+
+    struct stat dst;
+    if (fstat(dir_fd, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        set_err(err_buf, err_cap, "install directory fd must reference a real directory");
+        return -2;
+    }
+    /* Duplicate via openat(".") so caller keeps ownership and dir offset stays untouched. */
+    int scan_fd = openat(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (scan_fd < 0) {
+        set_err(err_buf, err_cap, "cannot safely open install directory descriptor");
+        return -2;
+    }
+    DIR *dp = fdopendir(scan_fd);
+    if (!dp) {
+        close(scan_fd);
+        set_err(err_buf, err_cap, "cannot enumerate install directory");
+        return -2;
+    }
+
+    char **mod_names = (char **)calloc(PKG_MAX_APP_CHILDREN, sizeof(char *));
+    if (!mod_names) {
+        closedir(dp);
+        set_err(err_buf, err_cap, "out of memory scanning install directory");
+        return -3;
+    }
+    size_t mod_cnt = 0U;
+    int scan_rc = 0;
+    struct dirent *de = NULL;
+    while ((de = readdir(dp)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        size_t nlen = strlen(de->d_name);
+        if (nlen == 0U || nlen > 255U || strchr(de->d_name, '/') != NULL ||
+            strcmp(de->d_name, "..") == 0) {
+            set_err(err_buf, err_cap, "unsafe entry name rejected in install directory");
+            scan_rc = -2;
+            break;
+        }
+        struct stat est;
+        if (fstatat(dirfd(dp), de->d_name, &est, AT_SYMLINK_NOFOLLOW) != 0) {
+            set_err(err_buf, err_cap, "failed stat on install directory entry");
+            scan_rc = -2;
+            break;
+        }
+        if (S_ISLNK(est.st_mode)) {
+            set_err(err_buf, err_cap, "symlink rejected inside install directory");
+            scan_rc = -2;
+            break;
+        }
+        if (S_ISDIR(est.st_mode)) {
+            set_err(err_buf, err_cap, "subdirectory rejected inside install directory");
+            scan_rc = -2;
+            break;
+        }
+        if (!S_ISREG(est.st_mode)) {
+            set_err(err_buf, err_cap, "non-regular file (FIFO/device/socket) rejected inside install directory");
+            scan_rc = -2;
+            break;
+        }
+        if (indir_validate_filename(de->d_name) != 0) {
+            set_err(err_buf, err_cap, "--in-dir allows only safe regular .hap/.hsp files");
+            scan_rc = -4;
+            break;
+        }
+        if (mod_cnt >= PKG_MAX_APP_CHILDREN) {
+            set_err(err_buf, err_cap, "install directory exceeds maximum supported module count (64)");
+            scan_rc = -23;
+            break;
+        }
+        mod_names[mod_cnt] = (char *)malloc(nlen + 1U);
+        if (!mod_names[mod_cnt]) {
+            set_err(err_buf, err_cap, "out of memory recording module filename");
+            scan_rc = -3;
+            break;
+        }
+        memcpy(mod_names[mod_cnt], de->d_name, nlen + 1U);
+        mod_cnt++;
+    }
+
+    if (scan_rc == 0 && mod_cnt == 0U) {
+        set_err(err_buf, err_cap, "install directory contains no installable .hap/.hsp modules");
+        scan_rc = -23;
+    }
+    if (scan_rc != 0) {
+        for (size_t i = 0U; i < mod_cnt; ++i) free(mod_names[i]);
+        free(mod_names);
+        closedir(dp);
+        return scan_rc;
+    }
+
+    qsort(mod_names, mod_cnt, sizeof(char *), cmp_str_ptr);
+    for (size_t i = 0U; i < mod_cnt; ++i) {
+        for (size_t j = i + 1U; j < mod_cnt; ++j) {
+            if (streq_icase(mod_names[i], mod_names[j])) {
+                for (size_t k = 0U; k < mod_cnt; ++k) free(mod_names[k]);
+                free(mod_names);
+                closedir(dp);
+                set_err(err_buf, err_cap, "--in-dir contains case-insensitive duplicate filename");
+                return -4;
+            }
+        }
+    }
+
+    const char *cert_dir = (cfg->cert_dir && cfg->cert_dir[0])
+                               ? cfg->cert_dir
+                               : "/data/service/el1/public/dijun_hap_installd/certs";
+    const char *work_root = (cfg->work_root && cfg->work_root[0])
+                                ? cfg->work_root
+                                : "/data/service/el1/public/dijun_pkg_stage";
+    if (mkdir_p_mode(work_root, 0755) != 0) {
+        for (size_t i = 0U; i < mod_cnt; ++i) free(mod_names[i]);
+        free(mod_names);
+        closedir(dp);
+        set_err(err_buf, err_cap, "cannot create staging directory");
+        return -3;
+    }
+
+    /* Fixed reusable bucket dir (<work_root>/indir_b00) pre-created by init on device:
+     * guarantees zero dir:rmdir SELinux AVC on Enforcing=1 while host tests clean up cleanly. */
+    char bucket_dir[512];
+    if (snprintf(bucket_dir, sizeof(bucket_dir), "%s/indir_b00", work_root) >= (int)sizeof(bucket_dir)) {
+        for (size_t i = 0U; i < mod_cnt; ++i) free(mod_names[i]);
+        free(mod_names);
+        closedir(dp);
+        set_err(err_buf, err_cap, "--in-dir work bucket path too long");
+        return -3;
+    }
+    int created_bucket_dir = 0;
+    if (mkdir(bucket_dir, 0755) == 0) {
+        created_bucket_dir = 1;
+    } else if (errno == EEXIST) {
+        int bchk = open(bucket_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (bchk < 0) {
+            for (size_t i = 0U; i < mod_cnt; ++i) free(mod_names[i]);
+            free(mod_names);
+            closedir(dp);
+            set_err(err_buf, err_cap, "--in-dir bucket_dir is not a real directory");
+            return -3;
+        }
+        close(bchk);
+    } else {
+        for (size_t i = 0U; i < mod_cnt; ++i) free(mod_names[i]);
+        free(mod_names);
+        closedir(dp);
+        set_err(err_buf, err_cap, "cannot create --in-dir bucket directory");
+        return -3;
+    }
+    indir_unlink_regular_files_only(bucket_dir);
+
+    typedef struct {
+        char    path[640];
+        uint8_t is_inter_app_hsp;
+    } indir_staged_t;
+
+    indir_staged_t *staged = (indir_staged_t *)calloc(PKG_MAX_APP_CHILDREN, sizeof(*staged));
+    if (!staged) {
+        for (size_t i = 0U; i < mod_cnt; ++i) free(mod_names[i]);
+        free(mod_names);
+        closedir(dp);
+#ifndef __OHOS__
+        if (created_bucket_dir) (void)rmdir(bucket_dir);
+#endif
+        set_err(err_buf, err_cap, "out of memory staging --in-dir modules");
+        return -23;
+    }
+
+    int rc = 0;
+    uint32_t staged_cnt = 0U;
+    uint32_t bucket_mod_cnt = 0U;
+    uint32_t entry_mod_cnt = 0U;
+    int certs_checked = 0;
+    pkg_direct_kind_t first_kind = PKG_KIND_INVALID;
+    char primary_bundle[192] = "";
+    char first_shsp_bundle[192] = "";
+    uint32_t seq = __atomic_fetch_add(&g_pkg_tmp_seq, 1U, __ATOMIC_RELAXED);
+
+    /* Phase 1: Pinned openat + bounded stream copy + full pre-flight inspect + stage to work_root */
+    for (size_t i = 0U; i < mod_cnt; ++i) {
+        int ext_hsp = has_suffix_icase(mod_names[i], ".hsp");
+        int mfd = openat(dirfd(dp), mod_names[i], O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (mfd < 0) {
+            set_err(err_buf, err_cap, "failed safely opening module in install directory");
+            rc = -23;
+            goto indir_cleanup;
+        }
+        struct stat mst;
+        if (fstat(mfd, &mst) != 0 || !S_ISREG(mst.st_mode) || mst.st_size < 22 ||
+            (uint64_t)mst.st_size > PKG_MAX_ARCHIVE_BYTES) {
+            close(mfd);
+            set_err(err_buf, err_cap, "module file invalid or exceeds 4095 MiB limit");
+            rc = -23;
+            goto indir_cleanup;
+        }
+        char raw_p[640];
+        if (snprintf(raw_p, sizeof(raw_p), "%s/indir_raw_%ld_%u_%02zu.%s",
+                     work_root, (long)getpid(), seq, i, ext_hsp ? "hsp" : "hap") >= (int)sizeof(raw_p)) {
+            close(mfd);
+            set_err(err_buf, err_cap, "--in-dir raw temp path too long");
+            rc = -24;
+            goto indir_cleanup;
+        }
+        int cp_rc = stream_copy_fd_to_file_64k(mfd, raw_p);
+        close(mfd);
+        if (cp_rc != 0) {
+            (void)unlink(raw_p);
+            set_err(err_buf, err_cap, "failed staging module from install directory");
+            rc = -23;
+            goto indir_cleanup;
+        }
+
+        pkg_direct_info_t cinfo;
+        int irc = inspect_hmos_module_path(raw_p, mod_names[i], cert_dir,
+                                           &cinfo, err_buf, err_cap);
+        if (irc != 0) {
+            (void)unlink(raw_p);
+            rc = (irc == -6) ? -28 : -23;
+            goto indir_cleanup;
+        }
+        if (cinfo.has_code_protect_enc) {
+            (void)unlink(raw_p);
+            set_err(err_buf, err_cap, "CODE_PROTECT_ENCRYPTED module rejected in --in-dir");
+            rc = -28;
+            goto indir_cleanup;
+        }
+        if (cinfo.kind != PKG_KIND_HMOS_COMMERCIAL_HAP &&
+            cinfo.kind != PKG_KIND_HMOS_SIDELOAD_HAP &&
+            cinfo.kind != PKG_KIND_HMOS_SIDELOAD_HSP) {
+            (void)unlink(raw_p);
+            set_err(err_buf, err_cap, "--in-dir contains unsupported module kind");
+            rc = -23;
+            goto indir_cleanup;
+        }
+        if (!cinfo.bundle_or_pkg[0]) {
+            (void)unlink(raw_p);
+            set_err(err_buf, err_cap, "--in-dir module missing bundleName");
+            rc = -23;
+            goto indir_cleanup;
+        }
+        if (first_kind == PKG_KIND_INVALID) first_kind = cinfo.kind;
+
+        int is_hsp = (strcmp(cinfo.module_type, "shared") == 0 || ext_hsp);
+        int use_shared_flag = is_inter_app_shared_hsp(is_hsp, cinfo.bundle_type);
+        const char *ext = is_hsp ? "hsp" : "hap";
+
+        if (use_shared_flag) {
+            if (!first_shsp_bundle[0]) {
+                snprintf(first_shsp_bundle, sizeof(first_shsp_bundle), "%s", cinfo.bundle_or_pkg);
+            }
+        } else {
+            if (!primary_bundle[0]) {
+                snprintf(primary_bundle, sizeof(primary_bundle), "%s", cinfo.bundle_or_pkg);
+            } else if (strcmp(primary_bundle, cinfo.bundle_or_pkg) != 0) {
+                (void)unlink(raw_p);
+                set_err(err_buf, err_cap,
+                        "--in-dir contains mixed bundleName non-shared modules (Fail-Closed)");
+                rc = -23;
+                goto indir_cleanup;
+            }
+            if (strcmp(cinfo.module_type, "entry") == 0) {
+                entry_mod_cnt++;
+                if (entry_mod_cnt > 1U) {
+                    (void)unlink(raw_p);
+                    set_err(err_buf, err_cap, "--in-dir contains duplicate entry modules");
+                    rc = -23;
+                    goto indir_cleanup;
+                }
+            }
+        }
+
+        char dst_p[640];
+        if (use_shared_flag) {
+            if (snprintf(dst_p, sizeof(dst_p), "%s/indir_shsp_%ld_%u_%02zu.hsp",
+                         work_root, (long)getpid(), seq, i) >= (int)sizeof(dst_p)) {
+                (void)unlink(raw_p);
+                set_err(err_buf, err_cap, "--in-dir shared HSP staging path too long");
+                rc = -23;
+                goto indir_cleanup;
+            }
+        } else {
+            if (snprintf(dst_p, sizeof(dst_p), "%s/mod_%02zu.%s",
+                         bucket_dir, i, ext) >= (int)sizeof(dst_p)) {
+                (void)unlink(raw_p);
+                set_err(err_buf, err_cap, "--in-dir module staging path too long");
+                rc = -23;
+                goto indir_cleanup;
+            }
+        }
+
+        int can_passthrough = (cinfo.kind == PKG_KIND_HMOS_COMMERCIAL_HAP && cinfo.has_valid_codesign);
+        if (can_passthrough) {
+            if (rename(raw_p, dst_p) != 0) {
+                if (errno != EXDEV || stream_copy_file_64k(raw_p, dst_p) != 0) {
+                    (void)unlink(raw_p);
+                    (void)unlink(dst_p);
+                    set_err(err_buf, err_cap, "failed staging pre-signed module from --in-dir");
+                    rc = -24;
+                    goto indir_cleanup;
+                }
+                (void)unlink(raw_p);
+            }
+            out_res->passthrough_modules++;
+        } else {
+            if (!certs_checked) {
+                if (check_sovereign_signing_certs(cert_dir, err_buf, err_cap) != 0) {
+                    (void)unlink(raw_p);
+                    rc = -25;
+                    goto indir_cleanup;
+                }
+                certs_checked = 1;
+            }
+            char aln_p[640];
+            if (snprintf(aln_p, sizeof(aln_p), "%s/indir_aln_%ld_%u_%02zu.%s",
+                         work_root, (long)getpid(), seq, i, ext) >= (int)sizeof(aln_p)) {
+                (void)unlink(raw_p);
+                set_err(err_buf, err_cap, "--in-dir aligned temp path too long");
+                rc = -24;
+                goto indir_cleanup;
+            }
+            uint32_t realn = 0U;
+            int r1 = pkg_direct_repack_align_4k(raw_p, aln_p, &realn, err_buf, err_cap);
+            (void)unlink(raw_p);
+            if (r1 != 0) {
+                (void)unlink(aln_p);
+                rc = -24;
+                goto indir_cleanup;
+            }
+            int s2 = pkg_direct_sign_hmos_module(aln_p, dst_p, cert_dir, cinfo.bundle_or_pkg,
+                                                 cfg->signing_time_utc, err_buf, err_cap);
+            (void)unlink(aln_p);
+            if (s2 != 0) {
+                (void)unlink(dst_p);
+                rc = -25;
+                goto indir_cleanup;
+            }
+            out_res->realigned_entries += realn;
+            out_res->signed_modules++;
+        }
+
+        snprintf(staged[staged_cnt].path, sizeof(staged[staged_cnt].path), "%s", dst_p);
+        staged[staged_cnt].is_inter_app_hsp = use_shared_flag ? 1U : 0U;
+        staged_cnt++;
+        if (!use_shared_flag) bucket_mod_cnt++;
+    }
+
+    out_res->kind = (mod_cnt > 1U) ? PKG_KIND_HMOS_MULTI_APP : first_kind;
+    snprintf(out_res->bundle_or_pkg, sizeof(out_res->bundle_or_pkg), "%s",
+             primary_bundle[0] ? primary_bundle : first_shsp_bundle);
+
+    /* Phase 2: Atomic installation: inter-app shared HSPs first (-s), then bundle bucket (-p) */
+    for (uint32_t idx = 0U; idx < staged_cnt; ++idx) {
+        if (!staged[idx].is_inter_app_hsp) continue;
+        const char *hsp_argv[] = { "/system/bin/bm", "install", "-r", "-s", staged[idx].path, "-u", "100", NULL };
+        if (run_subproc_cmd(cfg, hsp_argv) != 0) {
+            set_err(err_buf, err_cap, "bm install -s inter-app HSP failed");
+            rc = -26;
+            goto indir_cleanup;
+        }
+        out_res->bm_invocations++;
+    }
+
+    if (bucket_mod_cnt > 0U) {
+        const char *hap_argv[] = { "/system/bin/bm", "install", "-r", "-p", bucket_dir, "-u", "100", NULL };
+        if (run_subproc_cmd(cfg, hap_argv) != 0) {
+            set_err(err_buf, err_cap, "bm install -p multi-module directory failed");
+            rc = -27;
+            goto indir_cleanup;
+        }
+        out_res->bm_invocations++;
+    }
+
+    snprintf(out_res->staged_output_path, sizeof(out_res->staged_output_path), "%.*s",
+             (int)(sizeof(out_res->staged_output_path) - 1U),
+             (bucket_mod_cnt > 0U) ? bucket_dir : work_root);
+
+indir_cleanup:
+    for (size_t i = 0U; i < mod_cnt; ++i) free(mod_names[i]);
+    free(mod_names);
+    closedir(dp);
+    for (uint32_t idx = 0U; idx < staged_cnt; ++idx) {
+        if (staged[idx].path[0]) (void)unlink(staged[idx].path);
+    }
+    indir_unlink_regular_files_only(bucket_dir);
+#ifndef __OHOS__
+    if (created_bucket_dir) (void)rmdir(bucket_dir);
+#else
+    (void)created_bucket_dir;
+#endif
+    out_res->staging_cleaned = 1U;
+    free(staged);
+    return rc;
+}
+
+int pkg_direct_install_dir(const pkg_direct_cfg_t *cfg, const char *dir_path,
+                           pkg_direct_result_t *out_res,
+                           char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0U) err_buf[0] = '\0';
+    if (!cfg || !dir_path || !dir_path[0] || !out_res) {
+        set_err(err_buf, err_cap, "invalid directory install arguments");
+        return -1;
+    }
+    memset(out_res, 0, sizeof(*out_res));
+    out_res->kind = PKG_KIND_HMOS_MULTI_APP;
+    int dfd = open_dir_nofollow_walk(dir_path, err_buf, err_cap);
+    if (dfd < 0) {
+        return dfd;
+    }
+    int rc = pkg_direct_install_dir_fd(cfg, dfd, dir_path, out_res, err_buf, err_cap);
+    close(dfd);
+    return rc;
+}
+
+static int pkg_direct_install_fd_impl(const pkg_direct_cfg_t *cfg, int pkg_fd,
+                                      const char *display_path, const char *orig_path_opt,
+                                      pkg_direct_result_t *out_res,
+                                      char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0U) err_buf[0] = '\0';
+    if (!cfg || pkg_fd < 0 || !out_res) return -1;
+    memset(out_res, 0, sizeof(*out_res));
+
+    struct stat pkg_st;
+    if (fstat(pkg_fd, &pkg_st) != 0 || !S_ISREG(pkg_st.st_mode)) {
+        set_err(err_buf, err_cap, "package fd must reference a regular file");
+        return -2;
+    }
+    if (pkg_st.st_size < 22 || (uint64_t)pkg_st.st_size > PKG_MAX_ARCHIVE_BYTES) {
+        set_err(err_buf, err_cap, "package size invalid or exceeds 4095 MiB (4,293,918,720 B) limit");
+        return -2;
+    }
+    uint64_t pkg_sz = (uint64_t)pkg_st.st_size;
+    const char *hint = display_path ? display_path : "";
 
     const char *cert_dir = (cfg->cert_dir && cfg->cert_dir[0])
                                ? cfg->cert_dir
@@ -2206,7 +3117,7 @@ int pkg_direct_install_file(const pkg_direct_cfg_t *cfg, const char *pkg_path,
                                 : "/data/service/el1/public/dijun_pkg_stage";
 
     pkg_direct_info_t info;
-    if (pkg_direct_inspect(pkg_path, cert_dir, &info, err_buf, err_cap) != 0) {
+    if (pkg_direct_inspect_fd(pkg_fd, hint, cert_dir, &info, err_buf, err_cap) != 0) {
         return -2;
     }
     out_res->kind = info.kind;
@@ -2217,13 +3128,29 @@ int pkg_direct_install_file(const pkg_direct_cfg_t *cfg, const char *pkg_path,
         return -3;
     }
 
-    /* Route 1: Commercial / pre-signed .hap or .hsp (incl. atomicService) -> zero-key direct bm install */
+    /* Route 1: Commercial / pre-signed .hap or .hsp (incl. atomicService) -> stage pinned fd -> bm install */
     if (info.kind == PKG_KIND_HMOS_COMMERCIAL_HAP) {
-        int is_hsp = (strcmp(info.module_type, "shared") == 0 || has_suffix_icase(pkg_path, ".hsp"));
+        int is_hsp = (strcmp(info.module_type, "shared") == 0 || has_suffix_icase(hint, ".hsp"));
         int use_shared_flag = is_inter_app_shared_hsp(is_hsp, info.bundle_type);
         const char *flag = use_shared_flag ? "-s" : "-p";
-        const char *argv[] = { "/system/bin/bm", "install", "-r", flag, pkg_path, "-u", "100", NULL };
-        if (run_subproc_cmd(cfg, argv) != 0) {
+        const char *ext = is_hsp ? "hsp" : "hap";
+        uint32_t seq = __atomic_fetch_add(&g_pkg_tmp_seq, 1U, __ATOMIC_RELAXED);
+        char staged_p[640];
+        if (snprintf(staged_p, sizeof(staged_p), "%s/pass_%ld_%u.%s",
+                     work_root, (long)getpid(), seq, ext) >= (int)sizeof(staged_p)) {
+            set_err(err_buf, err_cap, "staging path too long");
+            return -10;
+        }
+        if (lseek(pkg_fd, 0, SEEK_SET) < 0 ||
+            stream_copy_fd_to_file_64k_bounded(pkg_fd, staged_p, PKG_MAX_ARCHIVE_BYTES) != 0) {
+            set_err(err_buf, err_cap, "failed staging pre-signed package from pinned fd");
+            return -10;
+        }
+        const char *argv[] = { "/system/bin/bm", "install", "-r", flag, staged_p, "-u", "100", NULL };
+        int bm_rc = run_subproc_cmd(cfg, argv);
+        (void)unlink(staged_p);
+        out_res->staging_cleaned = 1U;
+        if (bm_rc != 0) {
             set_err(err_buf, err_cap, use_shared_flag ? "bm install -s commercial HSP failed"
                                                       : "bm install commercial HAP/in-app HSP failed");
             return -10;
@@ -2231,7 +3158,7 @@ int pkg_direct_install_file(const pkg_direct_cfg_t *cfg, const char *pkg_path,
         out_res->bm_invocations = 1U;
         out_res->passthrough_modules = 1U;
         snprintf(out_res->staged_output_path, sizeof(out_res->staged_output_path), "%.*s",
-                 (int)(sizeof(out_res->staged_output_path) - 1U), pkg_path);
+                 (int)(sizeof(out_res->staged_output_path) - 1U), staged_p);
         return 0;
     }
 
@@ -2252,7 +3179,7 @@ int pkg_direct_install_file(const pkg_direct_cfg_t *cfg, const char *pkg_path,
         }
 
         uint32_t realigned = 0U;
-        if (pkg_direct_repack_align_4k(pkg_path, aligned_p, &realigned, err_buf, err_cap) != 0) {
+        if (repack_align_4k_fd(pkg_fd, pkg_sz, aligned_p, &realigned, err_buf, err_cap) != 0) {
             (void)unlink(aligned_p);
             return -11;
         }
@@ -2285,6 +3212,7 @@ int pkg_direct_install_file(const pkg_direct_cfg_t *cfg, const char *pkg_path,
             }
         }
         (void)unlink(signed_p);
+        out_res->staging_cleaned = 1U;
         if (bm_rc != 0) {
             return bm_rc;
         }
@@ -2292,94 +3220,38 @@ int pkg_direct_install_file(const pkg_direct_cfg_t *cfg, const char *pkg_path,
         return 0;
     }
 
-    /* Route 4: Streaming Multi-module .app archive (.hsp shared modules + .hap entry/feature/atomicService).
-     * Two-phase execution (zero whole-.app or whole-child malloc):
-     *   Phase 1: Stream-extract each child to tmp_dir, inspect via fd pread (reject ZipSlip /
-     *            duplicates / codeProtect / tampered signatures fail-closed before any bm install);
-     *            passthrough commercial plaintext children verbatim via O(1) rename; 4K-align and
-     *            re-sign unsigned children stream-wise.
-     *   Phase 2: Invoke bm install -s for inter-app .hsp then bm install -p <bucket_dir> atomically.
-     *   Cleanup: Guaranteed safe recursive cleanup of all temporary staging files/directories. */
+    /* Route 4: Streaming Multi-module .app archive (reads directly from pinned pkg_fd via pread) */
     if (info.kind == PKG_KIND_HMOS_MULTI_APP) {
-        uint64_t app_sz = 0ULL;
-        int app_fd = open_regular_pkg_fd(pkg_path, &app_sz);
-        if (app_fd < 0) {
-            set_err(err_buf, err_cap, "cannot read .app archive");
-            return -20;
-        }
-
         hap_reader_t app_r;
         hap_fd_reader_ctx_t app_fctx;
-        hap_reader_init_fd(&app_r, &app_fctx, app_fd, app_sz);
+        hap_reader_init_fd(&app_r, &app_fctx, pkg_fd, pkg_sz);
 
         hap_layout_t lay;
         if (hap_parse_layout_reader(&app_r, &lay) != 0) {
-            close(app_fd);
             set_err(err_buf, err_cap, "invalid .app ZIP layout");
             return -21;
         }
         zip_cd_list_t cd_list;
         if (parse_cd_items_reader(&app_r, &lay, &cd_list, err_buf, err_cap) != 0) {
-            close(app_fd);
             return -22;
         }
 
-        uint32_t app_seq = __atomic_fetch_add(&g_pkg_tmp_seq, 1U, __ATOMIC_RELAXED);
-        char app_work_dir[448], bundle_dir[512], hsp_dir[512], tmp_dir[512];
-        if (snprintf(app_work_dir, sizeof(app_work_dir), "%s/app_work_%ld_%u",
-                     work_root, (long)getpid(), app_seq) >= (int)sizeof(app_work_dir) ||
-            snprintf(bundle_dir, sizeof(bundle_dir), "%s/haps", app_work_dir) >= (int)sizeof(bundle_dir) ||
-            snprintf(hsp_dir, sizeof(hsp_dir), "%s/hsps", app_work_dir) >= (int)sizeof(hsp_dir) ||
-            snprintf(tmp_dir, sizeof(tmp_dir), "%s/tmp", app_work_dir) >= (int)sizeof(tmp_dir)) {
+        hmos_batch_ctx_t batch;
+        int init_needs_backfill = (strcmp(out_res->bundle_or_pkg, "com.ohos.app.bundle") == 0 ||
+                                   out_res->bundle_or_pkg[0] == '\0') ? 1 : 0;
+        int r4_rc = hmos_batch_init(&batch, work_root, init_needs_backfill, err_buf, err_cap);
+        if (r4_rc != 0) {
             free_cd_list(&cd_list);
-            close(app_fd);
-            set_err(err_buf, err_cap, ".app staging path too long");
-            return -23;
-        }
-        if (mkdir_p_mode(bundle_dir, 0755) != 0 ||
-            mkdir_p_mode(hsp_dir, 0755) != 0 ||
-            mkdir_p_mode(tmp_dir, 0755) != 0) {
-            cleanup_dir_tree_safe(app_work_dir, 0);
-            free_cd_list(&cd_list);
-            close(app_fd);
-            set_err(err_buf, err_cap, "cannot create .app staging subdirectories");
-            return -23;
+            return r4_rc;
         }
 
-        typedef struct {
-            char    path[640];
-            uint8_t is_hsp;
-        } staged_child_t;
-
-        typedef struct {
-            char     bundle_name[192];
-            char     bundle_type[32];
-            char     dir_path[576];
-            uint32_t module_cnt;
-        } bundle_bucket_t;
-
-        staged_child_t *staged = (staged_child_t *)calloc(PKG_MAX_APP_CHILDREN, sizeof(staged_child_t));
-        bundle_bucket_t *buckets = (bundle_bucket_t *)calloc(PKG_MAX_APP_CHILDREN, sizeof(bundle_bucket_t));
         uint8_t *io_buf = (uint8_t *)malloc(PKG_STREAM_CHUNK_BYTES);
-        if (!staged || !buckets || !io_buf) {
-            free(staged);
-            free(buckets);
-            free(io_buf);
-            cleanup_dir_tree_safe(app_work_dir, 0);
+        if (!io_buf) {
+            hmos_batch_cleanup(&batch, out_res);
             free_cd_list(&cd_list);
-            close(app_fd);
             set_err(err_buf, err_cap, "out of memory preparing .app children");
             return -23;
         }
-
-        int r4_rc = 0;
-        uint32_t staged_cnt = 0U;
-        uint32_t staged_hap_cnt = 0U;
-        uint32_t staged_hsp_cnt = 0U;
-        uint32_t bucket_cnt = 0U;
-        int certs_checked = 0;
-        int needs_bundle_backfill = (strcmp(out_res->bundle_or_pkg, "com.ohos.app.bundle") == 0 ||
-                                     out_res->bundle_or_pkg[0] == '\0') ? 1 : 0;
 
         for (size_t i = 0U; i < cd_list.count; ++i) {
             const char *cname_entry = cd_item_name(&cd_list, i);
@@ -2388,7 +3260,7 @@ int pkg_direct_install_file(const pkg_direct_cfg_t *cfg, const char *pkg_path,
             int ext_hsp = has_suffix_icase_n(cname_entry, cname_len, ".hsp");
             if (!ext_hap && !ext_hsp) continue;
 
-            if (staged_cnt >= PKG_MAX_APP_CHILDREN) {
+            if (batch.staged_cnt >= PKG_MAX_APP_CHILDREN) {
                 set_err(err_buf, err_cap, ".app exceeds maximum supported child module count");
                 r4_rc = -23;
                 goto route4_cleanup;
@@ -2397,7 +3269,7 @@ int pkg_direct_install_file(const pkg_direct_cfg_t *cfg, const char *pkg_path,
             const char *ext_init = ext_hsp ? "hsp" : "hap";
             char raw_p[640];
             if (snprintf(raw_p, sizeof(raw_p), "%s/raw_%02u.%s",
-                         tmp_dir, staged_cnt, ext_init) >= (int)sizeof(raw_p)) {
+                         batch.tmp_dir, batch.staged_cnt, ext_init) >= (int)sizeof(raw_p)) {
                 set_err(err_buf, err_cap, "child temp path too long");
                 r4_rc = -24;
                 goto route4_cleanup;
@@ -2408,184 +3280,34 @@ int pkg_direct_install_file(const pkg_direct_cfg_t *cfg, const char *pkg_path,
                 goto route4_cleanup;
             }
 
-            pkg_direct_info_t cinfo;
-            int irc = inspect_hmos_module_path(raw_p, cname_entry, cert_dir,
-                                               &cinfo, err_buf, err_cap);
-            if (irc != 0) {
-                (void)unlink(raw_p);
-                r4_rc = (irc == -6) ? -28 : -23;
+            r4_rc = hmos_batch_add_raw_module(&batch, cfg, cert_dir, raw_p, cname_entry,
+                                              ext_hsp, info.bundle_or_pkg,
+                                              out_res, err_buf, err_cap);
+            if (r4_rc != 0) {
                 goto route4_cleanup;
             }
-
-            if (needs_bundle_backfill && cinfo.bundle_or_pkg[0]) {
-                snprintf(out_res->bundle_or_pkg, sizeof(out_res->bundle_or_pkg), "%s", cinfo.bundle_or_pkg);
-                needs_bundle_backfill = 0;
-            }
-
-            int is_hsp = (strcmp(cinfo.module_type, "shared") == 0 || ext_hsp);
-            int use_shared_flag = is_inter_app_shared_hsp(is_hsp, cinfo.bundle_type);
-            const char *ext = is_hsp ? "hsp" : "hap";
-            const char *target_dir = hsp_dir;
-
-            if (!use_shared_flag) {
-                const char *bname = cinfo.bundle_or_pkg[0] ? cinfo.bundle_or_pkg : out_res->bundle_or_pkg;
-                const char *btype = cinfo.bundle_type[0] ? cinfo.bundle_type : "app";
-                uint32_t b_idx = bucket_cnt;
-                for (uint32_t k = 0U; k < bucket_cnt; ++k) {
-                    if (strcmp(buckets[k].bundle_name, bname) == 0 &&
-                        strcmp(buckets[k].bundle_type, btype) == 0) {
-                        b_idx = k;
-                        break;
-                    }
-                }
-                if (b_idx == bucket_cnt) {
-                    snprintf(buckets[b_idx].bundle_name, sizeof(buckets[b_idx].bundle_name), "%s", bname);
-                    snprintf(buckets[b_idx].bundle_type, sizeof(buckets[b_idx].bundle_type), "%s", btype);
-                    if (snprintf(buckets[b_idx].dir_path, sizeof(buckets[b_idx].dir_path),
-                                 "%s/b_%02u", bundle_dir, b_idx) >= (int)sizeof(buckets[b_idx].dir_path) ||
-                        mkdir_p_mode(buckets[b_idx].dir_path, 0755) != 0) {
-                        (void)unlink(raw_p);
-                        set_err(err_buf, err_cap, "cannot create per-bundle .app staging directory");
-                        r4_rc = -23;
-                        goto route4_cleanup;
-                    }
-                    bucket_cnt++;
-                }
-                buckets[b_idx].module_cnt++;
-                target_dir = buckets[b_idx].dir_path;
-            }
-
-            char dst_p[640];
-            if (snprintf(dst_p, sizeof(dst_p), "%s/mod_%02u.%s",
-                         target_dir, staged_cnt, ext) >= (int)sizeof(dst_p)) {
-                (void)unlink(raw_p);
-                set_err(err_buf, err_cap, "child module staging path too long");
-                r4_rc = -23;
-                goto route4_cleanup;
-            }
-
-            /* Passthrough pre-signed plaintext commercial (or valid aligned self-signed) child verbatim! */
-            int can_passthrough = (cinfo.kind == PKG_KIND_HMOS_COMMERCIAL_HAP && cinfo.has_valid_codesign);
-            if (can_passthrough) {
-                if (rename(raw_p, dst_p) != 0) {
-                    if (errno != EXDEV || stream_copy_file_64k(raw_p, dst_p) != 0) {
-                        (void)unlink(raw_p);
-                        set_err(err_buf, err_cap, "failed staging pre-signed child module from .app");
-                        r4_rc = -24;
-                        goto route4_cleanup;
-                    }
-                    (void)unlink(raw_p);
-                }
-                out_res->passthrough_modules++;
-            } else {
-                if (!certs_checked) {
-                    if (check_sovereign_signing_certs(cert_dir, err_buf, err_cap) != 0) {
-                        (void)unlink(raw_p);
-                        r4_rc = -25;
-                        goto route4_cleanup;
-                    }
-                    certs_checked = 1;
-                }
-                char aln_p[640];
-                if (snprintf(aln_p, sizeof(aln_p), "%s/aln_%02u.%s",
-                             tmp_dir, staged_cnt, ext) >= (int)sizeof(aln_p)) {
-                    (void)unlink(raw_p);
-                    set_err(err_buf, err_cap, "child temp path too long");
-                    r4_rc = -24;
-                    goto route4_cleanup;
-                }
-
-                uint32_t realn = 0U;
-                int r1 = pkg_direct_repack_align_4k(raw_p, aln_p, &realn, err_buf, err_cap);
-                (void)unlink(raw_p);
-                if (r1 != 0) {
-                    (void)unlink(aln_p);
-                    r4_rc = -24;
-                    goto route4_cleanup;
-                }
-
-                const char *child_bundle = cinfo.bundle_or_pkg[0] ? cinfo.bundle_or_pkg : info.bundle_or_pkg;
-                int r2 = pkg_direct_sign_hmos_module(aln_p, dst_p, cert_dir, child_bundle,
-                                                     cfg->signing_time_utc, err_buf, err_cap);
-                (void)unlink(aln_p);
-                if (r2 != 0) {
-                    r4_rc = -25;
-                    goto route4_cleanup;
-                }
-                out_res->realigned_entries += realn;
-                out_res->signed_modules++;
-            }
-
-            snprintf(staged[staged_cnt].path, sizeof(staged[staged_cnt].path), "%s", dst_p);
-            staged[staged_cnt].is_hsp = use_shared_flag ? 1U : 0U;
-            if (use_shared_flag) staged_hsp_cnt++;
-            else staged_hap_cnt++;
-            staged_cnt++;
         }
 
         free(io_buf);
         io_buf = NULL;
         free_cd_list(&cd_list);
-        close(app_fd);
-        app_fd = -1;
 
-        if (staged_cnt == 0U) {
+        if (batch.staged_cnt == 0U) {
             set_err(err_buf, err_cap, ".app archive contains no installable .hap/.hsp modules");
             r4_rc = -23;
             goto route4_cleanup;
         }
 
-        /* Phase 2: Install all inter-app shared .hsp modules first, then install each bundle directory atomically */
-        for (uint32_t idx = 0U; idx < staged_cnt; ++idx) {
-            if (!staged[idx].is_hsp) continue;
-            const char *hsp_argv[] = { "/system/bin/bm", "install", "-r", "-s", staged[idx].path, "-u", "100", NULL };
-            if (run_subproc_cmd(cfg, hsp_argv) != 0) {
-                set_err(err_buf, err_cap, "bm install -s child HSP failed");
-                r4_rc = -26;
-                goto route4_cleanup;
-            }
-            out_res->bm_invocations++;
-        }
-
-        for (uint32_t b = 0U; b < bucket_cnt; ++b) {
-            const char *hap_argv[] = { "/system/bin/bm", "install", "-r", "-p", buckets[b].dir_path, "-u", "100", NULL };
-            if (run_subproc_cmd(cfg, hap_argv) != 0) {
-                set_err(err_buf, err_cap, "bm install multi-HAP directory failed");
-                r4_rc = -27;
-                goto route4_cleanup;
-            }
-            out_res->bm_invocations++;
-        }
-
-        (void)staged_hap_cnt;
-        (void)staged_hsp_cnt;
-        const char *reported_dir = (bucket_cnt > 0U) ? buckets[0].dir_path : hsp_dir;
-        snprintf(out_res->staged_output_path, sizeof(out_res->staged_output_path), "%.*s",
-                 (int)(sizeof(out_res->staged_output_path) - 1U), reported_dir);
+        r4_rc = hmos_batch_commit(&batch, cfg, out_res, err_buf, err_cap);
 
 route4_cleanup:
         free(io_buf);
-        free(buckets);
-        free(staged);
         free_cd_list(&cd_list);
-        if (app_fd >= 0) close(app_fd);
-        cleanup_dir_tree_safe(app_work_dir, 0);
+        hmos_batch_cleanup(&batch, out_res);
         return r4_rc;
     }
 
-    /* Route 5 (Option 1 Native Android Container rgm_hmos via isulad + bms_broker SA 66816):
-     *   1. Stream-parse APK (<16 MiB RAM, APK v2/v3 sig + AXML + ARSC + HB-3 ABI + metadata)
-     *      via dijun_anco_apk_install_v3_core.c (ZERO whole-file malloc!)
-     *   2. Invoke /vendor/bin/dijun_anco_opt1_pkg_ctl (u:r:dijun_anco_container:s0, caps=[]):
-     *        - Streams validated APK over pipe -> /data/virt_service/rgm_hmos/anco_hmos_data/local/tmp/dijun_pkg_stage
-     *        - Calls native Huawei isulad (/ContainerService/List + /ContainerService/Exec)
-     *        - Runs /system/bin/sh -> /system/bin/cmd package install -r -S <bytes> < apk (ohos_lxc -> aoco_shell)
-     *        - Container PackageManagerService natively triggers AncoBmsBrokerAdapter -> host
-     *          bms_broker (SA 66816) SyncAncoNewData / SyncAncoAbilityInfo + SceneBoard desktop icon
-     *        - Atomically records /data/virt_service/installed/<pkg>.json & unlinks staged APK
-     *   3. ZERO defunct LXC dijun-anco-ctl, ZERO dijun_anco_lease_ctl, ZERO direct sqlite3 hack.
-     *   4. Guaranteed cleanup of temporary apk_v3_* directory on all success/failure paths.
-     */
+    /* Route 5 (Option 1 Native Android Container rgm_hmos via isulad + bms_broker SA 66816) */
     if (info.kind == PKG_KIND_ANDROID_APK) {
         const char *opt1_ctl = (cfg->opt1_pkg_ctl_bin && cfg->opt1_pkg_ctl_bin[0])
                                    ? cfg->opt1_pkg_ctl_bin
@@ -2623,13 +3345,28 @@ route4_cleanup:
             return -30;
         }
 
+        char staged_apk[512];
+        const char *v3_apk_path = orig_path_opt;
+        if (!v3_apk_path) {
+            if (snprintf(staged_apk, sizeof(staged_apk), "%s/input.apk", sa_stage_dir) >= (int)sizeof(staged_apk) ||
+                lseek(pkg_fd, 0, SEEK_SET) < 0 ||
+                stream_copy_fd_to_file_64k_bounded(pkg_fd, staged_apk, PKG_MAX_ARCHIVE_BYTES) != 0) {
+                char cln_err[128] = "";
+                int sa_cln_rc = cleanup_sa_stage_dir(sa_stage_dir, cln_err, sizeof(cln_err));
+                out_res->staging_cleaned = (sa_cln_rc == 0) ? 1U : 0U;
+                set_err(err_buf, err_cap, "failed staging APK from pinned fd");
+                return -30;
+            }
+            v3_apk_path = staged_apk;
+        }
+
         /* Step 1: Streaming 4 GiB APK v3 engine (AXML + ARSC + APK v2/v3 sig + HB-3 arm64 check) */
         int v3_rc = -1;
 #ifdef DIJUN_PKG_DIRECT_WITH_ANCO_V3
         {
             char *v3_argv[] = {
                 (char *)"dijun-anco-apk-install",
-                (char *)"--apk", (char *)pkg_path,
+                (char *)"--apk", (char *)v3_apk_path,
                 (char *)"--stage-dir", sa_stage_dir,
                 NULL
             };
@@ -2641,7 +3378,7 @@ route4_cleanup:
         {
             const char *v3_argv[] = {
                 "/vendor/bin/dijun-anco-apk-install",
-                "--apk", pkg_path,
+                "--apk", v3_apk_path,
                 "--stage-dir", sa_stage_dir,
                 NULL
             };
@@ -2725,7 +3462,7 @@ route4_cleanup:
             const char *opt1_argv[] = {
                 opt1_ctl, "install",
                 "--pkg", out_res->bundle_or_pkg,
-                "--apk-path", pkg_path,
+                "--apk-path", v3_apk_path,
                 "--record-json", rec_src,
                 "--isulad-sock", isulad_sock,
                 "--freezer-sock", freezer_sock,
@@ -2751,8 +3488,8 @@ route4_cleanup:
                 "--timeout", "90",
                 NULL
             };
-            ctl_rc = run_opt1_pkg_ctl_stream_apk(opt1_argv, pkg_path, cfg->opt1_timeout_ms,
-                                                 ctl_msg, sizeof(ctl_msg), &child_pid);
+            ctl_rc = run_opt1_pkg_ctl_stream_apk_fd(opt1_argv, pkg_fd, cfg->opt1_timeout_ms,
+                                                    ctl_msg, sizeof(ctl_msg), &child_pid);
         }
 
         char sa_clean_err[128] = "";
@@ -2924,4 +3661,29 @@ route4_cleanup:
 
     set_err(err_buf, err_cap, "unsupported package kind");
     return -40;
+}
+
+int pkg_direct_install_fd(const pkg_direct_cfg_t *cfg, int pkg_fd, const char *display_path,
+                          pkg_direct_result_t *out_res,
+                          char *err_buf, size_t err_cap) {
+    return pkg_direct_install_fd_impl(cfg, pkg_fd, display_path, NULL, out_res, err_buf, err_cap);
+}
+
+int pkg_direct_install_file(const pkg_direct_cfg_t *cfg, const char *pkg_path,
+                            pkg_direct_result_t *out_res,
+                            char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0U) err_buf[0] = '\0';
+    if (!cfg || !pkg_path || !out_res) return -1;
+    memset(out_res, 0, sizeof(*out_res));
+    uint64_t fsz = 0ULL;
+    int fd = open_regular_pkg_fd(pkg_path, &fsz);
+    if (fd < 0) {
+        set_err(err_buf, err_cap,
+                (fd == -2) ? "package size invalid or exceeds 4095 MiB (4,293,918,720 B) limit"
+                           : "cannot open package file");
+        return -2;
+    }
+    int rc = pkg_direct_install_fd_impl(cfg, fd, pkg_path, pkg_path, out_res, err_buf, err_cap);
+    close(fd);
+    return rc;
 }

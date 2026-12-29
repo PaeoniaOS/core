@@ -4,7 +4,9 @@ import {
   revokeUnclaimedRequest,
   cancelAbilityRequest,
   prepareClaimedRequestForWindowRecreate,
-  getInstallRequest
+  getInstallRequest,
+  inspectOrderedFiles,
+  inspectInstallUris
 } from "../model/InstallUriBus";
 import type { InstallRequestRecord } from "../model/InstallUriBus";
 import {
@@ -46,6 +48,210 @@ function createPerAbilityLocalStorage(requestId: string): any {
   return fallback;
 }
 
+export function isLoadContentError(err: any): { failed: boolean; code: number } {
+  if (err === undefined || err === null || err === false) {
+    return { failed: false, code: 0 };
+  }
+  if (err === true) {
+    return { failed: true, code: -1 };
+  }
+  if (typeof err === "number") {
+    if (err === 0) return { failed: false, code: 0 };
+    return { failed: true, code: Number.isNaN(err) ? -1 : err };
+  }
+  if (typeof err === "string") {
+    const trimmed = err.trim();
+    if (trimmed === "" || trimmed === "0") {
+      return { failed: false, code: 0 };
+    }
+    const parsed = Number(trimmed);
+    return { failed: true, code: Number.isFinite(parsed) && parsed !== 0 ? parsed : -1 };
+  }
+  if (typeof err === "object") {
+    if (typeof err.code === "number") {
+      if (err.code === 0) return { failed: false, code: 0 };
+      return { failed: true, code: Number.isNaN(err.code) ? -1 : err.code };
+    }
+    if (typeof err.code === "string") {
+      const trimmed = err.code.trim();
+      if (trimmed === "0") return { failed: false, code: 0 };
+      if (trimmed.length > 0) {
+        const parsed = Number(trimmed);
+        return { failed: true, code: Number.isFinite(parsed) && parsed !== 0 ? parsed : -1 };
+      }
+    }
+    if (typeof err.code === "boolean") {
+      return err.code ? { failed: true, code: -1 } : { failed: false, code: 0 };
+    }
+    if (err.code !== undefined && err.code !== null && err.code !== "") {
+      return { failed: true, code: -1 };
+    }
+    if (err instanceof Error) {
+      return { failed: true, code: -1 };
+    }
+    const keys = Object.keys(err);
+    for (let i = 0; i < keys.length; ++i) {
+      if (keys[i] !== "code") {
+        return { failed: true, code: -1 };
+      }
+    }
+  }
+  return { failed: false, code: 0 };
+}
+
+function isCapabilityProbeUri(uri: string): boolean {
+  return uri.trim().toLowerCase().indexOf("paeonia-install://") === 0;
+}
+
+function decodeUriBasename(uri: string): string {
+  const clean = String(uri || "").trim();
+  const slash = clean.lastIndexOf("/");
+  const raw = slash >= 0 && slash + 1 < clean.length ? clean.substring(slash + 1) : clean;
+  try {
+    return decodeURIComponent(raw);
+  } catch (_e) {
+    return raw;
+  }
+}
+
+function alignUrisByOrderedFiles(uris: string[], orderedFiles: string[]): string[] {
+  if (uris.length === 0 || orderedFiles.length === 0 || uris.length !== orderedFiles.length) {
+    return uris.slice();
+  }
+  const byName: Map<string, string> = new Map();
+  for (let i = 0; i < uris.length; ++i) {
+    const base = decodeUriBasename(uris[i]);
+    if (!base || byName.has(base)) return uris.slice();
+    byName.set(base, uris[i]);
+  }
+  const aligned: string[] = [];
+  for (let i = 0; i < orderedFiles.length; ++i) {
+    const u = byName.get(orderedFiles[i]);
+    if (!u) return uris.slice();
+    aligned.push(u);
+  }
+  return aligned;
+}
+
+interface ResolvedWantInstallUris {
+  uri: string;
+  uris: string[];
+  fromInDir: boolean;
+  fromStream: boolean;
+  streamConflict: boolean;
+  urisOverflow: boolean;
+}
+
+function resolveWantInstallUri(
+  want: any,
+  params: Record<string, any>
+): ResolvedWantInstallUris {
+  const inDirParam = typeof params.inDir === "string" && params.inDir.trim().length > 0
+    ? params.inDir.trim()
+    : (typeof params["--in-dir"] === "string" && params["--in-dir"].trim().length > 0
+      ? params["--in-dir"].trim()
+      : "");
+  const rawWantUri = (want && typeof want.uri === "string") ? want.uri.trim() : "";
+
+  if (rawWantUri.length > 0 && isCapabilityProbeUri(rawWantUri)) {
+    return {
+      uri: rawWantUri,
+      uris: [],
+      fromInDir: false,
+      fromStream: false,
+      streamConflict: false,
+      urisOverflow: false
+    };
+  }
+
+  /* Priority 1: OHOS/HMOS 7.0 UriPermMgr batch read-permission carrier
+   * want.parameters["ability.params.stream"] (string[], 1:1 with orderedFiles). */
+  const rawStream = params["ability.params.stream"];
+  if (Array.isArray(rawStream) && rawStream.length > 0) {
+    const streamInfo = inspectInstallUris(rawStream);
+    const firstStreamUri = streamInfo.items.length > 0 ? streamInfo.items[0] : "";
+    const wantMismatch = Boolean(
+      rawWantUri.length > 0 && (firstStreamUri.length === 0 || rawWantUri !== firstStreamUri)
+    );
+    const streamConflict = Boolean(
+      wantMismatch || streamInfo.hasInvalidEntry || firstStreamUri.length === 0
+    );
+    const primary = rawWantUri.length > 0 ? rawWantUri : firstStreamUri;
+    return {
+      uri: primary,
+      uris: streamInfo.items,
+      fromInDir: Boolean(inDirParam.length > 0 && (primary === inDirParam || streamInfo.items.length > 1)),
+      fromStream: true,
+      streamConflict,
+      urisOverflow: streamInfo.overflow
+    };
+  }
+
+  /* Priority 2: Legacy/compat fallback want.uris[] */
+  const rawWantUris = (want && Array.isArray(want.uris)) ? want.uris : undefined;
+  if (rawWantUris && rawWantUris.length > 0) {
+    const wantUrisInfo = inspectInstallUris(rawWantUris);
+    if (wantUrisInfo.items.length > 0 || wantUrisInfo.overflow) {
+      const primary = rawWantUri.length > 0 ? rawWantUri : wantUrisInfo.items[0];
+      const wantMismatch = Boolean(
+        rawWantUri.length > 0 &&
+        rawWantUri !== inDirParam &&
+        wantUrisInfo.items.indexOf(rawWantUri) < 0
+      );
+      return {
+        uri: primary,
+        uris: wantUrisInfo.items,
+        fromInDir: Boolean(inDirParam.length > 0 && (primary === inDirParam || wantUrisInfo.items.length > 1)),
+        fromStream: false,
+        streamConflict: wantMismatch,
+        urisOverflow: wantUrisInfo.overflow
+      };
+    }
+  }
+
+  /* Priority 3: Single-file want.uri */
+  if (rawWantUri.length > 0) {
+    const isDirOnly = Boolean(inDirParam.length > 0 && rawWantUri === inDirParam);
+    return {
+      uri: rawWantUri,
+      uris: isDirOnly ? [] : [rawWantUri],
+      fromInDir: isDirOnly,
+      fromStream: false,
+      streamConflict: false,
+      urisOverflow: false
+    };
+  }
+  if (inDirParam.length > 0) {
+    return {
+      uri: inDirParam,
+      uris: [],
+      fromInDir: true,
+      fromStream: false,
+      streamConflict: false,
+      urisOverflow: false
+    };
+  }
+  if (typeof params.uri === "string" && params.uri.trim().length > 0) {
+    const pUri = params.uri.trim();
+    return {
+      uri: pUri,
+      uris: isCapabilityProbeUri(pUri) ? [] : [pUri],
+      fromInDir: false,
+      fromStream: false,
+      streamConflict: false,
+      urisOverflow: false
+    };
+  }
+  return {
+    uri: "",
+    uris: [],
+    fromInDir: false,
+    fromStream: false,
+    streamConflict: false,
+    urisOverflow: false
+  };
+}
+
 let nextAbilityId = 0;
 
 export default class PackageDirectInstallAbility extends UIAbility {
@@ -75,23 +281,42 @@ export default class PackageDirectInstallAbility extends UIAbility {
 
   private captureWantRequest(want: any): InstallRequestRecord | undefined {
     try {
-      let uri = "";
-      if (want && typeof want.uri === "string" && want.uri.length > 0) {
-        uri = want.uri;
-      } else if (want && want.parameters && typeof want.parameters.uri === "string") {
-        uri = want.parameters.uri;
-      }
-      if (this.destroyed || !uri.trim()) return undefined;
-
       const params = (want && want.parameters && typeof want.parameters === "object")
         ? want.parameters
         : {};
+      const resolved = resolveWantInstallUri(want, params);
+      const uri = resolved.uri;
+      if (this.destroyed || !uri || isCapabilityProbeUri(uri)) return undefined;
+
       const callerBundle = typeof params["ohos.aafwk.param.callerBundleName"] === "string"
         ? params["ohos.aafwk.param.callerBundleName"]
         : (typeof params.source === "string" ? params.source : "");
-      const displayName = typeof params.displayName === "string"
+      const orderedInfo = inspectOrderedFiles(params.orderedFiles);
+      const cleanOrderedFiles = orderedInfo.items;
+      /* For official ability.params.stream, preserve exact sender order so InstallSheet
+       * verifies strict 1:1 parity with orderedFiles (Fail-Closed on misalignment). */
+      const alignedUris = resolved.fromStream
+        ? resolved.uris.slice()
+        : alignUrisByOrderedFiles(resolved.uris, cleanOrderedFiles);
+      const isMultiModule = Boolean(
+        params.isMultiModule === true ||
+        resolved.fromInDir ||
+        alignedUris.length > 1 ||
+        cleanOrderedFiles.length > 1
+      );
+      const versionName = typeof params.versionName === "string" ? params.versionName : "";
+      const versionCode = typeof params.versionCode === "number" ? params.versionCode : 0;
+      const installMode = typeof params.installMode === "string" ? params.installMode : "";
+      const sharedHspFirst = params.sharedHspFirst === true;
+      const modCount = cleanOrderedFiles.length > 0 ? cleanOrderedFiles.length : alignedUris.length;
+      let displayName = typeof params.displayName === "string"
         ? params.displayName
         : (typeof params.fileName === "string" ? params.fileName : "");
+      if (!displayName && isMultiModule && modCount > 0) {
+        displayName = versionName.length > 0
+          ? "多模块安装包 v" + versionName + " (" + String(modCount) + " 个模块)"
+          : "多模块安装包 (" + String(modCount) + " 个模块)";
+      }
       const fileSize = typeof params.fileSize === "number" ? params.fileSize : 0;
       const userId = typeof params.userId === "number" ? params.userId : 100;
 
@@ -101,10 +326,20 @@ export default class PackageDirectInstallAbility extends UIAbility {
       cancelAbilityRequest(this.activeRequestId, this.abilityInstanceId, false);
       const rec = createInstallRequest({
         uri,
+        uris: alignedUris,
         fileName: displayName,
         source: callerBundle || "external_want",
         fileSizeBytes: fileSize,
-        userId
+        userId,
+        isMultiModule,
+        orderedFiles: cleanOrderedFiles,
+        sharedHspFirst,
+        installMode,
+        versionName,
+        versionCode,
+        streamUriConflict: resolved.streamConflict,
+        urisOverflow: resolved.urisOverflow,
+        orderedFilesOverflow: orderedInfo.overflow
       }, this.abilityInstanceId);
       this.bindRequest(rec.requestId);
       return rec;
@@ -206,17 +441,9 @@ export default class PackageDirectInstallAbility extends UIAbility {
     }
     const capturedReqId = boundId;
     const loadCb = (err: any): void => {
-      const hasErr = Boolean(
-        err && (
-          (typeof err.code === "number" && err.code !== 0) ||
-          (typeof err.code === "string" && err.code !== "" && err.code !== "0") ||
-          (typeof err === "number" && err !== 0) ||
-          (err instanceof Error)
-        )
-      );
-      if (hasErr) {
-        const errCode = (err && typeof err.code === "number") ? err.code : -1;
-        hilog.error(0xD148, "DeviceServices", "InstallSheet load err=%{public}d", Number(errCode));
+      const check = isLoadContentError(err);
+      if (check.failed) {
+        hilog.error(0xD148, "DeviceServices", "InstallSheet load err=%{public}d", Number(check.code));
         if (loadGen === this.windowLoadGeneration &&
             capturedReqId.length > 0 &&
             capturedReqId === this.activeRequestId) {
@@ -240,6 +467,14 @@ export default class PackageDirectInstallAbility extends UIAbility {
       revokeUnclaimedRequest(capturedReqId, this.abilityInstanceId);
       this.bindRequest("");
     }
+  }
+
+  onBackPressed(): boolean {
+    return false;
+  }
+
+  onWindowStageDestroy(): void {
+    this.detachAvoidListener();
   }
 
   onDestroy(): void {

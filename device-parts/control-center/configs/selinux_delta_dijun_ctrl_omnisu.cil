@@ -1,0 +1,46 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; selinux_delta_dijun_ctrl_omnisu.cil - Option 2a least-privilege SELinux delta
+;; enabling controlled omnisu_root CLI access (e.g. dijun_gfx_ab_bench) to
+;; dijun_ctrl_agent allowlisted 5-stage / G3-BENCH IPC under Enforcing=1.
+;;
+;; Empirical 31-CIL / b000044 R6 baseline audit:
+;;   - omnisu_root -> dev_unix_socket_40 (dir search/getattr): ALREADY granted by
+;;     src/omnisu/selinux/omnisu_root.cil (line 114).
+;;   - omnisu_root -> init_40 (unix_stream_socket connectto): ALREADY granted by
+;;     bsp/dijun-control-app/configs/selinux_delta_dijun_log_agent.cil (line 44,
+;;     in 31-CIL since b000033), covering on-demand socket activation via OHOS init
+;;     (init.dijun.ctrl_agent.cfg). Omitted here to keep zero duplicate rules.
+;;   - dijun_ctrl_agent -> proc_file_40 (dir/file ro): ALREADY granted by
+;;     selinux_delta_mod11_w6.cil (lines 55-56).
+;;   - Exactly 4 minimal rules close the bidirectional channel:
+;;       1. omnisu_root -> dijun_ctrl_socket (sock_file getattr write)
+;;       2. omnisu_root -> dijun_ctrl_agent (unix_stream_socket connectto)
+;;       3. dijun_ctrl_agent -> omnisu_root (dir getattr open read search)
+;;          Required because dijun_ctrl_verify_peer() calls
+;;          openat("/proc/<pid>", O_RDONLY|O_DIRECTORY|O_NOFOLLOW) (dir:open+read)
+;;          followed by openat(pdfd, "stat"|"status"|"cmdline") (dir:search);
+;;          matches selinux_delta_dijun_log_agent.cil:35 & mod11_w6.cil:57.
+;;       4. dijun_ctrl_agent -> omnisu_root (file getattr open read)
+;;          Required to read /proc/<pid>/{stat,status,cmdline} for anti-PID-reuse
+;;          starttime, UID/GID, and controlled CLI argv[0] verification.
+;;       5. dijun_ctrl_agent -> dijun_sidecar_data_file (dir watch)
+;;          Required by dijun_ctrl_server_create() inotify_add_watch("/data/vendor/dijun")
+;;          for zero-polling external torch OFF->ON auto-restore (b000046-r2 POST:21561).
+;;
+;; Strict redlines (zero widening):
+;;   - ZERO write/create/unlink/setattr/watch on dijun_sidecar_data_file or
+;;     vendor_lib_file for omnisu_root or sh_40 (NEW-C neverallow untouched).
+;;   - ZERO access for sh_40, normal_hap_40, debug_hap_40, or dijun_anco_container
+;;     to dijun_ctrl_socket or dijun_ctrl_agent.
+;;   - ZERO dontaudit, ZERO typepermissive, ZERO wildcards, ZERO capabilities.
+
+;; 1. Controlled omnisu_root CLI socket connect to dijun_ctrl_agent
+(allow omnisu_root dijun_ctrl_socket (sock_file (getattr write)))
+(allow omnisu_root dijun_ctrl_agent (unix_stream_socket (connectto)))
+
+;; 2. Read-only /proc/<pid> peer verification of omnisu_root by dijun_ctrl_agent
+(allow dijun_ctrl_agent omnisu_root (dir (getattr open read search)))
+(allow dijun_ctrl_agent omnisu_root (file (getattr open read)))
+
+;; 3. Inotify dir watch on /data/vendor/dijun for zero-polling external torch auto-restore
+(allow dijun_ctrl_agent dijun_sidecar_data_file (dir (watch)))

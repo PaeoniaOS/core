@@ -491,8 +491,38 @@ static void test_t3_cfg_dac_lock_and_e2e_uiext_torch(const char *base_dir) {
         CHECK(strstr(cfg_buf, "\"caps\": []") != NULL, "T3a init cfg keeps caps=[]");
         CHECK(strstr(cfg_buf, "mkdir /data/vendor/dijun 0775 root system") != NULL,
               "T3a init cfg keeps mkdir 0775 root system");
+        CHECK(strstr(cfg_buf, "dijun_torch.lock") == NULL,
+              "T3a chipset_init cfg forbids unreachable dijun_torch.lock commands");
+        CHECK(strstr(cfg_buf, "toybox touch") == NULL,
+              "T3a chipset_init cfg forbids unreachable toybox touch");
+        CHECK(strstr(cfg_buf, "\"restorecon /dev/unix/socket/dijun_ctrl_agent\"") != NULL,
+              "T3a chipset_init cfg keeps socket restorecon");
         CHECK(strstr(cfg_buf, "\"secon\": \"u:r:dijun_ctrl_agent:s0\"") != NULL,
               "T3a init cfg keeps secon");
+    }
+    char relabel_buf[32768];
+    int rn = read_str_file("bsp/perf-standby/configs/00c/init.O1_asic.cfg",
+                           relabel_buf, sizeof(relabel_buf));
+    CHECK(rn > 80 && rn < (int)sizeof(relabel_buf) - 1, "T3a read init.O1_asic.cfg completely");
+    if (rn > 80) {
+        const char *p_mkdir = strstr(relabel_buf, "mkdir /data/vendor 0771 root root");
+        const char *p_touch = strstr(relabel_buf, "syncexec /system/bin/toybox touch /data/vendor/dijun_torch.lock");
+        const char *p_chown = strstr(relabel_buf, "chown root camera_host /data/vendor/dijun_torch.lock");
+        const char *p_chmod = strstr(relabel_buf, "chmod 0664 /data/vendor/dijun_torch.lock");
+        const char *p_rcon  = strstr(relabel_buf, "restorecon /data/vendor/dijun_torch.lock");
+        const char *p_ready = strstr(relabel_buf, "write /proc/data-ready 1");
+        CHECK(p_mkdir != NULL, "T3a init.O1_asic.cfg ensures /data/vendor exists");
+        CHECK(p_touch != NULL, "T3a init.O1_asic.cfg pre-creates dijun_torch.lock");
+        CHECK(p_chown != NULL, "T3a init.O1_asic.cfg sets root:camera_host");
+        CHECK(p_chmod != NULL, "T3a init.O1_asic.cfg sets 0664");
+        CHECK(p_rcon != NULL, "T3a init.O1_asic.cfg restores single-file label");
+        CHECK(p_ready != NULL, "T3a init.O1_asic.cfg contains write /proc/data-ready 1");
+        CHECK(p_mkdir && p_touch && p_chown && p_chmod && p_rcon && p_ready &&
+              p_mkdir < p_touch && p_touch < p_chown && p_chown < p_chmod &&
+              p_chmod < p_rcon && p_rcon < p_ready,
+              "T3a init.O1_asic.cfg torch lock relabel sequence precedes /proc/data-ready");
+        CHECK(strstr(relabel_buf, "\"restorecon /data/vendor\"") == NULL,
+              "T3a init.O1_asic.cfg forbids recursive restorecon /data/vendor");
     }
 
     /* T3b: End-to-end UIExtension uid=20001 torch 1..5 & 0 + audio mirror + NLP + 0666 lock */
@@ -545,8 +575,8 @@ static void test_t3_cfg_dac_lock_and_e2e_uiext_torch(const char *base_dir) {
         CHECK(raw_ipc_call(sock, DIJUN_OP_WRITE_CONF, req, &sc, jbuf, sizeof(jbuf)) == 0 && sc == 0,
               "T3b UIExtension uid=20001 torch gear 1..5 write OK");
         snprintf(p, sizeof(p), "%s/kernel/xrisp/xrisp_flash/xrisp_flash_torch_curr", sdir);
-        CHECK(read_str_file(p, rbuf, sizeof(rbuf)) > 0 && (uint32_t)atoi(rbuf) == gear_ma[g],
-              "T3b xrisp_flash_torch_curr matches exact gear mA");
+        CHECK(read_str_file(p, rbuf, sizeof(rbuf)) > 0 && (uint32_t)atoi(rbuf) == gear_ma[g] / 2U,
+              "T3b xrisp_flash_torch_curr matches exact per-channel gear mA");
         snprintf(p, sizeof(p), "%s/kernel/xrisp/xrisp_flash/xrisp_flash_torch_en", sdir);
         CHECK(read_str_file(p, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "1 1 2 1\n") == 0,
               "T3b xrisp_flash_torch_en enabled");
@@ -569,7 +599,7 @@ static void test_t3_cfg_dac_lock_and_e2e_uiext_torch(const char *base_dir) {
     CHECK(read_str_file(p, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "0\n") == 0,
           "T3b flash_power=0 on gear 0");
     snprintf(p, sizeof(p), "%s/kernel/xrisp/xrisp_flash/xrisp_flash_torch_curr", sdir);
-    CHECK(read_str_file(p, rbuf, sizeof(rbuf)) > 0 && atoi(rbuf) == 500,
+    CHECK(read_str_file(p, rbuf, sizeof(rbuf)) > 0 && atoi(rbuf) == 250,
           "T3b torch_curr never overwritten with 0 on shutoff");
 
     /* Audio effects mirror + #313 NLP privacy linkage under UIExtension uid=20001 */

@@ -465,18 +465,19 @@ static int test_w48_on_ffs_missing_debounce_and_self_heal(void)
             strcmp(cur_udc, "e1ac0000.dwc3") == 0, "UDC rebound to e1ac0000.dwc3");
     CHECK_T(gs.proc_scan_count == 0u, "self-heal path performs ZERO /proc scans");
 
-    /* Verify cooldown prevents immediate storm if ffs is unlinked again within cooldown_ms (10000ms) */
+    /* Verify independent short cooldown (<= 2000ms) prevents immediate storm at 1600ms
+     * while healing at 2000ms instead of dead-waiting 10s cooldown_ms */
     CHECK_T(unlink(ln_ffs) == 0, "unlink ffs again");
-    fctx.now_ms = 14000ULL;
+    fctx.now_ms = 13600ULL;
     CHECK_T(guard_poll_once_ex(root, "e1ac0000.dwc3", gadget_dir, 10000u, 1u, false,
                                diag_path, &ops, &gs, &rebound) == 0 && !rebound, "start 2nd debounce");
-    fctx.now_ms = 16000ULL;
+    fctx.now_ms = 15100ULL; /* 1500ms debounce elapsed, 1600ms since 13500 < 2000ms cap */
     CHECK_T(guard_poll_once_ex(root, "e1ac0000.dwc3", gadget_dir, 10000u, 1u, false,
-                               diag_path, &ops, &gs, &rebound) == 0 && !rebound, "cooldown blocks storm at 2.5s");
-    fctx.now_ms = 24000ULL;
+                               diag_path, &ops, &gs, &rebound) == 0 && !rebound, "2000ms cooldown blocks storm at 1.6s");
+    fctx.now_ms = 15500ULL; /* 2000ms since 13500 -> heals cleanly without 10s penalty */
     CHECK_T(guard_poll_once_ex(root, "e1ac0000.dwc3", gadget_dir, 10000u, 1u, false,
                                diag_path, &ops, &gs, &rebound) == 0 && rebound && path_exists(ln_ffs),
-            "after cooldown expires, self-heal succeeds cleanly");
+            "after 2000ms ffs cooldown expires, self-heal succeeds cleanly");
 
     (void)remove_tree(root);
     return 0;

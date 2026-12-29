@@ -4,61 +4,59 @@
   },
   "searchPages": [
     {
-      "pageTitle": "$string:app_name",
-      "pageDescription": "$string:module_desc",
-      "entryKey": "car_rescue_assist_entry",
-      "params": "",
+      "pageTitle": "$string:SectionDisplayColor_label",
+      "pageDescription": "$string:SectionDisplayColor_summary",
+      "entryKey": "forced_landscape",
+      "params": "display_color",
       "path": [
-        "$string:SearchPathSystem_label",
-        "$string:app_name"
+        "$string:SearchPathDisplay_label",
+        "$string:SectionDisplayColor_label"
       ],
       "searchItems": [
         {
-          "itemName": "uniohos_device_enhancement_hub",
-          "itemTitle": "$string:app_name",
-          "itemDescription": "$string:module_desc",
+          "itemName": "paeoniaos_section_display_color",
+          "itemTitle": "$string:SectionDisplayColor_label",
+          "itemDescription": "$string:SectionDisplayColor_summary",
           "icon": "",
-          "alias": "设备增强|设备增强服务|shebeizengqiang|shebei|zengqiang|device enhancement|device services"
+          "alias": "显示|小米屏幕多屏同色|多屏同色|CIE 2015|DC调光|频闪|均匀性|温漂|类纸护眼|极暗亮度|色温|xianshi|duopingtongse|display|color|dc"
         }
       ]
     },
     {
       "pageTitle": "$string:SectionBattery_label",
       "pageDescription": "$string:SectionBattery_summary",
-      "entryKey": "car_rescue_assist_entry",
+      "entryKey": "system_ai_models",
       "params": "battery",
       "path": [
-        "$string:SearchPathSystem_label",
-        "$string:app_name",
+        "$string:SearchPathBattery_label",
         "$string:SectionBattery_label"
       ],
       "searchItems": [
         {
-          "itemName": "uniohos_section_battery",
+          "itemName": "paeoniaos_section_battery",
           "itemTitle": "$string:SectionBattery_label",
           "itemDescription": "$string:SectionBattery_summary",
           "icon": "",
-          "alias": "快充|旁路供电|充电上限|功率上限|电池|更多电池设置|无线充电|50W|PPS|无线反充|kuaichong|panglu|chongdian|dianchi|battery|bypass|watt"
+          "alias": "快充|旁路供电|充电上限|功率上限|电池|更多电池设置|无线充电|50W|PPS|kuaichong|panglu|chongdian|dianchi|battery|bypass|watt"
         }
       ]
     },
     {
       "pageTitle": "$string:SectionAudioHaptics_label",
       "pageDescription": "$string:SectionAudioHaptics_summary",
-      "entryKey": "car_rescue_assist_entry",
+      "entryKey": "virtual_touchpad_entry",
       "params": "audio_haptics",
       "path": [
         "$string:SearchPathSystem_label",
-        "$string:app_name",
         "$string:SectionAudioHaptics_label"
       ],
       "searchItems": [
         {
-          "itemName": "uniohos_section_audio_haptics",
+          "itemName": "paeoniaos_section_audio_haptics",
           "itemTitle": "$string:SectionAudioHaptics_label",
           "itemDescription": "$string:SectionAudioHaptics_summary",
           "icon": "",
-          "alias": "音频|触感|声音|音效|声道|震动|空间音效|DAX3|USB DAC|空间音频|头部追踪|马达|振感|yinpin|shengyin|dubi|mada|zhendong|audio|spatial_dap|haptics"
+          "alias": "音频|触感|声音|音效|声道|震动|空间音效|USB DAC|空间音频|头部追踪|马达|振感|yinpin|shengyin|dubi|mada|zhendong|audio|spatial_dap|haptics"
         }
       ]
     },
@@ -73,27 +71,26 @@
       ],
       "searchItems": [
         {
-          "itemName": "uniohos_section_touch_assist",
+          "itemName": "paeoniaos_section_touch_assist",
           "itemTitle": "$string:SectionTouchAssist_label",
           "itemDescription": "$string:SectionTouchAssist_summary",
           "icon": "",
-          "alias": "触控辅助|边缘防误触|湿手触控|手套模式|厚膜|防误触|chukongfuzhu|fangwuchu|shishou|shoutao|touch|mistouch"
+          "alias": "触控辅助|边缘防误触|防误触|游戏触控|chukongfuzhu|fangwuchu|touch|mistouch"
         }
       ]
     },
     {
       "pageTitle": "$string:SectionPrivacyPurify_label",
       "pageDescription": "$string:SectionPrivacyPurify_summary",
-      "entryKey": "car_rescue_assist_entry",
+      "entryKey": "emergency_rescue_reminder_entry",
       "params": "privacy_purify",
       "path": [
         "$string:SearchPathSystem_label",
-        "$string:app_name",
         "$string:SectionPrivacyPurify_label"
       ],
       "searchItems": [
         {
-          "itemName": "uniohos_section_privacy_purify",
+          "itemName": "paeoniaos_section_privacy_purify",
           "itemTitle": "$string:SectionPrivacyPurify_label",
           "itemDescription": "$string:SectionPrivacyPurify_summary",
           "icon": "",
@@ -104,16 +101,15 @@
     {
       "pageTitle": "$string:SectionAndroidCompat_label",
       "pageDescription": "$string:SectionAndroidCompat_summary",
-      "entryKey": "car_rescue_assist_entry",
+      "entryKey": "eid_detail_entry",
       "params": "android_compat",
       "path": [
-        "$string:SearchPathSystem_label",
-        "$string:app_name",
+        "$string:SearchPathAppService_label",
         "$string:SectionAndroidCompat_label"
       ],
       "searchItems": [
         {
-          "itemName": "uniohos_section_android_compat",
+          "itemName": "paeoniaos_section_android_compat",
           "itemTitle": "$string:SectionAndroidCompat_label",
           "itemDescription": "$string:SectionAndroidCompat_summary",
           "icon": "",
@@ -124,20 +120,19 @@
     {
       "pageTitle": "$string:SectionSystemTools_label",
       "pageDescription": "$string:SectionSystemTools_summary",
-      "entryKey": "car_rescue_assist_entry",
+      "entryKey": "multi_screen_collaboration_entry",
       "params": "system_tools",
       "path": [
         "$string:SearchPathSystem_label",
-        "$string:app_name",
         "$string:SectionSystemTools_label"
       ],
       "searchItems": [
         {
-          "itemName": "uniohos_section_system_tools",
+          "itemName": "paeoniaos_section_system_tools",
           "itemTitle": "$string:SectionSystemTools_label",
           "itemDescription": "$string:SectionSystemTools_summary",
           "icon": "",
-          "alias": "系统工具|高级重启|恢复模式|Recovery|Fastboot|Bootloader|手电筒|调光|诊断日志|chongqi|shoudiantong|rizhi|reboot|torch|log"
+          "alias": "系统工具|高级重启|恢复模式|Recovery|Fastboot|Bootloader|问题反馈|诊断日志|fankui|chongqi|rizhi|feedback|reboot|log"
         }
       ]
     }

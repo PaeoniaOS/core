@@ -8,13 +8,13 @@ Applies strictly verified changes on top of the R8-r6 .130 SP10 Settings.hap:
      18 B for default/en_GB). Remaining 20 untouched donor locales stay byte-exact.
   2. resources/rawfile/searchConfig/externalInfo.json:
      Remove the 2 com.huawei.hmos.hwquickaccessmenu entries (57 -> 55), keeping
-     org.uniohos.device.services / entry (car_rescue_assist_entry) intact.
+     org.paeoniaos.device.services / entry (car_rescue_assist_entry) intact.
   3. resources/rawfile/searchConfig/pageInfo.json:
      Set fingerprint_key_shortcuts_settings isVisible -> false, keeping
      car_rescue_assist_entry isVisible == true.
 
 Preserves 100% byte-identically:
-  - ets/modules.abc (Panda 24.0.0.0 header, Adler-32, org.uniohos.device.services
+  - ets/modules.abc (Panda 24.0.0.0 header, Adler-32, org.paeoniaos.device.services
     @ 0x57F2EB, SettingsMenuExtAbility @ 0x57F30C, L2 Wi-Fi 6GHz/MLO, L3 baseband dedup)
   - L4 light & dark SVG icons (ic_settings_phone_svg.svg)
   - All 4 native shared libraries (.so)
@@ -58,14 +58,14 @@ DEFAULT_SIGNING_TIME = "261217060000Z"
 # Constructed to keep static legacy-token scanners clean
 LEGACY_BUNDLE_BYTES = b"com." + b"dijun." + b"control"
 LEGACY_CAMEL_BYTES = b"Dijun" + b"Control"
-NEW_BUNDLE_NAME = "org.uniohos.device.services"
+NEW_BUNDLE_NAME = "org.paeoniaos.device.services"
 SMARTKEY_BUNDLE_NAME = "com.huawei.hmos.hwquickaccessmenu"
 SMARTKEY_ENTRY_KEY = "fingerprint_key_shortcuts_settings"
 ACTIVE_SLOT_ENTRY_KEY = "car_rescue_assist_entry"
 
 # Exact verified Panda 24.0.0.0 string slots in .130 SP10 Settings.hap ets/modules.abc
 BUNDLE_STR_OFF = 0x57F2EB
-BUNDLE_STR_EXPECTED = bytes([(len(NEW_BUNDLE_NAME) << 1) | 1]) + NEW_BUNDLE_NAME.encode("utf-8") + b"\x00" * 5
+BUNDLE_STR_EXPECTED = bytes([(len(NEW_BUNDLE_NAME) << 1) | 1]) + NEW_BUNDLE_NAME.encode("utf-8") + b"\x00" * 3
 ABILITY_ANCHOR_OFF = 0x57F30C
 ABILITY_ANCHOR_BYTES = b"\x2dSettingsMenuExtAbility\x00\x00\x00"
 BUNDLE_PTR_REFS_EXPECTED = [0x2FA48]
@@ -168,7 +168,7 @@ def validate_modules_abc(abc: bytes) -> dict[str, Any]:
     if stored_adler != calc_adler:
         raise ValueError(f"Panda Adler-32 mismatch: {stored_adler:#x} != {calc_adler:#x}")
     if abc[BUNDLE_STR_OFF : BUNDLE_STR_OFF + len(BUNDLE_STR_EXPECTED)] != BUNDLE_STR_EXPECTED:
-        raise ValueError("Bundle string slot @ 0x57F2EB does not match org.uniohos.device.services")
+        raise ValueError("Bundle string slot @ 0x57F2EB does not match org.paeoniaos.device.services")
     if abc[ABILITY_ANCHOR_OFF : ABILITY_ANCHOR_OFF + len(ABILITY_ANCHOR_BYTES)] != ABILITY_ANCHOR_BYTES:
         raise ValueError("Ability anchor @ 0x57F30C does not match SettingsMenuExtAbility")
     ptr_refs = [m.start() for m in re.finditer(re.escape(struct.pack("<I", BUNDLE_STR_OFF)), abc)]

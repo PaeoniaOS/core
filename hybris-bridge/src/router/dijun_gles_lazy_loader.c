@@ -98,27 +98,29 @@ static void init_gles_lazy_unlocked(uint32_t slot_idx, int gles_ver) {
                 void *t = __atomic_load_n(&hybris_tbl[i], __ATOMIC_ACQUIRE);
                 __atomic_store_n(&g_dijun_gles_targets[i], t ? t : (void *)dijun_lazy_gles_noop_stub, __ATOMIC_RELEASE);
             }
-            g_lazy_gles_inited = 1;
+            __atomic_store_n(&g_lazy_gles_inited, 1, __ATOMIC_RELEASE);
             return;
         }
     }
     /* isolated_gpu or unavailable /data/vendor: silent lossless PanVK passthrough */
     populate_from_stock_fallback_unlocked(gles_ver);
-    g_lazy_gles_inited = 1;
+    __atomic_store_n(&g_lazy_gles_inited, 1, __ATOMIC_RELEASE);
 }
 
 DIJUN_GLES_VIS void *dijun_gles_ensure_slot(uint32_t slot_idx, int gles_ver) {
     if (slot_idx >= DIJUN_GLES_DUAL_SYM_COUNT) {
         return (void *)dijun_lazy_gles_noop_stub;
     }
-    void *cur = __atomic_load_n(&g_dijun_gles_targets[slot_idx], __ATOMIC_ACQUIRE);
-    if (cur) return cur;
+    if (__atomic_load_n(&g_lazy_gles_inited, __ATOMIC_ACQUIRE) != 0) {
+        void *cur = __atomic_load_n(&g_dijun_gles_targets[slot_idx], __ATOMIC_ACQUIRE);
+        if (cur) return cur;
+    }
 
     pthread_mutex_lock(&g_lazy_gles_lock);
-    if (!g_lazy_gles_inited) {
+    if (__atomic_load_n(&g_lazy_gles_inited, __ATOMIC_RELAXED) == 0) {
         init_gles_lazy_unlocked(slot_idx, gles_ver);
     }
-    cur = __atomic_load_n(&g_dijun_gles_targets[slot_idx], __ATOMIC_RELAXED);
+    void *cur = __atomic_load_n(&g_dijun_gles_targets[slot_idx], __ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_lazy_gles_lock);
     return cur ? cur : (void *)dijun_lazy_gles_noop_stub;
 }
@@ -147,7 +149,7 @@ DIJUN_GLES_VIS void dijun_gles_lazy_reset_for_test(void) {
         dlclose(g_lazy_fb_hdl);
         g_lazy_fb_hdl = NULL;
     }
-    g_lazy_gles_inited = 0;
+    __atomic_store_n(&g_lazy_gles_inited, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_lazy_gles_lock);
 }
 #endif

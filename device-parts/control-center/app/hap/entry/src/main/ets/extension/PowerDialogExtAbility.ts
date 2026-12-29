@@ -13,7 +13,7 @@ export default class PowerDialogExtAbility extends UIExtensionAbility {
 
   onCreate(): void {
     syncColorModeFromConfig((this as any).context ? (this as any).context.config : undefined);
-    hilog.info(0xD148, "DeviceServices", "PowerDialogExtAbility v3.0.1 onCreate");
+    hilog.info(0xD148, "DeviceServices", "PowerDialogExtAbility v3.0.3 onCreate");
   }
 
   onConfigurationUpdate(newConfig: any): void {

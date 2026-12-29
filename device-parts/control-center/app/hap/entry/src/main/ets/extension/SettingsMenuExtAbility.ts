@@ -6,11 +6,14 @@ import {
   readAvoidAreaMetrics,
   parseStatusBarHintVp,
   applyWindowThemeColors,
+  applyTransparentWindowBg,
   syncColorModeFromConfig,
   setHostEmbedded,
   setExtensionSession,
   getActiveExtensionSession,
   clearExtensionSession,
+  setActiveExtensionContext,
+  clearActiveExtensionContext,
   registerHostSession,
   unregisterHostSession,
   createHostSessionLocalStorage
@@ -26,6 +29,7 @@ interface ExtSessionEntry {
   avoidCb: (() => void) | undefined;
   hintTopVp: number;
   fullscreenHostHint: boolean;
+  transparentBg: boolean;
 }
 
 export default class SettingsMenuExtAbility extends UIExtensionAbility {
@@ -65,14 +69,20 @@ export default class SettingsMenuExtAbility extends UIExtensionAbility {
   }
 
   onCreate(): void {
+    setActiveExtensionContext((this as any).context);
     syncColorModeFromConfig((this as any).context ? (this as any).context.config : undefined);
-    hilog.info(0xD148, "DeviceServices", "SettingsMenuExtAbility v3.0.1 onCreate");
+    hilog.info(0xD148, "DeviceServices", "SettingsMenuExtAbility v3.0.3 onCreate");
   }
 
   onConfigurationUpdate(newConfig: any): void {
     const dark = syncColorModeFromConfig(newConfig);
     for (let i = 0; i < this.sessionEntries.length; ++i) {
-      applyWindowThemeColors(this.sessionEntries[i].session, dark);
+      const ent = this.sessionEntries[i];
+      if (ent.transparentBg) {
+        applyTransparentWindowBg(ent.session);
+      } else {
+        applyWindowThemeColors(ent.session, dark);
+      }
     }
   }
 
@@ -124,12 +134,14 @@ export default class SettingsMenuExtAbility extends UIExtensionAbility {
         listenProxy: undefined,
         avoidCb: undefined,
         hintTopVp,
-        fullscreenHostHint
+        fullscreenHostHint,
+        transparentBg: false
       };
       this.sessionEntries.push(entry);
 
       setHostEmbedded(true);
       setExtensionSession(session);
+      setActiveExtensionContext((this as any).context);
       this.syncEntryAvoidArea(entry);
 
       const listenerTarget = (hostProxy && typeof hostProxy.on === "function")
@@ -154,6 +166,7 @@ export default class SettingsMenuExtAbility extends UIExtensionAbility {
 
       const route = resolveSectionFromWant(want);
       initSectionEntry(route.section);
+      entry.transparentBg = (route.page === "pages/QuickTile");
       let panelStorage: any = undefined;
       let panelToken = "";
       if (session && (route.page === "pages/PowerDialog" || route.page === "pages/QuickTile")) {
@@ -186,7 +199,11 @@ export default class SettingsMenuExtAbility extends UIExtensionAbility {
       }
       /* Apply window background color strictly AFTER loadContent creates uiContent
        * (calling setWindowBackgroundColor earlier fails with ret=6 on .130 SP10). */
-      applyWindowThemeColors(session, dark);
+      if (entry.transparentBg) {
+        applyTransparentWindowBg(session);
+      } else {
+        applyWindowThemeColors(session, dark);
+      }
     } catch (_err) {
     }
   }
@@ -246,6 +263,7 @@ export default class SettingsMenuExtAbility extends UIExtensionAbility {
       clearExtensionSession(ent.session);
     }
     this.sessionEntries.length = 0;
+    clearActiveExtensionContext((this as any).context);
     if (getActiveExtensionSession() === undefined) {
       setHostEmbedded(false);
     }

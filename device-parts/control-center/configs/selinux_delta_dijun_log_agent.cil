@@ -1,0 +1,45 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; selinux_delta_dijun_log_agent.cil - Incremental least-privilege SELinux delta
+;; for upgraded dijun_log_collector_agent (feedback & diagnostic logs v2).
+;;
+;; Baseline compatibility:
+;;   - Designed to stack cleanly on top of the current enforcing-boot-guard
+;;     28-CIL baseline (b000031), where vendor_common.cil already defines the
+;;     core 97 statements for dijun_log_agent / dijun_log_agent_exec /
+;;     dijun_log_agent_socket / dijun_log_agent_state_file and read-only access
+;;     to data_hilogd_file_40, faultlogger_log_file_40, pstorefs_40,
+;;     data_vendor_40, dijun_sidecar_data_file, vendor_etc_file_40, and
+;;     Download/DijunLogs export targets (including unlink for DELETE_EXPORT).
+;;   - Zero type re-declarations, zero neverallow violations (delta == 0 in
+;;     both Retail 7-file and Developer 9-file -D strict NO-N secilc35 builds).
+;;   - Zero network sockets (no tcp_socket/udp_socket/netlink), zero write
+;;     access to /vendor, /system, /data/vendor/dijun configs, or /dev/block.
+
+;; 1. Read-only SELinux enforce state (/sys/fs/selinux/enforce) for SUMMARY.txt
+;;    and DIJUN_OP_HEALTH_SUMMARY (zero write/setenforce).
+(allow dijun_log_agent selinuxfs_40 (dir (getattr search)))
+(allow dijun_log_agent selinuxfs_40 (file (getattr open read)))
+
+;; 2. Read-only /vendor/build.prop fallback (const.dijun.build.version primary
+;;    resides in /vendor/etc/param/dijun_core.para under vendor_etc_file_40).
+(allow dijun_log_agent vendor_file_40 (dir (getattr search)))
+(allow dijun_log_agent vendor_file_40 (file (getattr open read)))
+
+;; 3. statvfs() headroom check on tmpfs-backed /storage or staging mountpoints.
+(allow dijun_log_agent tmpfs_40 (filesystem (getattr)))
+
+;; 4. Peer /proc/<pid>/{stat,status,cmdline} read-only verification for
+;;    SO_PEERCRED + SO_PEERSEC against authorized root diagnostic callers.
+(allow dijun_log_agent init_40 (dir (getattr open read search)))
+(allow dijun_log_agent init_40 (file (getattr open read)))
+(allow dijun_log_agent omnisu_root (dir (getattr open read search)))
+(allow dijun_log_agent omnisu_root (file (getattr open read)))
+(allow dijun_log_agent dijun_ctrl_agent (dir (getattr open read search)))
+(allow dijun_log_agent dijun_ctrl_agent (file (getattr open read)))
+
+;; 5. Allow authorized root diagnostic domain (omnisu_root) to connect to the
+;;    read-only log collector socket (non-root callers remain restricted solely
+;;    to system_basic_hap_40).
+(allow omnisu_root dijun_log_agent_socket (sock_file (getattr write)))
+(allow omnisu_root init_40 (unix_stream_socket (connectto)))
+(allow omnisu_root dijun_log_agent (unix_stream_socket (connectto)))

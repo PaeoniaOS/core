@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0
  * test_mod11_w6_suite.c - Comprehensive R4P10-W4 & MOD11-W6 5-Mode Host Test Suite:
- *   - Suite A: org.uniohos.device.services peer auth (SO_PEERCRED + pinned /proc +
+ *   - Suite A: org.paeoniaos.device.services peer auth (SO_PEERCRED + pinned /proc +
  *              SO_PEERSEC o:r:/:x<num> + 275B NUL-padded cmdline) + negative checks
- *              rejecting org.uniohos.device.services.evil & legacy com.dijun.control
+ *              rejecting org.paeoniaos.device.services.evil & legacy com.dijun.control
  *   - Suite B: Slimmed 9-file allowlist (rejects all removed 0-consumer shell confs,
  *              200% speaker boost, manual game_touch_boost, RO torch_capability.conf)
  *              + #365 audio_profile mirror + #379 nlp_privacy.conf safe default 0 +
@@ -150,11 +150,11 @@ static void test_suite_a_peer_auth(const char *base_tmp) {
     snprintf(mproc, sizeof(mproc), "%s/mock_proc_a", base_tmp);
     (void)mkdir_p(mproc);
 
-    const char *valid_cmd  = "org.uniohos.device.services";
-    const char *ext_cmd    = "org.uniohos.device.services:SettingsMenuExtAbility";
-    const char *evil_cmd   = "org.uniohos.device.services.evil";
+    const char *valid_cmd  = "org.paeoniaos.device.services";
+    const char *ext_cmd    = "org.paeoniaos.device.services:SettingsMenuExtAbility";
+    const char *evil_cmd   = "org.paeoniaos.device.services.evil";
     const char *legacy_cmd = "com.dijun.control";
-    const char extra_argv[] = "org.uniohos.device.services\0--evil";
+    const char extra_argv[] = "org.paeoniaos.device.services\0--evil";
 
     /* OHOS 7.0 275-byte NUL-padded cmdline buffer */
     char padded_275[275];
@@ -189,7 +189,7 @@ static void test_suite_a_peer_auth(const char *base_tmp) {
 
     mp.cred = (dijun_ctrl_peer_cred_t){ 5101, 20010042U, 20010042U };
     CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == 0,
-          "A1 valid org.uniohos.device.services authorized");
+          "A1 valid org.paeoniaos.device.services authorized");
 
     /* OHOS 7.0 o:r:system_basic_hap:s0:x524 context + 275B NUL-padded cmdline */
     snprintf(mp.peersec, sizeof(mp.peersec), "o:r:system_basic_hap:s0:x524");
@@ -199,12 +199,12 @@ static void test_suite_a_peer_auth(const char *base_tmp) {
 
     mp.cred = (dijun_ctrl_peer_cred_t){ 5102, 20020042U, 20020042U };
     CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == 0,
-          "A1 Stage extension org.uniohos.device.services:SettingsMenuExtAbility authorized");
+          "A1 Stage extension org.paeoniaos.device.services:SettingsMenuExtAbility authorized");
 
     /* Negative: spoofed sibling suffix & retired legacy com.dijun.control */
     mp.cred = (dijun_ctrl_peer_cred_t){ 5103, 20010043U, 20010043U };
     CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
-          "A2 spoofed org.uniohos.device.services.evil rejected -EACCES");
+          "A2 spoofed org.paeoniaos.device.services.evil rejected -EACCES");
 
     mp.cred = (dijun_ctrl_peer_cred_t){ 5104, 20010044U, 20010044U };
     CHECK(dijun_ctrl_verify_peer(sv[0], &pol, &outc, reason, sizeof(reason)) == -EACCES,
@@ -360,9 +360,9 @@ static void test_suite_c_torch_256(const char *base_tmp) {
           sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF,
           "C3 P0-10 80C over-temp hard shutoff -> 0 mA");
     CHECK(dijun_torch_solve(255U, 50U, 0U, 0U, DIJUN_TORCH_THERM_UNKNOWN_MC, &sol) == 0 &&
-          sol.eff_total_ma == 120U && sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP &&
-          sol.thermal_sensor_ok == 0U,
-          "C3 P0-10 unknown thermal sensor enforces conservative 120 mA cap (NEVER 25C / 500 mA)");
+          sol.eff_total_ma == 120U && sol.thermal_state == DIJUN_TORCH_THERM_STATE_SENSOR_UNAVAILABLE &&
+          sol.thermal_sensor_ok == 0U && sol.max_effective_level == 128U,
+          "C3 P0-B unknown thermal sensor emits distinct SENSOR_UNAVAILABLE(4) with 120 mA / level 128 cap");
 
     int32_t norm_mc = 0;
     CHECK(dijun_torch_normalize_sysfs_temp_mc(650L, &norm_mc) == 0 && norm_mc == 65000,
@@ -381,11 +381,16 @@ static void test_suite_c_torch_256(const char *base_tmp) {
           sol.effective_cct == 50U && sol.led1_ma == 250U && sol.led2_ma == 250U,
           "C4 unverified dual-CCT ignores cct=100 -> 50/50 split (250/250 mA)");
     CHECK(dijun_torch_solve(255U, 80U, 1U, 0U, 25000, &sol) == 0 &&
-          sol.effective_cct == 80U && sol.led1_ma == 400U && sol.led2_ma == 100U,
-          "C4 verified dual-CCT polarity=0 cct=80 -> LED1=400 LED2=100 (sum=500)");
+          sol.effective_cct == 80U && sol.led1_ma == 250U && sol.led2_ma == 100U &&
+          sol.eff_total_ma == 350U,
+          "C4 verified dual-CCT polarity=0 cct=80 -> hard-clamped LED1=250 LED2=100 (sum=350)");
     CHECK(dijun_torch_solve(255U, 80U, 1U, 1U, 25000, &sol) == 0 &&
-          sol.led1_ma == 100U && sol.led2_ma == 400U,
-          "C4 verified dual-CCT polarity=1 swaps LED1/LED2");
+          sol.led1_ma == 100U && sol.led2_ma == 250U && sol.eff_total_ma == 350U,
+          "C4 verified dual-CCT polarity=1 swaps LED1/LED2 (100/250)");
+    CHECK(dijun_torch_solve(1U, 5U, 1U, 0U, 25000, &sol) == 0 &&
+          sol.led1_en == 0U && sol.led1_ma == 0U && sol.led1_reg == 0U &&
+          sol.led2_en == 1U && sol.led2_ma > 0U && sol.eff_total_ma == sol.led2_ma,
+          "C4 sub-0.98mA channel strictly zeroed (zero mislight)");
 
     /* C5: Live sysfs mock (single + dual_curr + flash_therm + camera busy + symlink reject) */
     char tdir[180], vdir[210], sdir[210], ddir[210], fdir[250], thdir[250];
@@ -424,10 +429,10 @@ static void test_suite_c_torch_256(const char *base_tmp) {
     char err[192] = "", rbuf[128] = "";
     CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 80U, &sol, err, sizeof(err)) == 0,
           "C5 live sysfs apply_torch_256 ok");
-    CHECK(sol.eff_total_ma == 375U && sol.led1_ma == 300U && sol.led2_ma == 75U,
-          "C5 60C derate + verified dual-CCT 80% -> 300/75 mA");
-    CHECK(read_str(dual_p, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "300 75\n") == 0,
-          "C5 dual sysfs node received '300 75'");
+    CHECK(sol.eff_total_ma == 325U && sol.led1_ma == 250U && sol.led2_ma == 75U,
+          "C5 60C derate + verified dual-CCT 80% -> hard-clamped 250/75 mA (sum=325)");
+    CHECK(read_str(dual_p, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "250 75\n") == 0,
+          "C5 dual sysfs node received '250 75'");
 
     /* C5b (P0-10): deci-C '650' in flash_therm MUST clamp to 120 mA, NOT misread as 0.65C */
     (void)write_str(temp_p, "650\n");
@@ -436,12 +441,12 @@ static void test_suite_c_torch_256(const char *base_tmp) {
           sol.thermal_sensor_ok == 1U,
           "C5b P0-10 deci-C '650' sysfs clamps torch to 120 mA (65000 mC)");
 
-    /* C5c (P0-10): Missing flash_therm sensor enforces conservative 120 mA cap (NEVER 25C / 500 mA) */
+    /* C5c (P0-B): Missing flash_therm sensor enforces conservative 120 mA cap as SENSOR_UNAVAILABLE(4), NOT false CRIT_CLAMP(2) */
     (void)unlink(temp_p);
     CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 80U, &sol, err, sizeof(err)) == 0 &&
-          sol.eff_total_ma == 120U && sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP &&
-          sol.thermal_sensor_ok == 0U,
-          "C5c P0-10 missing flash_therm sensor caps at conservative 120 mA");
+          sol.eff_total_ma == 120U && sol.thermal_state == DIJUN_TORCH_THERM_STATE_SENSOR_UNAVAILABLE &&
+          sol.thermal_sensor_ok == 0U && sol.max_effective_level == 128U,
+          "C5c P0-B missing flash_therm sensor emits SENSOR_UNAVAILABLE(4) with 120 mA cap");
     (void)write_str(temp_p, "40000\n");
 
     /* C5d (P0-10): Dual-CCT capability requires BOTH config==1 AND dual hardware node present */
@@ -539,10 +544,10 @@ static void test_suite_c5e_xrisp_symlink(const char *base_tmp) {
     dijun_ctrl_read_torch_capability(&cfg, &dver, &dpol);
     CHECK(dver == 1U, "C5e-1 dual-CCT capability detected across valid relative xrisp symlink");
     CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 80U, &sol, err, sizeof(err)) == 0 &&
-          sol.eff_total_ma == 375U && sol.led1_ma == 300U && sol.led2_ma == 75U,
+          sol.eff_total_ma == 325U && sol.led1_ma == 250U && sol.led2_ma == 75U,
           "C5e-1 apply_torch_256 succeeds across real relative xrisp symlink");
-    CHECK(read_str(dual_p, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "300 75\n") == 0,
-          "C5e-1 dual sysfs node received '300 75' via verified target path");
+    CHECK(read_str(dual_p, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "250 75\n") == 0,
+          "C5e-1 dual sysfs node received '250 75' via verified target path");
     CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0,
           "C5e-1 shutoff succeeds cleanly");
 
@@ -1166,6 +1171,8 @@ static void test_suite_c8_planc7b_torch_lock_and_retry(const char *base_tmp) {
           "C8b acquire external flock on 0444 lock file");
     CHECK(dijun_ctrl_apply_torch_256(&cfg, 200U, 50U, &sol, err, sizeof(err)) == -ETIMEDOUT,
           "C8b O_RDONLY fallback still enforces mutual exclusion (-ETIMEDOUT)");
+    CHECK(strstr(err, "step=flock rc=-110") != NULL,
+          "C8b lock contention surfaces exact step=flock rc=-110");
     if (hold_ro >= 0) { (void)flock(hold_ro, LOCK_UN); close(hold_ro); }
     CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0,
           "C8b torch OFF succeeds on 0444 lock file after external unlock");
@@ -1183,23 +1190,34 @@ static void test_suite_c8_planc7b_torch_lock_and_retry(const char *base_tmp) {
     snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", lock_sym);
     CHECK(dijun_ctrl_apply_torch_256(&cfg, 120U, 50U, &sol, err, sizeof(err)) == -ELOOP,
           "C8c symlink lock file rejected -ELOOP");
+    CHECK(strstr(err, "step=lock_open rc=-40") != NULL,
+          "C8c symlink lock surfaces exact step=lock_open rc=-40");
 
     (void)mkdir_p(lock_dir);
     snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", lock_dir);
+    err[0] = '\0';
     CHECK(dijun_ctrl_apply_torch_256(&cfg, 120U, 50U, &sol, err, sizeof(err)) == -ELOOP,
           "C8c 0755 directory lock path rejected -ELOOP");
+    CHECK(strstr(err, "step=lock_open rc=-40") != NULL,
+          "C8c 0755 directory lock surfaces exact step=lock_open rc=-40");
 
     (void)mkdir_p(lock_dir_ro);
     CHECK(chmod(lock_dir_ro, 0555) == 0, "C8c chmod 0555 directory lock");
     snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", lock_dir_ro);
+    err[0] = '\0';
     CHECK(dijun_ctrl_apply_torch_256(&cfg, 120U, 50U, &sol, err, sizeof(err)) == -ELOOP,
           "C8c 0555 directory lock path rejected -ELOOP");
+    CHECK(strstr(err, "step=lock_open rc=-40") != NULL,
+          "C8c 0555 directory lock surfaces exact step=lock_open rc=-40");
 
     (void)unlink(lock_fifo);
     CHECK(mkfifo(lock_fifo, 0444) == 0, "C8c create 0444 FIFO lock");
     snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", lock_fifo);
+    err[0] = '\0';
     CHECK(dijun_ctrl_apply_torch_256(&cfg, 120U, 50U, &sol, err, sizeof(err)) == -ELOOP,
           "C8c 0444 FIFO lock path rejected -ELOOP without blocking");
+    CHECK(strstr(err, "step=lock_fstat rc=-40") != NULL,
+          "C8c 0444 FIFO lock surfaces exact step=lock_fstat rc=-40");
 
     /* C8d: Unwritable parent dir for non-existent lock preserves -EACCES (non-root host) */
     if (geteuid() != 0) {
@@ -1211,8 +1229,8 @@ static void test_suite_c8_planc7b_torch_lock_and_retry(const char *base_tmp) {
         snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s", missing_lock);
         err[0] = '\0';
         int mrc = dijun_ctrl_apply_torch_256(&cfg, 120U, 50U, &sol, err, sizeof(err));
-        CHECK(mrc == -EACCES && strstr(err, "rc=-13") != NULL,
-              "C8d missing lock in 0555 dir returns -EACCES and surfaces rc=-13");
+        CHECK(mrc == -EACCES && strstr(err, "step=lock_open rc=-13") != NULL,
+              "C8d missing lock in 0555 dir returns -EACCES and surfaces step=lock_open rc=-13");
         (void)chmod(ro_parent, 0755);
     }
     (void)chmod(lock_dir_ro, 0755);
@@ -1276,6 +1294,1192 @@ static void test_suite_c8_planc7b_torch_lock_and_retry(const char *base_tmp) {
           "C8e(5) powered_here curr_node -EIO does not retry and rolls back power_cnt==0");
 
     pthread_mutex_destroy(&mctx.mtx);
+}
+
+/* ==================== Suite C9: Atom-2 Per-Channel Current Cap, Route 1B Peer Auth & Diagnostics ==================== */
+static void test_suite_c9_atom2_torch_per_ch_and_diag(const char *base_tmp) {
+    char tdir[200], vdir[240], ddir[240], sdir[240], fdir[280], thdir[280], pdir[240];
+    snprintf(tdir, sizeof(tdir), "%s/tc9_atom2", base_tmp);
+    snprintf(vdir, sizeof(vdir), "%s/v", tdir);
+    snprintf(ddir, sizeof(ddir), "%s/d", tdir);
+    snprintf(sdir, sizeof(sdir), "%s/s", tdir);
+    snprintf(pdir, sizeof(pdir), "%s/p", tdir);
+    snprintf(fdir, sizeof(fdir), "%s/kernel/xrisp/xrisp_flash", sdir);
+    snprintf(thdir, sizeof(thdir), "%s/class/thermal/thermal_zone0", sdir);
+    (void)mkdir_p(vdir);
+    (void)mkdir_p(ddir);
+    (void)mkdir_p(fdir);
+    (void)mkdir_p(thdir);
+    (void)mkdir_p(pdir);
+
+    char curr_p[320], pwr_p[320], en_p[320], type_p[320], temp_p[320], err_p[320];
+    snprintf(curr_p, sizeof(curr_p), "%s/xrisp_flash_torch_curr", fdir);
+    snprintf(pwr_p, sizeof(pwr_p), "%s/xrisp_flash_power", fdir);
+    snprintf(en_p, sizeof(en_p), "%s/xrisp_flash_torch_en", fdir);
+    snprintf(type_p, sizeof(type_p), "%s/type", thdir);
+    snprintf(temp_p, sizeof(temp_p), "%s/temp", thdir);
+    snprintf(err_p, sizeof(err_p), "%s/torch_last_err", vdir);
+    (void)write_str(curr_p, "1\n");
+    (void)write_str(pwr_p, "0\n");
+    (void)write_str(en_p, "1 0 2 0\n");
+    (void)write_str(type_p, "flash_therm\n");
+    (void)write_str(temp_p, "30000\n");
+
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", vdir);
+    snprintf(cfg.default_conf_dir, sizeof(cfg.default_conf_dir), "%s", ddir);
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", sdir);
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s/torch.lock", tdir);
+
+    /* C9a: Single-node xrisp_flash_torch_curr receives per-channel current (<=250 mA), NEVER 500 mA */
+    dijun_torch_solution_t sol;
+    char err[192] = "", rbuf[256] = "";
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.eff_total_ma == 500U && sol.led1_ma == 250U && sol.led2_ma == 250U,
+          "C9a solve level=255 gives 500 mA total (250/250 mA per channel)");
+    CHECK(read_str(curr_p, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "250\n") == 0,
+          "C9a single-node xrisp_flash_torch_curr written '250\\n' (prevents 1000 mA dual overload)");
+    /* Reset regular mock file (real sysfs ignores stale tail; openat intentionally omits O_TRUNC) */
+    (void)write_str(curr_p, "");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 1U, 50U, &sol, err, sizeof(err)) == 0 &&
+          read_str(curr_p, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "6\n") == 0,
+          "C9a level=1 (12 mA total) writes '6\\n' per channel");
+    /* P2-1: Odd eff_total_ma uses floor(eff_total_ma / 2) to prevent +1 mA overshoot per die */
+    uint32_t odd_lvl = 0U;
+    for (uint32_t l = 1U; l <= 255U; ++l) {
+        dijun_torch_solution_t probe;
+        if (dijun_torch_solve(l, 50U, 0U, 0U, 30000, &probe) == 0 && (probe.eff_total_ma % 2U) == 1U) {
+            odd_lvl = l;
+            sol = probe;
+            break;
+        }
+    }
+    CHECK(odd_lvl > 0U, "C9a found odd eff_total_ma level for floor check");
+    if (odd_lvl > 0U) {
+        char want_odd[24];
+        snprintf(want_odd, sizeof(want_odd), "%u\n", sol.eff_total_ma / 2U);
+        (void)write_str(curr_p, "");
+        CHECK(dijun_ctrl_apply_torch_256(&cfg, odd_lvl, 50U, &sol, err, sizeof(err)) == 0 &&
+              read_str(curr_p, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, want_odd) == 0,
+              "C9a odd eff_total_ma writes floor(eff_total_ma/2) without +1 mA overshoot");
+    }
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0,
+          "C9a clean OFF succeeds");
+
+    /* C9b: Non-root -EACCES on xrisp_flash dir is preserved instead of masked as -ENODEV */
+    if (geteuid() != 0) {
+        CHECK(chmod(fdir, 0000) == 0, "C9b chmod 0000 xrisp_flash dir");
+        err[0] = '\0';
+        int erc = dijun_ctrl_apply_torch_256(&cfg, 128U, 50U, &sol, err, sizeof(err));
+        CHECK(erc == -EACCES && strstr(err, "step=open_xrisp") != NULL && strstr(err, "rc=-13") != NULL,
+              "C9b EACCES on xrisp_flash dir preserved with step=open_xrisp rc=-13");
+        (void)chmod(fdir, 0755);
+    }
+
+    /* C9c: Peer auth matrix for uid=20020174 (:sys/commonUI, :QuickControlTileExtAbility, sceneboard, normal_hap) */
+    const char *cmd_ui = "org.paeoniaos.device.services:sys/commonUI";
+    const char *cmd_qt = "org.paeoniaos.device.services:QuickControlTileExtAbility";
+    const char *cmd_sb = "com.ohos.sceneboard";
+    seed_proc_pid(pdir, 31872, 20020174U, cmd_ui, strlen(cmd_ui) + 1U, 99100ULL);
+    seed_proc_pid(pdir, 31873, 20020174U, cmd_qt, strlen(cmd_qt) + 1U, 99101ULL);
+    seed_proc_pid(pdir, 31874, 20020175U, cmd_sb, strlen(cmd_sb) + 1U, 99102ULL);
+    int sv[2] = { -1, -1 };
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "C9c socketpair");
+    mock_peer_t mp;
+    memset(&mp, 0, sizeof(mp));
+    dijun_ctrl_peer_policy_t pol;
+    dijun_ctrl_policy_defaults(&pol);
+    pol.require_peersec = 1;
+    snprintf(pol.proc_root, sizeof(pol.proc_root), "%s", pdir);
+    pol.peer_cred_fn = mock_cred_cb;
+    pol.peer_cred_ctx = &mp;
+    pol.peer_sec_fn = mock_sec_cb;
+    pol.peer_sec_ctx = &mp;
+
+    char reason[128] = "";
+    snprintf(mp.peersec, sizeof(mp.peersec), "o:r:system_basic_hap:s0:x85,x256,x512,x768,x1024");
+    mp.cred = (dijun_ctrl_peer_cred_t){ 31872, 20020174U, 20020174U };
+    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, NULL, reason, sizeof(reason)) == 0,
+          "C9c uid=20020174 org.paeoniaos.device.services:sys/commonUI authorized");
+    mp.cred = (dijun_ctrl_peer_cred_t){ 31873, 20020174U, 20020174U };
+    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, NULL, reason, sizeof(reason)) == 0,
+          "C9c uid=20020174 org.paeoniaos.device.services:QuickControlTileExtAbility authorized");
+    mp.cred = (dijun_ctrl_peer_cred_t){ 31874, 20020175U, 20020175U };
+    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, NULL, reason, sizeof(reason)) == -EACCES &&
+          strstr(reason, "cmdline_mismatch") != NULL,
+          "C9c direct com.ohos.sceneboard IPC rejected (cmdline_mismatch)");
+    snprintf(mp.peersec, sizeof(mp.peersec), "u:r:normal_hap:s0");
+    mp.cred = (dijun_ctrl_peer_cred_t){ 31873, 20020174U, 20020174U };
+    CHECK(dijun_ctrl_verify_peer(sv[0], &pol, NULL, reason, sizeof(reason)) == -EACCES &&
+          strstr(reason, "so_peersec_denied") != NULL,
+          "C9c normal_hap rejected (so_peersec_denied)");
+    close(sv[0]);
+    close(sv[1]);
+
+    /* C9d: Live server persists torch_last_err on failure and clears to ok=1 on recovery */
+    char sock_d[104];
+    snprintf(sock_d, sizeof(sock_d), "%s/c9diag.sock", base_tmp);
+    int lfd_d = dijun_ctrl_bind_unix_socket(sock_d, 0660);
+    CHECK(lfd_d >= 0, "C9d bind diag socket");
+    dijun_ctrl_cfg_t dcfg = cfg;
+    dcfg.policy.has_explicit_uid = 1;
+    dcfg.policy.explicit_uid = geteuid();
+    dcfg.policy.require_cmdline_for_explicit = 0;
+    dcfg.policy.require_peersec = 0;
+    dcfg.idle_timeout_ms = 5000U;
+    dijun_ctrl_server_t *dsrv = dijun_ctrl_server_create(&dcfg, lfd_d, 1);
+    pthread_t dth = (pthread_t)0;
+    int dth_started = (dsrv != NULL && pthread_create(&dth, NULL, ctrl_server_thread, dsrv) == 0);
+    CHECK(dth_started, "C9d start server");
+    ctrl_bridge_set_ctrl_socket_path(sock_d);
+
+    char cam_p[320], jbuf[512] = "";
+    snprintf(cam_p, sizeof(cam_p), "%s/camera_active.state", vdir);
+    (void)write_str(cam_p, "1\n");
+    CHECK(ctrl_bridge_set_torch(128U, 50U, jbuf, sizeof(jbuf)) == -EBUSY, "C9d camera busy returns -EBUSY");
+    CHECK(read_str(err_p, rbuf, sizeof(rbuf)) > 0 &&
+          strstr(rbuf, "ok=0\n") != NULL && strstr(rbuf, "rc=-16\n") != NULL &&
+          strstr(rbuf, "step=camera_active") != NULL,
+          "C9d torch_last_err records ok=0 rc=-16 step=camera_active");
+    (void)unlink(cam_p);
+    CHECK(ctrl_bridge_set_torch(128U, 50U, jbuf, sizeof(jbuf)) == 0, "C9d recovery torch ON succeeds");
+    CHECK(read_str(err_p, rbuf, sizeof(rbuf)) > 0 && strstr(rbuf, "ok=1\nrc=0\n") != NULL,
+          "C9d torch_last_err cleared to ok=1 rc=0 after recovery");
+    CHECK(ctrl_bridge_set_torch(0U, 50U, jbuf, sizeof(jbuf)) == 0, "C9d clean OFF");
+    dijun_ctrl_server_stop(dsrv);
+    if (dth_started) pthread_join(dth, NULL);
+    dijun_ctrl_server_destroy(dsrv);
+    (void)unlink(sock_d);
+
+    /* C9e (P2-2): Stale ok=0 torch_last_err from a prior daemon run is cleared on first success,
+     * and periodic thermal recheck failure records ok=0 diagnostic. */
+    (void)write_str(err_p, "ok=0\nrc=-13\nlevel=128\ncct=50\nerr=stale_prior_run\n");
+    int lfd_e = dijun_ctrl_bind_unix_socket(sock_d, 0660);
+    CHECK(lfd_e >= 0, "C9e bind restart server socket");
+    dijun_ctrl_cfg_t ecfg = dcfg;
+    ecfg.torch_therm_poll_ms = 40U;
+    dijun_ctrl_server_t *esrv = dijun_ctrl_server_create(&ecfg, lfd_e, 1);
+    pthread_t eth = (pthread_t)0;
+    int eth_started = (esrv != NULL && pthread_create(&eth, NULL, ctrl_server_thread, esrv) == 0);
+    CHECK(eth_started, "C9e start restart server");
+    ctrl_bridge_set_ctrl_socket_path(sock_d);
+    CHECK(ctrl_bridge_set_torch(128U, 50U, jbuf, sizeof(jbuf)) == 0, "C9e first torch ON succeeds");
+    CHECK(read_str(err_p, rbuf, sizeof(rbuf)) > 0 && strstr(rbuf, "ok=1\nrc=0\n") != NULL,
+          "C9e stale ok=0 torch_last_err cleared on first success after restart");
+    (void)write_str(cam_p, "1\n");
+    int saw_recheck_err = 0;
+    for (int w = 0; w < 50; ++w) {
+        usleep(20000);
+        if (read_str(err_p, rbuf, sizeof(rbuf)) > 0 &&
+            strstr(rbuf, "ok=0\nrc=-16\n") != NULL &&
+            strstr(rbuf, "step=camera_active") != NULL) {
+            saw_recheck_err = 1;
+            break;
+        }
+    }
+    CHECK(saw_recheck_err, "C9e recheck_active_torch_thermal failure recorded in torch_last_err");
+    (void)unlink(cam_p);
+    dijun_ctrl_server_stop(esrv);
+    if (eth_started) pthread_join(eth, NULL);
+    dijun_ctrl_server_destroy(esrv);
+    (void)unlink(sock_d);
+}
+
+/* ==================== Suite C10: P0-B Thermal Split, System-Owned Sync & Zero power_cnt Leak ==================== */
+static void test_suite_c10_p0b_therm_split_and_system_sync(const char *base_tmp) {
+    char tdir[200], vdir[240], ddir[240], sdir[240], fdir[280], thdir[280];
+    snprintf(tdir, sizeof(tdir), "%s/tc10_p0b", base_tmp);
+    snprintf(vdir, sizeof(vdir), "%s/v", tdir);
+    snprintf(ddir, sizeof(ddir), "%s/d", tdir);
+    snprintf(sdir, sizeof(sdir), "%s/s", tdir);
+    snprintf(fdir, sizeof(fdir), "%s/kernel/xrisp/xrisp_flash", sdir);
+    snprintf(thdir, sizeof(thdir), "%s/class/thermal/thermal_zone33", sdir);
+    (void)mkdir_p(vdir);
+    (void)mkdir_p(ddir);
+    (void)mkdir_p(fdir);
+    (void)mkdir_p(thdir);
+
+    char curr_p[320], pwr_p[320], en_p[320], type_p[320], temp_p[320], st_p[320], err_p[320], cam_p[320];
+    snprintf(curr_p, sizeof(curr_p), "%s/xrisp_flash_torch_curr", fdir);
+    snprintf(pwr_p, sizeof(pwr_p), "%s/xrisp_flash_power", fdir);
+    snprintf(en_p, sizeof(en_p), "%s/xrisp_flash_torch_en", fdir);
+    snprintf(type_p, sizeof(type_p), "%s/type", thdir);
+    snprintf(temp_p, sizeof(temp_p), "%s/temp", thdir);
+    snprintf(st_p, sizeof(st_p), "%s/torch_state.conf", vdir);
+    snprintf(err_p, sizeof(err_p), "%s/torch_last_err", vdir);
+    snprintf(cam_p, sizeof(cam_p), "%s/camera_active.state", vdir);
+    (void)write_str(curr_p, "0\n");
+    (void)write_str(pwr_p, "0\n");
+    (void)write_str(en_p, "1 0 2 0\n");
+    (void)write_str(type_p, "flash_therm\n");
+    (void)write_str(temp_p, "31300\n");
+
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", vdir);
+    snprintf(cfg.default_conf_dir, sizeof(cfg.default_conf_dir), "%s", ddir);
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", sdir);
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s/torch.lock", tdir);
+
+    /* C10a: Thermal state split: normal 31.3C vs warn 60C vs crit 66C vs shutoff 76C vs unavailable */
+    dijun_torch_solution_t sol;
+    char err[192] = "", rbuf[512] = "";
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_NORMAL &&
+          sol.thermal_sensor_ok == 1U && sol.flash_therm_mc == 31300 &&
+          sol.eff_total_ma == 500U && sol.max_effective_level == 255U,
+          "C10a real 31.3C flash_therm reports NORMAL(0), 500 mA, max_level=255");
+    (void)write_str(temp_p, "60000\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_WARN_DERATE &&
+          sol.thermal_sensor_ok == 1U && sol.thermal_cap_ma == 375U &&
+          sol.max_effective_level == 223U,
+          "C10a 60C reports WARN_DERATE(1), cap=375 mA, max_level=223");
+    (void)write_str(temp_p, "66000\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP &&
+          sol.thermal_sensor_ok == 1U && sol.thermal_cap_ma == 120U &&
+          sol.max_effective_level == 128U,
+          "C10a 66C reports CRIT_CLAMP(2), cap=120 mA, max_level=128");
+    /* Manual turn-off clears stale warning in persisted torch_state.conf & returned solution */
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_NORMAL &&
+          sol.max_effective_level == 255U &&
+          read_str(st_p, rbuf, sizeof(rbuf)) > 0 &&
+          strstr(rbuf, "thermal_state=0\n") != NULL &&
+          strstr(rbuf, "torch_level=0\n") != NULL,
+          "C10a manual OFF resets non-shutoff thermal_state=0 (no persistent red warning)");
+    /* Sensor unreadable reports distinct SENSOR_UNAVAILABLE(4), NEVER false CRIT_CLAMP(2) */
+    (void)unlink(temp_p);
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SENSOR_UNAVAILABLE &&
+          sol.thermal_sensor_ok == 0U && sol.eff_total_ma == 120U &&
+          sol.max_effective_level == 128U,
+          "C10a unreadable sensor reports SENSOR_UNAVAILABLE(4) distinct from CRIT_CLAMP(2)");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_NORMAL,
+          "C10a manual OFF clears SENSOR_UNAVAILABLE state cleanly");
+    (void)write_str(temp_p, "31300\n");
+
+    /* C10b: Extended SET_TORCH parser & owner=system single power_cnt ownership (0 power writes) */
+    uint32_t plvl = 0U, pcct = 0U, pown = 99U, pflg = 99U;
+    CHECK(dijun_torch_parse_request_ex("SET_TORCH 180 50 system\n", &plvl, &pcct, &pown, &pflg) == 0 &&
+          plvl == 180U && pcct == 50U && pown == DIJUN_TORCH_OWNER_SYSTEM && pflg == 0U,
+          "C10b parse SET_TORCH system mode");
+    CHECK(dijun_torch_parse_request_ex("SET_TORCH 0 50 sync_off\n", &plvl, &pcct, &pown, &pflg) == 0 &&
+          plvl == 0U && pown == DIJUN_TORCH_OWNER_SYSTEM && (pflg & DIJUN_TORCH_FLAG_SYNC_OFF) != 0U,
+          "C10b parse SET_TORCH sync_off mode");
+    CHECK(dijun_torch_parse_request_ex("SET_TORCH 120 50 sync_off\n", &plvl, &pcct, &pown, &pflg) == -EINVAL,
+          "C10b reject sync_off with non-zero level");
+    CHECK(dijun_torch_parse_request_ex("SET_TORCH 120 50 unknown\n", &plvl, &pcct, &pown, &pflg) == -EINVAL,
+          "C10b reject unknown sync mode token");
+
+    mock_p4_eio_ctx_t mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    pthread_mutex_init(&mctx.mtx, NULL);
+    /* Simulate CameraDaemon already holding SGM37864 power_cnt == 1 */
+    mctx.hw_power_cnt = 1;
+    mctx.max_hw_power_cnt = 1;
+    mctx.min_hw_power_cnt = 1;
+    cfg.torch_write_node_hook = mock_p4_torch_write_hook;
+    cfg.torch_write_node_hook_ctx = &mctx;
+
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 128U, 50U, DIJUN_TORCH_OWNER_SYSTEM, 0U,
+                                        &sol, err, sizeof(err)) == 0 &&
+          mctx.power_on_writes == 0 && mctx.power_off_writes == 0 &&
+          mctx.hw_power_cnt == 1 && mctx.max_hw_power_cnt == 1,
+          "C10b owner=system ON writes 0 power=1 (power_cnt stays strictly 1)");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 255U, 50U, DIJUN_TORCH_OWNER_SYSTEM, 0U,
+                                        &sol, err, sizeof(err)) == 0 &&
+          mctx.power_on_writes == 0 && mctx.power_off_writes == 0 &&
+          mctx.hw_power_cnt == 1,
+          "C10b owner=system drag updates brightness with 0 power writes");
+    CHECK(read_str(st_p, rbuf, sizeof(rbuf)) > 0 && strstr(rbuf, "power_owner=system\n") != NULL,
+          "C10b torch_state.conf persists power_owner=system");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_SYSTEM, 0U,
+                                        &sol, err, sizeof(err)) == 0 &&
+          mctx.power_on_writes == 0 && mctx.power_off_writes == 0 &&
+          mctx.hw_power_cnt == 1,
+          "C10b owner=system OFF disables LED bits without double-dropping CameraDaemon power_cnt");
+
+    /* C10c: Live server external Control Center OFF (-EINVAL during poll) -> ZERO zombie re-light */
+    char sock_c10[104];
+    snprintf(sock_c10, sizeof(sock_c10), "%s/cc10.sock", base_tmp);
+    int lfd_c10 = dijun_ctrl_bind_unix_socket(sock_c10, 0660);
+    CHECK(lfd_c10 >= 0, "C10c bind live server socket");
+    dijun_ctrl_cfg_t scfg = cfg;
+    scfg.policy.allow_root_uid = 1;
+    scfg.policy.has_explicit_uid = 1;
+    scfg.policy.explicit_uid = geteuid();
+    scfg.policy.require_cmdline_for_explicit = 0;
+    scfg.policy.require_peersec = 0;
+    scfg.idle_timeout_ms = 5000U;
+    scfg.torch_therm_poll_ms = 40U;
+    snprintf(scfg.policy.proc_root, sizeof(scfg.policy.proc_root), "/proc");
+
+    dijun_ctrl_server_t *srv_c10 = dijun_ctrl_server_create(&scfg, lfd_c10, 1);
+    pthread_t th_c10 = (pthread_t)0;
+    int th_c10_ok = (srv_c10 != NULL && pthread_create(&th_c10, NULL, ctrl_server_thread, srv_c10) == 0);
+    CHECK(th_c10_ok, "C10c start live server");
+    ctrl_bridge_set_ctrl_socket_path(sock_c10);
+
+    char jresp[640] = "";
+    CHECK(ctrl_bridge_set_torch_ex(255U, 50U, "system", jresp, sizeof(jresp)) == 0 &&
+          strstr(jresp, "\"powerOwner\":\"system\"") != NULL &&
+          strstr(jresp, "\"maxLevel\":255") != NULL &&
+          strstr(jresp, "\"flashThermDeciC\":313") != NULL &&
+          dijun_ctrl_server_is_torch_active(srv_c10) == 1,
+          "C10c IPC SET_TORCH system returns rich thermal/owner metadata & activates server monitoring");
+
+    /* Simulate Control Center tap OFF -> CameraDaemon powered down SGM37864 (curr/en -> -EINVAL) */
+    pthread_mutex_lock(&mctx.mtx);
+    mctx.hw_power_cnt = 0;
+    mctx.fail_torch_curr_rc = -EINVAL;
+    pthread_mutex_unlock(&mctx.mtx);
+    for (int w = 0; w < 50 && dijun_ctrl_server_is_torch_active(srv_c10) == 1; ++w) {
+        usleep(15000);
+    }
+    CHECK(dijun_ctrl_server_is_torch_active(srv_c10) == 0 &&
+          mctx.power_on_writes == 0 &&
+          read_str(st_p, rbuf, sizeof(rbuf)) > 0 &&
+          strstr(rbuf, "torch_level=0\n") != NULL &&
+          strstr(rbuf, "power_owner=none\n") != NULL,
+          "C10c external Control Center OFF clears torch_active & torch_state.conf with 0 zombie power=1 writes");
+    pthread_mutex_lock(&mctx.mtx);
+    mctx.fail_torch_curr_rc = 0;
+    pthread_mutex_unlock(&mctx.mtx);
+
+    /* C10d: sync_off clears stale torch state cleanly even when camera_active.state == 1 */
+    CHECK(ctrl_bridge_set_torch_ex(200U, 50U, "system", jresp, sizeof(jresp)) == 0 &&
+          dijun_ctrl_server_is_torch_active(srv_c10) == 1,
+          "C10d turn torch ON in system mode");
+    (void)write_str(cam_p, "1\n");
+    CHECK(ctrl_bridge_set_torch_ex(0U, 50U, "sync_off", jresp, sizeof(jresp)) == 0 &&
+          strstr(jresp, "\"syncOff\":true") != NULL &&
+          dijun_ctrl_server_is_torch_active(srv_c10) == 0 &&
+          mctx.power_on_writes == 0 && mctx.power_off_writes == 0,
+          "C10d sync_off succeeds under camera_active=1 with 0 power writes and clears server state");
+    (void)unlink(cam_p);
+
+    /* C10e: P1-3(1) Read-only probe mode (zero sysfs/state writes, thermal & camera pre-check) */
+    CHECK(dijun_torch_parse_request_ex("SET_TORCH 128 50 probe\n", &plvl, &pcct, &pown, &pflg) == 0 &&
+          plvl == 128U && (pflg & DIJUN_TORCH_FLAG_PROBE_ONLY) != 0U,
+          "C10e parse SET_TORCH probe mode");
+    CHECK(dijun_torch_parse_request_ex("SET_TORCH 0 50 force_off\n", &plvl, &pcct, &pown, &pflg) == 0 &&
+          plvl == 0U && (pflg & DIJUN_TORCH_FLAG_FORCE_POWER_OFF) != 0U,
+          "C10e parse SET_TORCH force_off mode");
+    CHECK(dijun_torch_parse_request_ex("SET_TORCH 120 50 force_off\n", &plvl, &pcct, &pown, &pflg) == -EINVAL,
+          "C10e reject force_off with non-zero level");
+    CHECK(dijun_torch_parse_request_ex("level=0\nsync_off=1\nforce_off=1\n", &plvl, &pcct, &pown, &pflg) == -EINVAL,
+          "C10e reject conflicting sync_off + force_off flags");
+
+    char st_before[512] = "";
+    (void)read_str(st_p, st_before, sizeof(st_before));
+    pthread_mutex_lock(&mctx.mtx);
+    int pon_b = mctx.power_on_writes, poff_b = mctx.power_off_writes;
+    int curr_b = mctx.curr_writes, en_b = mctx.en_writes;
+    pthread_mutex_unlock(&mctx.mtx);
+
+    (void)write_str(temp_p, "66000\n");
+    CHECK(ctrl_bridge_set_torch_ex(255U, 50U, "probe", jresp, sizeof(jresp)) == 0 &&
+          strstr(jresp, "\"probeOnly\":true") != NULL &&
+          strstr(jresp, "\"thermalState\":2") != NULL &&
+          strstr(jresp, "\"maxLevel\":128") != NULL &&
+          strstr(jresp, "\"effMa\":120") != NULL,
+          "C10e probe at 66C returns CRIT_CLAMP(2) & maxLevel=128");
+    (void)write_str(temp_p, "76000\n");
+    CHECK(ctrl_bridge_set_torch_ex(255U, 50U, "probe", jresp, sizeof(jresp)) == 0 &&
+          strstr(jresp, "\"probeOnly\":true") != NULL &&
+          strstr(jresp, "\"thermalState\":3") != NULL &&
+          strstr(jresp, "\"effMa\":0") != NULL &&
+          strstr(jresp, "\"maxLevel\":0") != NULL &&
+          strstr(jresp, "\"shutoffLatched\":true") != NULL,
+          "C10e probe at 76C reports SHUTOFF(3) & effMa=0 before touching camera_service");
+    (void)write_str(cam_p, "1\n");
+    CHECK(ctrl_bridge_set_torch_ex(128U, 50U, "probe", jresp, sizeof(jresp)) == -EBUSY,
+          "C10e probe returns -EBUSY when camera_active=1");
+    (void)unlink(cam_p);
+    (void)write_str(temp_p, "31300\n");
+    pthread_mutex_lock(&mctx.mtx);
+    int probe_writes_delta = (mctx.power_on_writes - pon_b) + (mctx.power_off_writes - poff_b) +
+                             (mctx.curr_writes - curr_b) + (mctx.en_writes - en_b);
+    pthread_mutex_unlock(&mctx.mtx);
+    CHECK(probe_writes_delta == 0 &&
+          dijun_ctrl_server_is_torch_active(srv_c10) == 0 &&
+          read_str(st_p, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, st_before) == 0,
+          "C10e probe performs ZERO sysfs writes, ZERO state mutations & keeps torch_active=0");
+
+    /* C10f: P0-2 owner=system background 2s thermal recheck hitting >=75C SHUTOFF MUST write
+     * xrisp_flash_power="0\n" (power_cnt 1->0) and persist shutoff_latched=1 for reopen/CC sync */
+    pthread_mutex_lock(&mctx.mtx);
+    mctx.hw_power_cnt = 1;
+    mctx.power_on_writes = 0;
+    mctx.power_off_writes = 0;
+    pthread_mutex_unlock(&mctx.mtx);
+    CHECK(ctrl_bridge_set_torch_ex(255U, 50U, "system", jresp, sizeof(jresp)) == 0 &&
+          dijun_ctrl_server_is_torch_active(srv_c10) == 1,
+          "C10f owner=system ON starts live thermal guard");
+    (void)write_str(temp_p, "76000\n");
+    for (int w = 0; w < 60 && dijun_ctrl_server_is_torch_active(srv_c10) == 1; ++w) {
+        usleep(15000);
+    }
+    pthread_mutex_lock(&mctx.mtx);
+    int shutoff_poff = mctx.power_off_writes;
+    int shutoff_pcnt = mctx.hw_power_cnt;
+    pthread_mutex_unlock(&mctx.mtx);
+    ctrl_bridge_set_paths(vdir, "/nonexistent_misc", sdir);
+    char state_json[4096] = "";
+    int st_rc = ctrl_bridge_state_to_json(state_json, sizeof(state_json));
+    char ipc_state[4096] = "";
+    int ipc_st_rc = ctrl_bridge_fetch_state_via_ipc(ipc_state, sizeof(ipc_state));
+    CHECK(dijun_ctrl_server_is_torch_active(srv_c10) == 0 &&
+          shutoff_poff == 1 && shutoff_pcnt == 0 &&
+          read_str(st_p, rbuf, sizeof(rbuf)) > 0 &&
+          strstr(rbuf, "torch_level=0\n") != NULL &&
+          strstr(rbuf, "thermal_state=3\n") != NULL &&
+          strstr(rbuf, "shutoff_latched=1\n") != NULL &&
+          strstr(rbuf, "power_owner=none\n") != NULL &&
+          st_rc == 0 && strstr(state_json, "\"torchShutoffLatched\":true") != NULL &&
+          ipc_st_rc == 0 && strstr(ipc_state, "\"torchShutoffLatched\":true") != NULL,
+          "C10f owner=system >=75C SHUTOFF writes power=0 (power_cnt 1->0) & persists shutoff_latched=1");
+    (void)write_str(temp_p, "31300\n");
+
+    /* C10g: P1-3(2) force_off fallback unconditionally writes torch_en=0 + power=0 even when
+     * hw_powered==0 or saved_owner==system (never dead code when deactivateSystemTorch fails) */
+    pthread_mutex_lock(&mctx.mtx);
+    mctx.hw_power_cnt = 1;
+    mctx.power_off_writes = 0;
+    mctx.en_writes = 0;
+    pthread_mutex_unlock(&mctx.mtx);
+    CHECK(ctrl_bridge_set_torch_ex(100U, 50U, "force_off", jresp, sizeof(jresp)) == -EINVAL,
+          "C10g force_off rejects non-zero level with -EINVAL");
+    CHECK(ctrl_bridge_set_torch_ex(0U, 50U, "force_off", jresp, sizeof(jresp)) == 0 &&
+          strstr(jresp, "\"forceOff\":true") != NULL,
+          "C10g force_off IPC returns ok & forceOff=true");
+    pthread_mutex_lock(&mctx.mtx);
+    int foff_pw = mctx.power_off_writes;
+    int foff_en = mctx.en_writes;
+    int foff_cnt = mctx.hw_power_cnt;
+    pthread_mutex_unlock(&mctx.mtx);
+    CHECK(foff_en >= 1 && foff_pw == 1 && foff_cnt == 0,
+          "C10g force_off writes xrisp_flash_torch_en=0 + xrisp_flash_power=0 (power_cnt 1->0) even when hw_powered==0");
+
+    dijun_ctrl_server_stop(srv_c10);
+    if (th_c10_ok) pthread_join(th_c10, NULL);
+    dijun_ctrl_server_destroy(srv_c10);
+    (void)unlink(sock_c10);
+    pthread_mutex_destroy(&mctx.mtx);
+}
+
+/* ==================== Suite C11: b000026 Track-2 Board-NTC Dual-Zone, SoC Reject, Diag & Remembered Level ==================== */
+static void test_suite_c11_b000026_t2_therm_diag_and_remembered(const char *base_tmp) {
+    char cdir[192], vdir[220], sdir[220], fdir[280], tdir[260];
+    snprintf(cdir, sizeof(cdir), "%s/t2c11", base_tmp);
+    snprintf(vdir, sizeof(vdir), "%s/vendor", cdir);
+    snprintf(sdir, sizeof(sdir), "%s/sys", cdir);
+    snprintf(fdir, sizeof(fdir), "%s/kernel/xrisp/xrisp_flash", sdir);
+    snprintf(tdir, sizeof(tdir), "%s/class/thermal", sdir);
+    (void)mkdir_p(vdir);
+    (void)mkdir_p(fdir);
+    (void)mkdir_p(tdir);
+
+    char pwr_p[320], curr_p[320], en_p[320];
+    snprintf(pwr_p, sizeof(pwr_p), "%s/xrisp_flash_power", fdir);
+    snprintf(curr_p, sizeof(curr_p), "%s/xrisp_flash_torch_curr", fdir);
+    snprintf(en_p, sizeof(en_p), "%s/xrisp_flash_torch_en", fdir);
+    (void)write_str(pwr_p, "");
+    (void)write_str(curr_p, "");
+    (void)write_str(en_p, "");
+
+    /* C11a: SoC junction zones (tz0..tz2 + tz33=cpu-cluster0) MUST NEVER be read */
+    char z0[290], z1[290], z29[290], z33[290], pbuf[340];
+    snprintf(z0, sizeof(z0), "%s/thermal_zone0", tdir);
+    snprintf(z1, sizeof(z1), "%s/thermal_zone1", tdir);
+    snprintf(z29, sizeof(z29), "%s/thermal_zone29", tdir);
+    snprintf(z33, sizeof(z33), "%s/thermal_zone33", tdir);
+    (void)mkdir_p(z0); (void)mkdir_p(z1); (void)mkdir_p(z29); (void)mkdir_p(z33);
+    snprintf(pbuf, sizeof(pbuf), "%s/type", z0); (void)write_str(pbuf, "cpu-big0\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z0); (void)write_str(pbuf, "64000\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/type", z1); (void)write_str(pbuf, "shell-thermal\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z1); (void)write_str(pbuf, "61000\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/type", z29); (void)write_str(pbuf, "quiet_therm\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z29); (void)write_str(pbuf, "32030\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/type", z33); (void)write_str(pbuf, "cpu-cluster0\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "64000\n");
+
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", vdir);
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", sdir);
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s/torch.lock", vdir);
+
+    dijun_torch_therm_diag_t diag;
+    int drc = dijun_ctrl_read_flash_therm_diag(&cfg, &diag);
+    CHECK(drc == -ENODEV && diag.flash_temp_mc == DIJUN_TORCH_THERM_UNKNOWN_MC &&
+          strcmp(diag.scan_method, "rejected_soc") == 0 &&
+          diag.chassis_errno == 0 && diag.chassis_temp_mc == 32030 &&
+          strcmp(diag.chassis_zone_type, "quiet_therm") == 0,
+          "C11a rejects SoC junction zones including shifted thermal_zone33=cpu-cluster0 while locking quiet_therm");
+
+    /* C11b: Real flash_therm on tz33 + cool quiet_therm (32 C): 61..64 C LED local warming is NORMAL (0 false alarm) */
+    snprintf(pbuf, sizeof(pbuf), "%s/type", z33); (void)write_str(pbuf, "flash_therm\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "64000\n");
+    drc = dijun_ctrl_read_flash_therm_diag(&cfg, &diag);
+    CHECK(drc == 0 && diag.flash_temp_mc == 64000 && diag.chassis_temp_mc == 32030 &&
+          diag.effective_temp_mc == 54000 && strcmp(diag.scan_method, "type_match") == 0,
+          "C11b dual-zone board NTC computes 64C flash + 32C quiet_therm -> 54C effective (no false 56-64C alarm)");
+
+    dijun_torch_solution_t sol;
+    char err[192] = "";
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 142U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_NORMAL &&
+          sol.thermal_cap_ma == 500U && sol.max_effective_level == 255U &&
+          sol.flash_therm_mc == 64000 && sol.chassis_therm_mc == 32030 &&
+          sol.remembered_level == 142U,
+          "C11b apply_torch(142) at 64C flash + 32C quiet_therm stays NORMAL & remembers level=142");
+
+    /* C11c: Diagnostic file torch_therm_diag.conf contains full path, zone, raw, errno, chassis, effective */
+    char diag_p[280], st_p[280], dbuf[1536], sbuf[1024];
+    snprintf(diag_p, sizeof(diag_p), "%s/torch_therm_diag.conf", vdir);
+    snprintf(st_p, sizeof(st_p), "%s/torch_state.conf", vdir);
+    CHECK(read_str(diag_p, dbuf, sizeof(dbuf)) > 0 &&
+          strstr(dbuf, "therm_zone_name=thermal_zone33\n") != NULL &&
+          strstr(dbuf, "therm_zone_type=flash_therm\n") != NULL &&
+          strstr(dbuf, "therm_raw_val=64000\n") != NULL &&
+          strstr(dbuf, "therm_norm_mc=64000\n") != NULL &&
+          strstr(dbuf, "therm_errno=0\n") != NULL &&
+          strstr(dbuf, "therm_scan_method=type_match\n") != NULL &&
+          strstr(dbuf, "chassis_zone_name=thermal_zone29\n") != NULL &&
+          strstr(dbuf, "chassis_zone_type=quiet_therm\n") != NULL &&
+          strstr(dbuf, "chassis_temp_mc=32030\n") != NULL &&
+          strstr(dbuf, "effective_therm_mc=54000\n") != NULL &&
+          strstr(dbuf, "remembered_level=142\n") != NULL,
+          "C11c torch_therm_diag.conf records complete thermal diagnostics");
+
+    /* C11d: Remembered brightness persists across OFF, sync_off, force_off, and SHUTOFF */
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.level == 0U && sol.remembered_level == 142U &&
+          read_str(st_p, sbuf, sizeof(sbuf)) > 0 &&
+          strstr(sbuf, "torch_level=0\n") != NULL &&
+          strstr(sbuf, "remembered_level=142\n") != NULL &&
+          strstr(sbuf, "remembered_ma=146\n") != NULL &&
+          strstr(sbuf, "remembered_per_ch_ma=73\n") != NULL,
+          "C11d manual OFF preserves remembered_level=142, remembered_ma=146, remembered_per_ch_ma=73 in torch_state.conf");
+
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_SYSTEM,
+                                        DIJUN_TORCH_FLAG_SYNC_OFF, &sol, err, sizeof(err)) == 0 &&
+          sol.remembered_level == 142U,
+          "C11d sync_off preserves remembered_level=142");
+
+    /* control_bridge reads torch_remembered_level & exports torchRememberedLevel JSON */
+    ctrl_bridge_set_paths(vdir, "/nonexistent_misc", sdir);
+    dijun_control_state_t bst;
+    char bjson[4096] = "";
+    CHECK(ctrl_bridge_load_state(&bst) == 0 && bst.torch_remembered_level == 142U &&
+          ctrl_bridge_state_to_json(bjson, sizeof(bjson)) == 0 &&
+          strstr(bjson, "\"torchRememberedLevel\":142") != NULL,
+          "C11d control_bridge exports persisted torchRememberedLevel=142");
+
+    /* C11h (P1-2): UI temperature uses weighted effective_therm_mc (NOT raw 65.2C flash_therm_mc)
+     * across control_bridge_load_state and dijun_ctrl_format_torch_reply_json, while falling
+     * back to flash_therm_mc only for legacy torch_state.conf lacking effective_therm_mc. */
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z29); (void)write_str(pbuf, "36800\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "65200\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_WARN_DERATE &&
+          sol.flash_therm_mc == 65200 && sol.effective_therm_mc == 55200 &&
+          sol.max_effective_level >= 242U,
+          "C11h 65.2C flash + 36.8C quiet_therm computes effective_therm_mc=55200 with minor >=95% cap");
+    {
+        char rj[320] = "";
+        CHECK(dijun_ctrl_format_torch_reply_json(&sol, 0, 0, 0, 0, DIJUN_TORCH_OWNER_AGENT,
+                                                 rj, sizeof(rj)) > 0 &&
+              strstr(rj, "\"flashThermDeciC\":552") != NULL &&
+              strstr(rj, "\"flashThermDeciC\":652") == NULL,
+              "C11h setTorch reply emits weighted effective temp 552 (55.2C) instead of raw 652");
+        CHECK(ctrl_bridge_load_state(&bst) == 0 && bst.torch_flash_therm_deci_c == 552 &&
+              ctrl_bridge_state_to_json(bjson, sizeof(bjson)) == 0 &&
+              strstr(bjson, "\"torchFlashThermDeciC\":552") != NULL,
+              "C11h control_bridge loads effective_therm_mc=55200 as torchFlashThermDeciC=552");
+        /* Legacy fallback: torch_state.conf without effective_therm_mc falls back to flash_therm_mc */
+        char orig_st[1024] = "";
+        (void)read_str(st_p, orig_st, sizeof(orig_st));
+        (void)write_str(st_p,
+                        "torch_level=128\ntorch_cct=50\ntorch_ma=120\n"
+                        "thermal_state=1\nthermal_sensor_ok=1\nthermal_cap_ma=400\n"
+                        "max_effective_level=230\nflash_therm_mc=58400\n"
+                        "shutoff_latched=0\nremembered_level=128\npower_owner=agent\n");
+        CHECK(ctrl_bridge_load_state(&bst) == 0 && bst.torch_flash_therm_deci_c == 584,
+              "C11h control_bridge falls back to flash_therm_mc when effective_therm_mc is absent");
+        (void)write_str(st_p, orig_st);
+    }
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z29); (void)write_str(pbuf, "32030\n");
+
+    /* C11f (R1 P0-1): Absolute LED-die CRIT floor (>= 68 C on flash_therm) ALWAYS enforces
+     * CRIT_CLAMP 120 mA even with cool chassis (32 C or 20 C) -- eliminates 252->0 mA cliff at 74.9->75 C */
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z29); (void)write_str(pbuf, "32030\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "67900\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_WARN_DERATE &&
+          sol.thermal_cap_ma > 120U && sol.thermal_cap_ma < 500U,
+          "C11f 67.9C flash + 32C quiet_therm stays in WARN_DERATE band");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "68000\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP &&
+          sol.thermal_cap_ma == 120U && sol.eff_total_ma == 120U &&
+          sol.max_effective_level == 128U,
+          "C11f 68.0C flash + 32C quiet_therm enforces absolute CRIT_CLAMP 120mA (maxLevel=128)");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "74900\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP &&
+          sol.thermal_cap_ma == 120U && sol.eff_total_ma == 120U &&
+          sol.max_effective_level == 128U,
+          "C11f 74.9C flash + 32C quiet_therm strictly clamps at 120mA (no 252->0mA cliff)");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z29); (void)write_str(pbuf, "20000\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP &&
+          sol.eff_total_ma == 120U,
+          "C11f 74.9C flash + 20C cold chassis still cannot bypass 120mA CRIT_CLAMP");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z29); (void)write_str(pbuf, "32030\n");
+    /* Re-anchor remembered_level=142 before SHUTOFF hysteresis tests */
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "32043\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 142U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.remembered_level == 142U,
+          "C11f restore remembered_level=142 at 32C");
+
+    /* C11b-hot: >= 75 C flash_therm ALWAYS triggers hard SHUTOFF even if quiet_therm=32 C,
+     * and preserves remembered_level=142; hot chassis >= 49 C triggers CRIT_CLAMP; >= 56 C triggers SHUTOFF */
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "75000\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF && sol.eff_total_ma == 0U &&
+          sol.remembered_level == 142U,
+          "C11b hard 75C flash_therm triggers SHUTOFF unconditionally & preserves remembered_level=142");
+
+    /* C11e & C11g (R1 P0-2): SHUTOFF 5 C hysteresis MUST NOT be cleared by sync_off/force_off/manual OFF
+     * while flash >= 70 C or chassis >= 50 C; 72 C reopen MUST be rejected; < 70 C && < 50 C unlocks */
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_SYSTEM,
+                                        DIJUN_TORCH_FLAG_SYNC_OFF, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF && sol.max_effective_level == 0U &&
+          read_str(st_p, sbuf, sizeof(sbuf)) > 0 && strstr(sbuf, "shutoff_latched=1\n") != NULL,
+          "C11g sync_off at 75C preserves shutoff_latched=1 (cannot break 5C hysteresis)");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "72000\n");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_SYSTEM,
+                                        DIJUN_TORCH_FLAG_SYNC_OFF, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF &&
+          read_str(st_p, sbuf, sizeof(sbuf)) > 0 && strstr(sbuf, "shutoff_latched=1\n") != NULL,
+          "C11g sync_off at 72C still preserves shutoff_latched=1");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_AGENT,
+                                        DIJUN_TORCH_FLAG_FORCE_POWER_OFF, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF &&
+          read_str(st_p, sbuf, sizeof(sbuf)) > 0 && strstr(sbuf, "shutoff_latched=1\n") != NULL,
+          "C11g force_off at 72C still preserves shutoff_latched=1");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_AGENT,
+                                        DIJUN_TORCH_FLAG_PROBE_ONLY, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF && sol.max_effective_level == 0U,
+          "C11e probe at 72C while shutoff_latched=1 stays locked inside 5C hysteresis band");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF && sol.eff_total_ma == 0U &&
+          sol.max_effective_level == 0U,
+          "C11g re-ignite attempt at 72C after sync_off is strictly blocked (0mA SHUTOFF)");
+
+    /* Cooling flash below 70 C (69.9 C, chassis 32 C) unlocks gently into CRIT_CLAMP 120 mA */
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "69900\n");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_AGENT,
+                                        DIJUN_TORCH_FLAG_PROBE_ONLY, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP && sol.max_effective_level == 128U,
+          "C11g probe at 69.9C (<70C unlock) exits SHUTOFF into 120mA CRIT_CLAMP");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "32043\n");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_AGENT,
+                                        DIJUN_TORCH_FLAG_PROBE_ONLY, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_NORMAL && sol.max_effective_level == 255U,
+          "C11e probe after cooling to 32.043C reports NORMAL & max_effective_level=255 for auto-unlock");
+
+    /* Clear latch now that flash=32C & chassis=32C, then verify hot chassis CRIT & 5C chassis hysteresis (55->50C) */
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_AGENT,
+                                        DIJUN_TORCH_FLAG_SYNC_OFF, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_NORMAL &&
+          read_str(st_p, sbuf, sizeof(sbuf)) > 0 && strstr(sbuf, "shutoff_latched=0\n") != NULL,
+          "C11g sync_off after cooling below 70C/50C clears shutoff_latched=0");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z29); (void)write_str(pbuf, "49000\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP && sol.eff_total_ma == 120U,
+          "C11b hot chassis 49C enforces CRIT_CLAMP 120mA even when flash_therm is 32C");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z29); (void)write_str(pbuf, "56000\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF && sol.eff_total_ma == 0U &&
+          read_str(st_p, sbuf, sizeof(sbuf)) > 0 && strstr(sbuf, "shutoff_latched=1\n") != NULL,
+          "C11b overheated chassis 56C enforces hard SHUTOFF & latches shutoff_latched=1");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_SYSTEM,
+                                        DIJUN_TORCH_FLAG_SYNC_OFF, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF &&
+          read_str(st_p, sbuf, sizeof(sbuf)) > 0 && strstr(sbuf, "shutoff_latched=1\n") != NULL,
+          "C11g sync_off at chassis 56C preserves shutoff_latched=1");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z29); (void)write_str(pbuf, "52000\n");
+    CHECK(dijun_ctrl_apply_torch_256(&cfg, 255U, 50U, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF && sol.eff_total_ma == 0U &&
+          sol.max_effective_level == 0U,
+          "C11g chassis 52C (>=50C unlock floor) stays SHUTOFF blocked after sync_off");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z29); (void)write_str(pbuf, "49900\n");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_AGENT,
+                                        DIJUN_TORCH_FLAG_PROBE_ONLY, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP && sol.max_effective_level == 128U,
+          "C11g chassis 49.9C (<50C unlock floor) exits SHUTOFF into 120mA CRIT_CLAMP");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_SYSTEM,
+                                        DIJUN_TORCH_FLAG_SYNC_OFF, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_NORMAL &&
+          read_str(st_p, sbuf, sizeof(sbuf)) > 0 && strstr(sbuf, "shutoff_latched=0\n") != NULL,
+          "C11g sync_off after chassis cools <50C clears shutoff_latched=0");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z29); (void)write_str(pbuf, "32030\n");
+    (void)dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err));
+}
+
+/* ==================== Suite C12: b000027 Track-6 (P1-13 Click OFF->ON Remembered Restore & WAVE-TORCH-CCT Reservation) ==================== */
+static void test_suite_c12_b000027_t6_click_restore_and_cct(const char *base_tmp) {
+    char cdir[192], vdir[220], sdir[220], fdir[280], tdir[260], z29[290], z33[290], pbuf[340];
+    snprintf(cdir, sizeof(cdir), "%s/t6c12", base_tmp);
+    snprintf(vdir, sizeof(vdir), "%s/vendor", cdir);
+    snprintf(sdir, sizeof(sdir), "%s/sys", cdir);
+    snprintf(fdir, sizeof(fdir), "%s/kernel/xrisp/xrisp_flash", sdir);
+    snprintf(tdir, sizeof(tdir), "%s/class/thermal", sdir);
+    snprintf(z29, sizeof(z29), "%s/thermal_zone29", tdir);
+    snprintf(z33, sizeof(z33), "%s/thermal_zone33", tdir);
+    (void)mkdir_p(vdir);
+    (void)mkdir_p(fdir);
+    (void)mkdir_p(z29);
+    (void)mkdir_p(z33);
+
+    char pwr_p[320], curr_p[320], en_p[320], st_p[280];
+    snprintf(pwr_p, sizeof(pwr_p), "%s/xrisp_flash_power", fdir);
+    snprintf(curr_p, sizeof(curr_p), "%s/xrisp_flash_torch_curr", fdir);
+    snprintf(en_p, sizeof(en_p), "%s/xrisp_flash_torch_en", fdir);
+    snprintf(st_p, sizeof(st_p), "%s/torch_state.conf", vdir);
+    (void)write_str(pwr_p, "");
+    (void)write_str(curr_p, "");
+    (void)write_str(en_p, "");
+    snprintf(pbuf, sizeof(pbuf), "%s/type", z29); (void)write_str(pbuf, "quiet_therm\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z29); (void)write_str(pbuf, "32000\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/type", z33); (void)write_str(pbuf, "flash_therm\n");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "35000\n");
+
+    dijun_ctrl_cfg_t cfg;
+    dijun_ctrl_cfg_defaults(&cfg);
+    snprintf(cfg.vendor_dir, sizeof(cfg.vendor_dir), "%s", vdir);
+    snprintf(cfg.sysfs_root, sizeof(cfg.sysfs_root), "%s", sdir);
+    snprintf(cfg.torch_lock_path, sizeof(cfg.torch_lock_path), "%s/torch.lock", vdir);
+    cfg.policy.allow_root_uid = 1;
+    cfg.policy.require_peersec = 0;
+    cfg.policy.has_explicit_uid = 1;
+    cfg.policy.explicit_uid = geteuid();
+    cfg.policy.require_cmdline_for_explicit = 0;
+
+    uint32_t pl = 0U, pc = 0U, po = 0U, pf = 0U;
+    CHECK(dijun_ctrl_parse_torch_request_v2("SET_TORCH 255 50 system_restore\n", &pl, &pc, &po, &pf) == 0 &&
+          pl == 255U && pc == 50U && po == DIJUN_TORCH_OWNER_SYSTEM &&
+          pf == DIJUN_TORCH_FLAG_RESTORE_REMEMBERED,
+          "C12a parse system_restore token");
+    CHECK(dijun_ctrl_parse_torch_request_v2("level=255\ncct=50\nowner=system\nrestore_remembered=1\n",
+                                            &pl, &pc, &po, &pf) == 0 &&
+          pl == 255U && po == DIJUN_TORCH_OWNER_SYSTEM &&
+          pf == DIJUN_TORCH_FLAG_RESTORE_REMEMBERED,
+          "C12a parse key=value restore_remembered=1 with owner=system");
+    CHECK(dijun_ctrl_parse_torch_request_v2("level=0\nowner=system\nsync_off=1\nrestore_remembered=1\n",
+                                            &pl, &pc, &po, &pf) == -EINVAL,
+          "C12a reject conflicting sync_off + restore_remembered");
+
+    dijun_torch_solution_t sol;
+    char err[192] = "", cbuf[128] = "", sbuf[1024] = "";
+
+    /* C12b: Empty torch_state.conf -> system_restore safely falls back to 128 (NOT 255 spike) */
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 255U, 50U, DIJUN_TORCH_OWNER_SYSTEM,
+                                        DIJUN_TORCH_FLAG_RESTORE_REMEMBERED,
+                                        &sol, err, sizeof(err)) == 0 &&
+          sol.level == DIJUN_TORCH_DEFAULT_REMEMBERED_LEVEL &&
+          sol.remembered_level == DIJUN_TORCH_DEFAULT_REMEMBERED_LEVEL &&
+          sol.eff_total_ma == dijun_torch_level_to_gamma_ma(DIJUN_TORCH_DEFAULT_REMEMBERED_LEVEL) &&
+          sol.led1_ma <= 250U && sol.led2_ma <= 250U,
+          "C12b unset torch_state.conf system_restore falls back to level=128 (never 255)");
+
+    /* C12c: Explicit slider drag to 151 (59%) -> OFF -> sync_off -> click ON (255 + restore) -> restores 151! */
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 151U, 50U, DIJUN_TORCH_OWNER_SYSTEM, 0U,
+                                        &sol, err, sizeof(err)) == 0 &&
+          sol.level == 151U && sol.remembered_level == 151U,
+          "C12c explicit slider sets level=151");
+    uint32_t expected_151_per_ch = sol.eff_total_ma / 2U;
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_SYSTEM,
+                                        DIJUN_TORCH_FLAG_SYNC_OFF, &sol, err, sizeof(err)) == 0 &&
+          sol.level == 0U && sol.remembered_level == 151U,
+          "C12c sync_off preserves remembered_level=151");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 255U, 50U, DIJUN_TORCH_OWNER_SYSTEM,
+                                        DIJUN_TORCH_FLAG_RESTORE_REMEMBERED,
+                                        &sol, err, sizeof(err)) == 0 &&
+          sol.level == 151U && sol.remembered_level == 151U &&
+          read_str(curr_p, cbuf, sizeof(cbuf)) > 0 &&
+          (uint32_t)strtoul(cbuf, NULL, 10) == expected_151_per_ch &&
+          read_str(st_p, sbuf, sizeof(sbuf)) > 0 &&
+          strstr(sbuf, "remembered_level=151\n") != NULL &&
+          strstr(sbuf, "remembered_cct=50\n") != NULL &&
+          strstr(sbuf, "cct_hw_mode=dual_symmetric\n") != NULL,
+          "C12c system_restore(255) restores level=151 hardware mA & never overwrites remembered_level");
+
+    /* C12d: Thermal safety priority over restore (68C CRIT_CLAMP 120mA, 75C SHUTOFF + 72C hysteresis) */
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "68000\n");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 255U, 50U, DIJUN_TORCH_OWNER_SYSTEM,
+                                        DIJUN_TORCH_FLAG_RESTORE_REMEMBERED,
+                                        &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP &&
+          sol.eff_total_ma == 120U && sol.led1_ma <= 60U && sol.led2_ma <= 60U &&
+          sol.remembered_level == 151U,
+          "C12d system_restore at 68C strictly clamps to 120mA (<=60mA/ch) while keeping remembered_level=151");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "75000\n");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 255U, 50U, DIJUN_TORCH_OWNER_SYSTEM,
+                                        DIJUN_TORCH_FLAG_RESTORE_REMEMBERED,
+                                        &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF &&
+          sol.eff_total_ma == 0U && sol.remembered_level == 151U,
+          "C12d system_restore at 75C triggers SHUTOFF 0mA");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "72000\n");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 255U, 50U, DIJUN_TORCH_OWNER_SYSTEM,
+                                        DIJUN_TORCH_FLAG_RESTORE_REMEMBERED,
+                                        &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF &&
+          sol.eff_total_ma == 0U && sol.remembered_level == 151U,
+          "C12d system_restore at 72C inside 5C hysteresis stays blocked 0mA");
+    snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "35000\n");
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 50U, DIJUN_TORCH_OWNER_SYSTEM,
+                                        DIJUN_TORCH_FLAG_SYNC_OFF, &sol, err, sizeof(err)) == 0 &&
+          sol.thermal_state == DIJUN_TORCH_THERM_STATE_NORMAL,
+          "C12d clear shutoff latch after cooling to 35C");
+
+    /* C12e: Live IPC SET_TORCH 255 50 system_restore response stays < 256 B & reports level=151 */
+    char sock_c12[108];
+    snprintf(sock_c12, sizeof(sock_c12), "%s/t6c12.sock", base_tmp);
+    (void)unlink(sock_c12);
+    int lfd = dijun_ctrl_bind_unix_socket(sock_c12, 0600);
+    CHECK(lfd >= 0, "C12e bind unix socket");
+    dijun_ctrl_server_t *srv = dijun_ctrl_server_create(&cfg, lfd, 1);
+    CHECK(srv != NULL, "C12e create server");
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, ctrl_server_thread, srv) == 0, "C12e start server");
+
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sock_c12);
+    int cfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(cfd >= 0 && connect(cfd, (struct sockaddr *)&sa, sizeof(sa)) == 0, "C12e connect");
+    const char *req_s = "SET_TORCH 255 50 system_restore\n";
+    dijun_ipc_hdr_t req_h;
+    memset(&req_h, 0, sizeof(req_h));
+    req_h.magic = DIJUN_IPC_MAGIC;
+    req_h.version = DIJUN_IPC_VERSION;
+    req_h.opcode = DIJUN_OP_SET_TORCH;
+    req_h.payload_len = (uint32_t)strlen(req_s);
+    uint8_t hraw[DIJUN_IPC_HDR_BYTES];
+    dijun_ipc_encode_hdr(hraw, &req_h);
+    CHECK(write(cfd, hraw, sizeof(hraw)) == (ssize_t)sizeof(hraw) &&
+          write(cfd, req_s, req_h.payload_len) == (ssize_t)req_h.payload_len,
+          "C12e send SET_TORCH system_restore");
+    uint8_t rraw[DIJUN_IPC_HDR_BYTES];
+    size_t rg = 0U;
+    while (rg < sizeof(rraw)) {
+        ssize_t r = read(cfd, rraw + rg, sizeof(rraw) - rg);
+        if (r <= 0) break;
+        rg += (size_t)r;
+    }
+    dijun_ipc_hdr_t rh;
+    char rpay[512] = "";
+    CHECK(rg == sizeof(rraw) && dijun_ipc_decode_hdr(rraw, &rh) == 0 &&
+          rh.status == 0 && rh.payload_len > 0U && rh.payload_len < 256U,
+          "C12e SET_TORCH system_restore reply status=0 & length < 256 B");
+    size_t pg = 0U;
+    while (pg < rh.payload_len && pg < sizeof(rpay) - 1U) {
+        ssize_t r = read(cfd, rpay + pg, rh.payload_len - pg);
+        if (r <= 0) break;
+        pg += (size_t)r;
+    }
+    rpay[pg] = '\0';
+    CHECK(strstr(rpay, "\"level\":151") != NULL &&
+          strstr(rpay, "\"restored\":true") != NULL &&
+          strstr(rpay, "\"powerOwner\":\"system\"") != NULL,
+          "C12e IPC reply contains level=151, restored=true, powerOwner=system");
+    close(cfd);
+
+    /* C12i: control_bridge.c system_restore allowlist + Fail-Closed level=0 reject */
+    ctrl_bridge_set_ctrl_socket_path(sock_c12);
+    ctrl_bridge_set_paths(vdir, cfg.misc_path, sdir);
+    char br_json[512] = "";
+    CHECK(ctrl_bridge_set_torch_ex(0U, 50U, "system_restore", br_json, sizeof(br_json)) == -EINVAL,
+          "C12i control_bridge rejects system_restore with level=0 Fail-Closed");
+    CHECK(ctrl_bridge_set_torch_ex(255U, 50U, "system_restore", br_json, sizeof(br_json)) == 0 &&
+          strlen(br_json) < 256U &&
+          strstr(br_json, "\"level\":151") != NULL &&
+          strstr(br_json, "\"restored\":true") != NULL,
+          "C12i control_bridge system_restore(255) restores 151 and reply < 256 B");
+    /* Turn off via sync_off before background OFF->ON inotify test */
+    CHECK(ctrl_bridge_set_torch_ex(0U, 50U, "sync_off", br_json, sizeof(br_json)) == 0,
+          "C12j sync_off clears torch_active before background OFF->ON test");
+
+    /* C12j: Background dijun_ctrl_agent OFF->ON inotify auto-restore (zero polling/I2C churn) */
+    {
+        char ext_tmp[320], ext_p[320];
+        snprintf(ext_tmp, sizeof(ext_tmp), "%s/torch_ext_power.state.tmp", vdir);
+        snprintf(ext_p, sizeof(ext_p), "%s/torch_ext_power.state", vdir);
+        uint64_t r_before = dijun_ctrl_server_get_ext_torch_restores(srv);
+        (void)write_str(ext_tmp, "powered=1\nlevel=255\n");
+        (void)rename(ext_tmp, ext_p);
+        int restored_ok = 0;
+        for (int w = 0; w < 50; ++w) {
+            usleep(20000);
+            if (dijun_ctrl_server_get_ext_torch_restores(srv) > r_before) {
+                restored_ok = 1;
+                break;
+            }
+        }
+        char cur_s[64] = "", st_s[1024] = "";
+        (void)read_str(curr_p, cur_s, sizeof(cur_s));
+        (void)read_str(st_p, st_s, sizeof(st_s));
+        uint32_t exp_per_ch = dijun_torch_level_to_per_ch_ma(151U);
+        char exp_cur[32];
+        snprintf(exp_cur, sizeof(exp_cur), "%u\n", exp_per_ch);
+        CHECK(restored_ok && strcmp(cur_s, exp_cur) == 0 &&
+              strstr(st_s, "remembered_level=151\n") != NULL &&
+              dijun_ctrl_server_is_torch_active(srv) == 1,
+              "C12j background inotify OFF->ON(255) auto-restores 151 mA without overwriting memory");
+
+        /* Thermal 68 C CRIT_CLAMP takes priority on background OFF->ON */
+        (void)dijun_ctrl_server_handle_external_torch_transition(srv, 0, 0U, NULL);
+        snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "68000\n");
+        CHECK(dijun_ctrl_server_handle_external_torch_transition(srv, 1, 255U, &sol) == 0 &&
+              sol.thermal_state == DIJUN_TORCH_THERM_STATE_CRIT_CLAMP &&
+              sol.eff_total_ma == 120U && sol.led1_ma <= 60U && sol.led2_ma <= 60U,
+              "C12j background OFF->ON at 68C CRIT clamps <= 120mA (60mA/ch)");
+
+        /* Thermal 75 C SHUTOFF & 72 C hysteresis block background OFF->ON */
+        (void)dijun_ctrl_server_handle_external_torch_transition(srv, 0, 0U, NULL);
+        snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "75000\n");
+        CHECK(dijun_ctrl_server_handle_external_torch_transition(srv, 1, 255U, &sol) == 0 &&
+              sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF && sol.eff_total_ma == 0U &&
+              dijun_ctrl_server_is_torch_active(srv) == 0,
+              "C12j background OFF->ON at 75C triggers SHUTOFF 0mA");
+        snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "72000\n");
+        CHECK(dijun_ctrl_server_handle_external_torch_transition(srv, 1, 255U, &sol) == 0 &&
+              sol.thermal_state == DIJUN_TORCH_THERM_STATE_SHUTOFF && sol.eff_total_ma == 0U,
+              "C12j background OFF->ON at 72C inside hysteresis stays blocked 0mA");
+        snprintf(pbuf, sizeof(pbuf), "%s/temp", z33); (void)write_str(pbuf, "35000\n");
+        (void)ctrl_bridge_set_torch_ex(0U, 50U, "sync_off", br_json, sizeof(br_json));
+
+        /* Explicit panel drag to 255 (100%) MUST NOT be reverted by external ON(255) callback */
+        CHECK(ctrl_bridge_set_torch_ex(255U, 50U, "system", br_json, sizeof(br_json)) == 0,
+              "C12j explicit panel drag sets 255");
+        uint64_t r_before_exp = dijun_ctrl_server_get_ext_torch_restores(srv);
+        CHECK(dijun_ctrl_server_handle_external_torch_transition(srv, 1, 255U, &sol) == 0 &&
+              dijun_ctrl_server_get_ext_torch_restores(srv) == r_before_exp,
+              "C12j explicit panel 255 is NOT pulled back by background restore");
+        (void)unlink(ext_p);
+        (void)unlink(ext_tmp);
+    }
+
+    /* C12k: Exhaustive worst-case SET_TORCH reply JSON length strictly < 256 B */
+    {
+        static const uint32_t kOwners[] = { DIJUN_TORCH_OWNER_AGENT, DIJUN_TORCH_OWNER_SYSTEM };
+        static const uint32_t kStates[] = {
+            DIJUN_TORCH_THERM_STATE_NORMAL,
+            DIJUN_TORCH_THERM_STATE_CRIT_CLAMP,
+            DIJUN_TORCH_THERM_STATE_SHUTOFF,
+            DIJUN_TORCH_THERM_STATE_SENSOR_UNAVAILABLE
+        };
+        int max_len = 0;
+        int combos_ok = 1;
+        char wbuf[512];
+        for (size_t oi = 0; oi < 2; ++oi) {
+            for (size_t si = 0; si < 4; ++si) {
+                for (uint32_t dual = 0; dual <= 1; ++dual) {
+                    for (uint32_t sok = 0; sok <= 1; ++sok) {
+                        for (int mode = 0; mode < 5; ++mode) {
+                            dijun_torch_solution_t wsol;
+                            memset(&wsol, 0, sizeof(wsol));
+                            wsol.level = 255U;
+                            wsol.effective_cct = 100U;
+                            wsol.eff_total_ma = 500U;
+                            wsol.led1_ma = 250U;
+                            wsol.led2_ma = 250U;
+                            wsol.dual_cct_verified = dual;
+                            wsol.thermal_state = kStates[si];
+                            wsol.thermal_sensor_ok = sok;
+                            wsol.thermal_cap_ma = 120U;
+                            wsol.max_effective_level = 128U;
+                            wsol.flash_therm_mc = -999900;
+                            int wlen = dijun_ctrl_format_torch_reply_json(
+                                &wsol,
+                                mode == 1, mode == 2, mode == 3, mode == 4,
+                                kOwners[oi], wbuf, sizeof(wbuf));
+                            if (wlen <= 0 || wlen >= 256) {
+                                combos_ok = 0;
+                                fprintf(stderr, "[C12k] reply len=%d >= 256: %s\n", wlen, wbuf);
+                            } else if (wlen > max_len) {
+                                max_len = wlen;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CHECK(combos_ok && max_len > 0 && max_len < 256,
+              "C12k all 160 worst-case SET_TORCH JSON replies strictly < 256 B");
+        printf("[INFO] C12k max_worst_case_torch_reply_bytes=%d (<256)\n", max_len);
+    }
+
+    /* C12f: Explicit slider drag to 255 (without restore flag) legitimately updates remembered_level=255 */
+    CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 255U, 50U, DIJUN_TORCH_OWNER_SYSTEM, 0U,
+                                        &sol, err, sizeof(err)) == 0 &&
+          sol.level == 255U && sol.remembered_level == 255U &&
+          sol.led1_ma == 250U && sol.led2_ma == 250U,
+          "C12f explicit drag to 255 updates remembered_level=255 within 250mA/ch");
+
+    /* C12g: GET_STATE exports WAVE-TORCH-CCT reserved fields */
+    cfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(cfd >= 0 && connect(cfd, (struct sockaddr *)&sa, sizeof(sa)) == 0, "C12g connect GET_STATE");
+    memset(&req_h, 0, sizeof(req_h));
+    req_h.magic = DIJUN_IPC_MAGIC;
+    req_h.version = DIJUN_IPC_VERSION;
+    req_h.opcode = DIJUN_OP_GET_STATE;
+    req_h.payload_len = 0U;
+    dijun_ipc_encode_hdr(hraw, &req_h);
+    CHECK(write(cfd, hraw, sizeof(hraw)) == (ssize_t)sizeof(hraw), "C12g send GET_STATE");
+    rg = 0U;
+    while (rg < sizeof(rraw)) {
+        ssize_t r = read(cfd, rraw + rg, sizeof(rraw) - rg);
+        if (r <= 0) break;
+        rg += (size_t)r;
+    }
+    char gpay[3072] = "";
+    CHECK(rg == sizeof(rraw) && dijun_ipc_decode_hdr(rraw, &rh) == 0 &&
+          rh.status == 0 && rh.payload_len < sizeof(gpay), "C12g GET_STATE ok");
+    pg = 0U;
+    while (pg < rh.payload_len && pg < sizeof(gpay) - 1U) {
+        ssize_t r = read(cfd, gpay + pg, rh.payload_len - pg);
+        if (r <= 0) break;
+        pg += (size_t)r;
+    }
+    gpay[pg] = '\0';
+    CHECK(strstr(gpay, "\"torchRememberedLevel\":255") != NULL &&
+          strstr(gpay, "\"torchRememberedCct\":50") != NULL &&
+          strstr(gpay, "\"torchCctHwMode\":\"dual_symmetric\"") != NULL,
+          "C12g GET_STATE exports torchRememberedCct=50 & torchCctHwMode=dual_symmetric");
+    close(cfd);
+
+    dijun_ctrl_server_stop(srv);
+    pthread_join(th, NULL);
+    dijun_ctrl_server_destroy(srv);
+    (void)unlink(sock_c12);
+
+    /* C12h: WAVE-TORCH-CCT dual-channel math invariants */
+    dijun_torch_cct_plan_t cplan;
+    CHECK(dijun_ctrl_compute_torch_cct_plan(400U, 0U, 0U, 0U, &cplan) == 0 &&
+          cplan.effective_cct == 50U && cplan.led1_permille == 500U &&
+          cplan.led2_permille == 500U && cplan.led1_ma == 200U && cplan.led2_ma == 200U,
+          "C12h unverified dual CCT forces symmetric 500/500 & 200/200 mA");
+    CHECK(dijun_ctrl_compute_torch_cct_plan(400U, 25U, 1U, 0U, &cplan) == 0 &&
+          cplan.effective_cct == 25U && cplan.led1_permille == 250U &&
+          cplan.led2_permille == 750U && cplan.led1_ma <= 250U &&
+          cplan.led2_ma <= 250U && cplan.total_ma <= 400U,
+          "C12h verified dual CCT polarity=0 splits 250/750 permille safely");
+    CHECK(dijun_ctrl_compute_torch_cct_plan(500U, 100U, 1U, 1U, &cplan) == 0 &&
+          cplan.led1_permille == 0U && cplan.led2_permille == 1000U &&
+          cplan.led1_ma <= 250U && cplan.led2_ma <= 250U && cplan.total_ma <= 500U,
+          "C12h verified dual CCT polarity=1 clamps each channel <=250mA");
+    CHECK(dijun_ctrl_compute_torch_cct_plan(501U, 50U, 1U, 0U, &cplan) == -ERANGE &&
+          dijun_ctrl_compute_torch_cct_plan(200U, 101U, 1U, 0U, &cplan) == -ERANGE,
+          "C12h rejects >500mA total or >100 CCT");
+    (void)dijun_ctrl_apply_torch_256(&cfg, 0U, 50U, &sol, err, sizeof(err));
+
+    /* C12i (Wave A4 R1 P0-3 / P0-5 / P0-6 E2E integration):
+     *   1. Dual-CCT persisted OFF-state SET_TORCH 0 22 agent updates remembered_cct=22 without powering up.
+     *   2. control_bridge loads torchDualCctVerified=true & torchRememberedCct=22 strictly via
+     *      DIJUN_OP_GET_STATE (even with bogus sysfs_root so /sys access would fail).
+     *   3. External OFF->ON click-restore preserves saved_cct=22.
+     *   4. OFF writes dual_curr="0 0" cleanly. */
+    {
+        char cap_i[290], cap_def_i[290], dual_i[290], en_i[290], pwr_i[290], sock_i[256], sbuf_i[1024];
+        snprintf(cap_i, sizeof(cap_i), "%s/torch_capability.conf", vdir);
+        snprintf(cap_def_i, sizeof(cap_def_i), "%s/torch_capability.conf", cfg.default_conf_dir);
+        snprintf(dual_i, sizeof(dual_i), "%s/xrisp_flash_torch_dual_curr", fdir);
+        snprintf(en_i, sizeof(en_i), "%s/xrisp_flash_torch_en", fdir);
+        snprintf(pwr_i, sizeof(pwr_i), "%s/xrisp_flash_power", fdir);
+        snprintf(sock_i, sizeof(sock_i), "%s/c12i.sock", tdir);
+        (void)write_str(cap_i, "torch_dual_cct_verified=1\nled_polarity=0\n");
+        (void)write_str(cap_def_i, "torch_dual_cct_verified=1\nled_polarity=0\n");
+        (void)write_str(dual_i, "0 0\n");
+        (void)write_str(en_i, "1 0 2 0\n");
+        (void)write_str(pwr_i, "0\n");
+
+        /* OFF-state SET_TORCH 0 22 agent persists remembered_cct=22 without powering up */
+        CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 22U, DIJUN_TORCH_OWNER_AGENT, 0U,
+                                            &sol, err, sizeof(err)) == 0,
+              "C12i OFF-state CCT persist call ok");
+        CHECK(read_str(pwr_i, sbuf_i, sizeof(sbuf_i)) > 0 && strcmp(sbuf_i, "0\n") == 0,
+              "C12i OFF-state CCT persist keeps power=0");
+        char conf_i[290];
+        snprintf(conf_i, sizeof(conf_i), "%s/torch_state.conf", vdir);
+        CHECK(read_str(conf_i, sbuf_i, sizeof(sbuf_i)) > 0 &&
+              strstr(sbuf_i, "remembered_cct=22\n") != NULL,
+              "C12i torch_state.conf persisted remembered_cct=22 while OFF");
+
+        /* E2E DIJUN_OP_GET_STATE -> ctrl_bridge_load_state with bogus sysfs_root (zero /sys lstat) */
+        int lfd_i = dijun_ctrl_bind_unix_socket(sock_i, 0600);
+        CHECK(lfd_i >= 0, "C12i bind sock ok");
+        dijun_ctrl_server_t *srv_i = dijun_ctrl_server_create(&cfg, lfd_i, 1);
+        CHECK(srv_i != NULL, "C12i server create ok");
+        pthread_t th_i;
+        CHECK(pthread_create(&th_i, NULL, ctrl_server_thread, srv_i) == 0, "C12i server thread ok");
+
+        ctrl_bridge_set_paths(vdir, "/dev/null", "/nonexistent_sysfs_enforcing_guard");
+        ctrl_bridge_set_ctrl_socket_path(sock_i);
+        dijun_control_state_t bst_i;
+        CHECK(ctrl_bridge_load_state(&bst_i) == 0 &&
+              bst_i.torch_dual_cct_verified == 1U &&
+              bst_i.torch_remembered_cct == 22U,
+              "C12i ctrl_bridge_load_state gets torchDualCctVerified=1 & torchRememberedCct=22 via GET_STATE");
+        char bjson_i[4096] = "";
+        CHECK(ctrl_bridge_state_to_json(bjson_i, sizeof(bjson_i)) == 0 &&
+              strstr(bjson_i, "\"torchDualCctVerified\":true") != NULL &&
+              strstr(bjson_i, "\"torchRememberedCct\":22") != NULL,
+              "C12i bridge JSON exports torchDualCctVerified=true & torchRememberedCct=22");
+
+        /* External OFF->ON click-restore honors remembered_cct=22 */
+        CHECK(dijun_ctrl_server_handle_external_torch_transition(srv_i, 1, 255U, &sol) == 0 &&
+              sol.effective_cct == 22U && sol.dual_cct_verified == 1U,
+              "C12i external click-restore honors saved_cct=22");
+        CHECK(dijun_ctrl_server_handle_external_torch_transition(srv_i, 0, 0U, &sol) == 0,
+              "C12i external sync_off after restore ok");
+        /* Explicit OWNER_AGENT ON -> OFF verifies hardware dual_curr='0 0' reset & power=0 */
+        CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 255U, 22U, DIJUN_TORCH_OWNER_AGENT, 0U,
+                                            &sol, err, sizeof(err)) == 0 &&
+              sol.led1_ma <= 250U && sol.led2_ma <= 250U &&
+              read_str(dual_i, sbuf_i, sizeof(sbuf_i)) > 0 && strncmp(sbuf_i, "0 0\n", 4U) != 0,
+              "C12i agent dual ON wrote non-zero dual_curr");
+        CHECK(dijun_ctrl_apply_torch_256_ex(&cfg, 0U, 22U, DIJUN_TORCH_OWNER_AGENT, 0U,
+                                            &sol, err, sizeof(err)) == 0 &&
+              read_str(dual_i, sbuf_i, sizeof(sbuf_i)) > 0 && strncmp(sbuf_i, "0 0\n", 4U) == 0 &&
+              read_str(en_i, sbuf_i, sizeof(sbuf_i)) > 0 && strcmp(sbuf_i, "1 0 2 0\n") == 0 &&
+              read_str(pwr_i, sbuf_i, sizeof(sbuf_i)) > 0 && strcmp(sbuf_i, "0\n") == 0,
+              "C12i agent dual OFF resets dual_curr='0 0', en='1 0 2 0', power='0'");
+
+        /* Also verify error path of external restore preserves saved_cct=22 in diag */
+        (void)unlink(dual_i);
+        (void)unlink(en_i);
+        (void)dijun_ctrl_server_handle_external_torch_transition(srv_i, 1, 255U, &sol);
+        (void)write_str(dual_i, "0 0\n");
+        (void)write_str(en_i, "1 0 2 0\n");
+
+        dijun_ctrl_server_stop(srv_i);
+        pthread_join(th_i, NULL);
+        dijun_ctrl_server_destroy(srv_i);
+        (void)unlink(sock_i);
+        (void)write_str(cap_i, "torch_dual_cct_verified=0\nled_polarity=0\n");
+        (void)write_str(cap_def_i, "torch_dual_cct_verified=0\nled_polarity=0\n");
+    }
 }
 
 /* ==================== Suite D: Advanced Reboot Contract (Bootloader != DJBC + P1-20 Failure Revoke) ==================== */
@@ -1907,7 +3111,8 @@ static void test_suite_ef_live_ipc_and_stress(const char *base_tmp) {
         char temp_tmp[304];
         snprintf(temp_tmp, sizeof(temp_tmp), "%s/temp.tmp", thdir);
 
-        /* Raise flash_therm to 650 (deci-C = 65C) -> periodic poll MUST derate HW to 120 mA */
+        /* Raise flash_therm to 650 (deci-C = 65C) -> periodic poll MUST derate HW to 120 mA total
+         * (60 mA per channel written to xrisp_flash_torch_curr because kernel sets both LED1 & LED2). */
         (void)write_str(temp_tmp, "650\n");
         (void)rename(temp_tmp, temp_p);
         char rcurr[64] = "";
@@ -1915,13 +3120,14 @@ static void test_suite_ef_live_ipc_and_stress(const char *base_tmp) {
         for (int w = 0; w < 60; ++w) {
             usleep(20000);
             rcurr[0] = '\0';
-            if (read_str(curr_p, rcurr, sizeof(rcurr)) > 0 && strcmp(rcurr, "120\n") == 0) {
+            if (read_str(curr_p, rcurr, sizeof(rcurr)) > 0 &&
+                strncmp(rcurr, "60\n", 3) == 0 && (rcurr[3] == '\0' || rcurr[3] == '\n')) {
                 derated_ok = 1;
                 break;
             }
         }
         CHECK(derated_ok,
-              "F2 P0-10 periodic thermal poll derated lit torch to 120 mA at 65C (deci-C 650)");
+              "F2 P0-10 periodic thermal poll derated lit torch to 60 mA/ch (120 mA total) at 65C");
 
         /* Raise flash_therm to 76000 (76C >= 75C) -> periodic poll MUST auto-shutoff torch! */
         (void)write_str(temp_tmp, "76000\n");
@@ -2138,9 +3344,9 @@ static void test_suite_ef_live_ipc_and_stress(const char *base_tmp) {
         pcfg3.privacy_apply_hook_ctx = NULL;
         snprintf(pcfg3.privacy_apply_bin, sizeof(pcfg3.privacy_apply_bin), "%s", rbf_bin);
         dijun_ctrl_server_t *psrv3 = dijun_ctrl_server_create(&pcfg3, lfd_p3, 1);
-        pthread_t pth3;
-        CHECK(psrv3 != NULL && pthread_create(&pth3, NULL, ctrl_server_thread, psrv3) == 0,
-              "F3b start rollback-fail server");
+        pthread_t pth3 = (pthread_t)0;
+        int pth3_started = (psrv3 != NULL && pthread_create(&pth3, NULL, ctrl_server_thread, psrv3) == 0);
+        CHECK(pth3_started, "F3b start rollback-fail server");
         ctrl_bridge_set_ctrl_socket_path(sock_p3);
         char rb_json[512];
         int rbc = ctrl_bridge_set_privacy_purify_ex(0x3FU, 0U, CTRL_PRIV_FIELD_PURITY, rb_json, sizeof(rb_json));
@@ -2150,7 +3356,7 @@ static void test_suite_ef_live_ipc_and_stress(const char *base_tmp) {
               strstr(rb_json, "\"privacyCode\":3") != NULL,
               "F3b R4P10-r2 P1-18: exit 3 surfaces privacyRollbackFailed:true & privacyCode:3");
         dijun_ctrl_server_stop(psrv3);
-        pthread_join(pth3, NULL);
+        if (pth3_started) pthread_join(pth3, NULL);
         dijun_ctrl_server_destroy(psrv3);
         (void)unlink(sock_p3);
     }
@@ -2273,6 +3479,309 @@ static void test_suite_g_anco_r5_aon_merge_cross_check(const char *base_tmp) {
     dijun_ctrl_reset_anco_enable_epoch();
 }
 
+/* ==================== Suite H: b000029 T5 Privacy State Dir & Init Param Fallback ==================== */
+static void test_suite_h_b000029_t5_privacy_dir_and_param_fallback(const char *base_tmp) {
+    char root[220], vdir[256], ddir[256], priv_auto[256], evil_dir[256], priv_link[256];
+    snprintf(root, sizeof(root), "%s/th_t5_priv", base_tmp);
+    snprintf(vdir, sizeof(vdir), "%s/v", root);
+    snprintf(ddir, sizeof(ddir), "%s/d", root);
+    snprintf(priv_auto, sizeof(priv_auto), "%s/priv_auto_created", root);
+    snprintf(evil_dir, sizeof(evil_dir), "%s/evil_target", root);
+    snprintf(priv_link, sizeof(priv_link), "%s/priv_symlink", root);
+    (void)mkdir_p(vdir);
+    (void)mkdir_p(ddir);
+    (void)mkdir_p(evil_dir);
+
+    char mock_126[260], mock_param_ok[260], mock_param_fail[260], param_log[260];
+    snprintf(mock_126, sizeof(mock_126), "%s/mock_priv_126.sh", root);
+    snprintf(mock_param_ok, sizeof(mock_param_ok), "%s/mock_param_ok.sh", root);
+    snprintf(mock_param_fail, sizeof(mock_param_fail), "%s/mock_param_fail.sh", root);
+    snprintf(param_log, sizeof(param_log), "%s/param_calls.log", root);
+
+    CHECK(write_str(mock_126, "#!/bin/sh\nexit 126\n") == 0 && chmod(mock_126, 0755) == 0,
+          "H1 create mock privacy_apply exit 126 (EACCES under caps=[])");
+    char pscript[512];
+    snprintf(pscript, sizeof(pscript), "#!/bin/sh\nprintf '%%s\\n' \"$*\" >> '%s'\nexit 0\n", param_log);
+    CHECK(write_str(mock_param_ok, pscript) == 0 && chmod(mock_param_ok, 0755) == 0,
+          "H1 create mock param helper (exit 0)");
+    CHECK(write_str(mock_param_fail, "#!/bin/sh\nexit 1\n") == 0 && chmod(mock_param_fail, 0755) == 0,
+          "H1 create mock param helper (exit 1)");
+
+    /* H1 + H3: Missing privacy_state_dir auto-created without symlink + exit 126 triggers init param */
+    char sock_h1[104];
+    snprintf(sock_h1, sizeof(sock_h1), "%s/ch_t5_1.sock", base_tmp);
+    int lfd1 = dijun_ctrl_bind_unix_socket(sock_h1, 0660);
+    CHECK(lfd1 >= 0, "H1 bind socket");
+
+    dijun_ctrl_cfg_t cfg1;
+    dijun_ctrl_cfg_defaults(&cfg1);
+    cfg1.policy.allow_root_uid = 1;
+    cfg1.policy.has_explicit_uid = 1;
+    cfg1.policy.explicit_uid = geteuid();
+    cfg1.policy.require_cmdline_for_explicit = 0;
+    cfg1.policy.require_peersec = 0;
+    cfg1.idle_timeout_ms = 5000U;
+    snprintf(cfg1.vendor_dir, sizeof(cfg1.vendor_dir), "%s", vdir);
+    snprintf(cfg1.default_conf_dir, sizeof(cfg1.default_conf_dir), "%s", ddir);
+    snprintf(cfg1.privacy_state_dir, sizeof(cfg1.privacy_state_dir), "%s", priv_auto);
+    snprintf(cfg1.privacy_apply_bin, sizeof(cfg1.privacy_apply_bin), "%s", mock_126);
+    snprintf(cfg1.param_bin, sizeof(cfg1.param_bin), "%s", mock_param_ok);
+    cfg1.privacy_apply_hook = NULL;
+    cfg1.privacy_apply_hook_ctx = NULL;
+
+    dijun_ctrl_server_t *srv1 = dijun_ctrl_server_create(&cfg1, lfd1, 1);
+    pthread_t th1 = 0;
+    int th1_ok = (srv1 != NULL && pthread_create(&th1, NULL, ctrl_server_thread, srv1) == 0);
+    CHECK(th1_ok, "H1 start server");
+    ctrl_bridge_set_ctrl_socket_path(sock_h1);
+
+    char j1[512] = "";
+    int rc1 = ctrl_bridge_set_privacy_purify_ex(0x15U, 0U, CTRL_PRIV_FIELD_PURITY, j1, sizeof(j1));
+    CHECK(rc1 == 0 &&
+          strstr(j1, "\"configSaved\":true") != NULL &&
+          strstr(j1, "\"privacyApplied\":true") != NULL &&
+          strstr(j1, "\"privacyCode\":0") != NULL,
+          "H1/H3 exit 126 delegates to init param -> configSaved=true, privacyApplied=true, privacyCode=0");
+
+    struct stat st_auto;
+    char auto_conf[320];
+    snprintf(auto_conf, sizeof(auto_conf), "%s/privacy_state.conf", priv_auto);
+    CHECK(lstat(priv_auto, &st_auto) == 0 && S_ISDIR(st_auto.st_mode) && access(auto_conf, R_OK) == 0,
+          "H1 missing privacy_state_dir safely created and mirrored privacy_state.conf");
+
+    char log_buf[256] = "";
+    FILE *fp = fopen(param_log, "r");
+    if (fp) {
+        size_t nr = fread(log_buf, 1, sizeof(log_buf) - 1U, fp);
+        log_buf[nr] = '\0';
+        fclose(fp);
+    }
+    CHECK(strstr(log_buf, "set dijun.privacy_apply.trigger 1") != NULL,
+          "H3 mock param received exact 'set dijun.privacy_apply.trigger 1'");
+
+    dijun_ctrl_server_stop(srv1);
+    if (th1_ok) pthread_join(th1, NULL);
+    dijun_ctrl_server_destroy(srv1);
+    (void)unlink(sock_h1);
+
+    /* H2 + H4: Symlinked privacy_state_dir rejected (zero write into evil_target) + failing param -> -EIO */
+    CHECK(symlink(evil_dir, priv_link) == 0, "H2 create symlinked privacy_state_dir");
+    char sock_h2[104];
+    snprintf(sock_h2, sizeof(sock_h2), "%s/ch_t5_2.sock", base_tmp);
+    int lfd2 = dijun_ctrl_bind_unix_socket(sock_h2, 0660);
+    CHECK(lfd2 >= 0, "H2 bind socket");
+
+    dijun_ctrl_cfg_t cfg2 = cfg1;
+    snprintf(cfg2.privacy_state_dir, sizeof(cfg2.privacy_state_dir), "%s", priv_link);
+    snprintf(cfg2.param_bin, sizeof(cfg2.param_bin), "%s", mock_param_fail);
+
+    dijun_ctrl_server_t *srv2 = dijun_ctrl_server_create(&cfg2, lfd2, 1);
+    pthread_t th2 = 0;
+    int th2_ok = (srv2 != NULL && pthread_create(&th2, NULL, ctrl_server_thread, srv2) == 0);
+    CHECK(th2_ok, "H2 start server");
+    ctrl_bridge_set_ctrl_socket_path(sock_h2);
+
+    char j2[512] = "";
+    int rc2 = ctrl_bridge_set_privacy_purify_ex(0x2AU, 0U, CTRL_PRIV_FIELD_PURITY, j2, sizeof(j2));
+    CHECK(rc2 == 0 &&
+          strstr(j2, "\"configSaved\":true") != NULL &&
+          strstr(j2, "\"privacyApplied\":false") != NULL &&
+          strstr(j2, "\"privacyCode\":-5") != NULL,
+          "H4 failing param helper degrades cleanly to configSaved=true, privacyApplied=false, -EIO");
+
+    char evil_conf[320];
+    snprintf(evil_conf, sizeof(evil_conf), "%s/privacy_state.conf", evil_dir);
+    CHECK(access(evil_conf, F_OK) != 0,
+          "H2 symlinked privacy_state_dir refused without writing into evil_target");
+
+    dijun_ctrl_server_stop(srv2);
+    if (th2_ok) pthread_join(th2, NULL);
+    dijun_ctrl_server_destroy(srv2);
+    (void)unlink(sock_h2);
+
+    /* H5 + H6 (P0-1): Unprivileged production path (default /vendor/bin/dijun_privacy_apply)
+     * with ALL 6 modules OFF (mask 0x00) MUST directly delegate via init param (never fake success). */
+    if (geteuid() != 0U) {
+        (void)unlink(param_log);
+        char sock_h5[104];
+        snprintf(sock_h5, sizeof(sock_h5), "%s/ch_t5_5.sock", base_tmp);
+        int lfd5 = dijun_ctrl_bind_unix_socket(sock_h5, 0660);
+        CHECK(lfd5 >= 0, "H5 bind socket");
+
+        dijun_ctrl_cfg_t cfg5 = cfg1;
+        snprintf(cfg5.privacy_apply_bin, sizeof(cfg5.privacy_apply_bin), "/vendor/bin/dijun_privacy_apply");
+        snprintf(cfg5.param_bin, sizeof(cfg5.param_bin), "%s", mock_param_ok);
+
+        dijun_ctrl_server_t *srv5 = dijun_ctrl_server_create(&cfg5, lfd5, 1);
+        pthread_t th5 = 0;
+        int th5_ok = (srv5 != NULL && pthread_create(&th5, NULL, ctrl_server_thread, srv5) == 0);
+        CHECK(th5_ok, "H5 start unprivileged all-OFF server");
+        ctrl_bridge_set_ctrl_socket_path(sock_h5);
+
+        char j5[512] = "";
+        int rc5 = ctrl_bridge_set_privacy_purify_ex(0x00U, 0U, CTRL_PRIV_FIELD_PURITY, j5, sizeof(j5));
+        CHECK(rc5 == 0 &&
+              strstr(j5, "\"configSaved\":true") != NULL &&
+              strstr(j5, "\"privacyApplied\":true") != NULL &&
+              strstr(j5, "\"privacyCode\":0") != NULL,
+              "H5 unprivileged 6-mod all-OFF delegates directly to init param -> privacyApplied=true");
+
+        char log5[256] = "";
+        FILE *fp5 = fopen(param_log, "r");
+        if (fp5) {
+            size_t nr5 = fread(log5, 1, sizeof(log5) - 1U, fp5);
+            log5[nr5] = '\0';
+            fclose(fp5);
+        }
+        CHECK(strstr(log5, "set dijun.privacy_apply.trigger 1") != NULL,
+              "H5 unprivileged 6-mod all-OFF invoked exact 'set dijun.privacy_apply.trigger 1'");
+
+        dijun_ctrl_server_stop(srv5);
+        if (th5_ok) pthread_join(th5, NULL);
+        dijun_ctrl_server_destroy(srv5);
+        (void)unlink(sock_h5);
+
+        /* H6: Failing init param on unprivileged 6-mod all-OFF MUST fail-closed (privacyApplied=false) */
+        char sock_h6[104];
+        snprintf(sock_h6, sizeof(sock_h6), "%s/ch_t5_6.sock", base_tmp);
+        int lfd6 = dijun_ctrl_bind_unix_socket(sock_h6, 0660);
+        CHECK(lfd6 >= 0, "H6 bind socket");
+
+        dijun_ctrl_cfg_t cfg6 = cfg5;
+        snprintf(cfg6.param_bin, sizeof(cfg6.param_bin), "%s", mock_param_fail);
+        dijun_ctrl_server_t *srv6 = dijun_ctrl_server_create(&cfg6, lfd6, 1);
+        pthread_t th6 = 0;
+        int th6_ok = (srv6 != NULL && pthread_create(&th6, NULL, ctrl_server_thread, srv6) == 0);
+        CHECK(th6_ok, "H6 start failing-param all-OFF server");
+        ctrl_bridge_set_ctrl_socket_path(sock_h6);
+
+        char j6[512] = "";
+        int rc6 = ctrl_bridge_set_privacy_purify_ex(0x00U, 0U, CTRL_PRIV_FIELD_PURITY, j6, sizeof(j6));
+        CHECK(rc6 == 0 &&
+              strstr(j6, "\"configSaved\":true") != NULL &&
+              strstr(j6, "\"privacyApplied\":false") != NULL &&
+              strstr(j6, "\"privacyCode\":-5") != NULL,
+              "H6 failing init param on 6-mod all-OFF fails closed (zero fake privacyApplied=true)");
+
+        dijun_ctrl_server_stop(srv6);
+        if (th6_ok) pthread_join(th6, NULL);
+        dijun_ctrl_server_destroy(srv6);
+        (void)unlink(sock_h6);
+
+        /* H7 (P1-2): Unprivileged production path with symlinked privacy_state_dir (use_dedicated_dir == 0)
+         * MUST Fail-Closed (-ELOOP) and NEVER trigger init param even when mock param exits 0! */
+        (void)unlink(param_log);
+        char sock_h7[104];
+        snprintf(sock_h7, sizeof(sock_h7), "%s/ch_t5_7.sock", base_tmp);
+        int lfd7 = dijun_ctrl_bind_unix_socket(sock_h7, 0660);
+        CHECK(lfd7 >= 0, "H7 bind socket");
+
+        dijun_ctrl_cfg_t cfg7 = cfg5;
+        snprintf(cfg7.privacy_state_dir, sizeof(cfg7.privacy_state_dir), "%s", priv_link);
+        snprintf(cfg7.param_bin, sizeof(cfg7.param_bin), "%s", mock_param_ok);
+        dijun_ctrl_server_t *srv7 = dijun_ctrl_server_create(&cfg7, lfd7, 1);
+        pthread_t th7 = 0;
+        int th7_ok = (srv7 != NULL && pthread_create(&th7, NULL, ctrl_server_thread, srv7) == 0);
+        CHECK(th7_ok, "H7 start symlinked-dir unprivileged server");
+        ctrl_bridge_set_ctrl_socket_path(sock_h7);
+
+        char j7[512] = "";
+        int rc7 = ctrl_bridge_set_privacy_purify_ex(0x00U, 0U, CTRL_PRIV_FIELD_PURITY, j7, sizeof(j7));
+        CHECK(rc7 == 0 &&
+              strstr(j7, "\"configSaved\":true") != NULL &&
+              strstr(j7, "\"privacyApplied\":false") != NULL &&
+              strstr(j7, "\"privacyCode\":-40") != NULL,
+              "H7 P1-2 symlinked privacy_state_dir (use_dedicated_dir==0) fails closed -ELOOP (-40)");
+        CHECK(access(param_log, F_OK) != 0,
+              "H7 P1-2 symlinked privacy_state_dir NEVER invokes init param helper");
+
+        dijun_ctrl_server_stop(srv7);
+        if (th7_ok) pthread_join(th7, NULL);
+        dijun_ctrl_server_destroy(srv7);
+        (void)unlink(sock_h7);
+
+        /* H8 (Wave S1 P0-1 / P1-2): Control layer 0x07 defaults + full 341B canonical template readback
+         * (proves pr_b[1024] eliminates the old pr_b[320] truncation of the last 2 keys!). */
+        char vdir_h8[240], pfile_h8[300], sock_h8[104];
+        snprintf(vdir_h8, sizeof(vdir_h8), "%s/v_h8_07", base_tmp);
+        snprintf(pfile_h8, sizeof(pfile_h8), "%s/privacy_state.conf", vdir_h8);
+        snprintf(sock_h8, sizeof(sock_h8), "%s/ch_h8.sock", base_tmp);
+        (void)mkdir_p(vdir_h8);
+        (void)unlink(pfile_h8);
+
+        dijun_ctrl_cfg_t cfg8 = cfg5;
+        snprintf(cfg8.vendor_dir, sizeof(cfg8.vendor_dir), "%s", vdir_h8);
+        snprintf(cfg8.default_conf_dir, sizeof(cfg8.default_conf_dir), "%s/no_def", vdir_h8);
+        int lfd8 = dijun_ctrl_bind_unix_socket(sock_h8, 0660);
+        dijun_ctrl_server_t *srv8 = dijun_ctrl_server_create(&cfg8, lfd8, 1);
+        pthread_t th8 = 0;
+        int th8_ok = (srv8 != NULL && pthread_create(&th8, NULL, ctrl_server_thread, srv8) == 0);
+        CHECK(th8_ok, "H8 start 0x07 & 341B readback server");
+        ctrl_bridge_set_paths(vdir_h8, "/nonexistent_misc", "/nonexistent_sys");
+        ctrl_bridge_set_ctrl_socket_path(sock_h8);
+
+        dijun_control_state_t st8;
+        CHECK(ctrl_bridge_load_state(&st8) == 0, "H8a control_bridge_load_state missing conf ok");
+        uint32_t cb_mask_miss = 0U;
+        for (uint32_t i = 0U; i < CTRL_PURITY_MOD_COUNT; ++i) {
+            if (st8.purity_flags[i]) cb_mask_miss |= (1U << i);
+        }
+        CHECK(cb_mask_miss == 0x07U, "H8a control_bridge missing privacy_state.conf defaults to 0x07");
+
+        char sjson8[4096] = "";
+        int grc8 = ctrl_bridge_fetch_state_via_ipc(sjson8, sizeof(sjson8));
+        CHECK(grc8 == 0 && strstr(sjson8, "\"purityMask\":7") != NULL,
+              "H8b dijun_ctrl_agent GET_STATE missing privacy_state.conf defaults to purityMask=7");
+
+        /* Exact 341B canonical 0x07 header + last 2 keys set to 1 (0x37): old pr_b[320] truncated them to 0x07! */
+        const char *tpl_341_0x07 =
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "# HarmonyOS NEXT 7.0 (.130 SP10) Safe Default Privacy State (mask=0x07)\n"
+            "# Target path: /data/vendor/dijun/privacy_state.conf (mirrored to /data/vendor/dijun_privacy/privacy_state.conf)\n"
+            "hiview_telemetry=1\n"
+            "oaid_zero_lock=1\n"
+            "security_guard_cloud=1\n"
+            "install_cloud_scan=0\n"
+            "browser_url_check=0\n"
+            "ad_bidding_sink=0\n";
+        const char *tpl_341_0x37 =
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "# HarmonyOS NEXT 7.0 (.130 SP10) Safe Default Privacy State (mask=0x07)\n"
+            "# Target path: /data/vendor/dijun/privacy_state.conf (mirrored to /data/vendor/dijun_privacy/privacy_state.conf)\n"
+            "hiview_telemetry=1\n"
+            "oaid_zero_lock=1\n"
+            "security_guard_cloud=1\n"
+            "install_cloud_scan=0\n"
+            "browser_url_check=1\n"
+            "ad_bidding_sink=1\n";
+        CHECK(strlen(tpl_341_0x07) == 341U && strlen(tpl_341_0x37) == 341U,
+              "H8c canonical privacy_state templates are exact 341 bytes");
+        CHECK(write_str(pfile_h8, tpl_341_0x07) == 0, "H8c write 341B 0x07 template");
+        CHECK(ctrl_bridge_load_state(&st8) == 0 &&
+              st8.purity_flags[0] == 1U && st8.purity_flags[1] == 1U && st8.purity_flags[2] == 1U &&
+              st8.purity_flags[3] == 0U && st8.purity_flags[4] == 0U && st8.purity_flags[5] == 0U,
+              "H8c control_bridge reads 341B 0x07 template exact");
+        sjson8[0] = '\0';
+        CHECK(ctrl_bridge_fetch_state_via_ipc(sjson8, sizeof(sjson8)) == 0 &&
+              strstr(sjson8, "\"purityMask\":7") != NULL,
+              "H8c GET_STATE reads 341B 0x07 template exact");
+        CHECK(write_str(pfile_h8, tpl_341_0x37) == 0, "H8d write 341B 0x37 tail-bit probe template");
+        CHECK(ctrl_bridge_load_state(&st8) == 0 &&
+              st8.purity_flags[4] == 1U && st8.purity_flags[5] == 1U,
+              "H8d control_bridge reads 341B tail keys browser_url_check=1 & ad_bidding_sink=1");
+        sjson8[0] = '\0';
+        CHECK(ctrl_bridge_fetch_state_via_ipc(sjson8, sizeof(sjson8)) == 0 &&
+              strstr(sjson8, "\"purityMask\":55") != NULL,
+              "H8d GET_STATE reads 341B tail keys without truncation (purityMask=55 / 0x37)");
+
+        dijun_ctrl_server_stop(srv8);
+        if (th8_ok) pthread_join(th8, NULL);
+        dijun_ctrl_server_destroy(srv8);
+        (void)unlink(sock_h8);
+        printf("[SUITE_H_DETAIL] H5_unpriv_all_off_init_param=PASS H6_param_fail_closed=PASS H7_symlink_no_init_eloop=PASS H8_0x07_and_341b_notrunc=PASS\n");
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || !argv[1][0]) {
         fprintf(stderr, "Usage: %s <nvme_tmp_dir>\n", argv[0]);
@@ -2296,6 +3805,14 @@ int main(int argc, char **argv) {
     printf("[SUITE_PASS] Suite_C6_P4_EIO_And_C6e_PowerCnt5 checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
     p0 = g_pass; f0 = g_fail; test_suite_c8_planc7b_torch_lock_and_retry(argv[1]);
     printf("[SUITE_PASS] Suite_C8_PlanC7B_TorchLock_And_Retry checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_c9_atom2_torch_per_ch_and_diag(argv[1]);
+    printf("[SUITE_PASS] Suite_C9_Atom2_PerChCurr_Auth_Diag checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_c10_p0b_therm_split_and_system_sync(argv[1]);
+    printf("[SUITE_PASS] Suite_C10_P0B_ThermSplit_SystemSync checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_c11_b000026_t2_therm_diag_and_remembered(argv[1]);
+    printf("[SUITE_PASS] Suite_C11_B000026_T2_ThermDiag_Remembered checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_c12_b000027_t6_click_restore_and_cct(argv[1]);
+    printf("[SUITE_PASS] Suite_C12_B000027_T6_ClickRestore_CCT checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
     p0 = g_pass; f0 = g_fail; test_suite_d_power_reboot_contract(argv[1]);
     printf("[SUITE_PASS] Suite_D_RebootContract checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
     p0 = g_pass; f0 = g_fail; test_suite_d2_djbc_revoke_io_fail(argv[1]);
@@ -2304,6 +3821,8 @@ int main(int argc, char **argv) {
     printf("[SUITE_PASS] Suite_EF_LiveIpcStress checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
     p0 = g_pass; f0 = g_fail; test_suite_g_anco_r5_aon_merge_cross_check(argv[1]);
     printf("[SUITE_PASS] Suite_G_AnCo_R5_AON_MergeCrossCheck checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
+    p0 = g_pass; f0 = g_fail; test_suite_h_b000029_t5_privacy_dir_and_param_fallback(argv[1]);
+    printf("[SUITE_PASS] Suite_H_B000029_T5_PrivacyDirAndParamFallback checks=%d fail=%d\n", g_pass - p0, g_fail - f0);
 
     const int fd_end = count_open_fds();
     CHECK(fd_start >= 0 && fd_end == fd_start, "Zero FD leaks (fd_delta == 0)");

@@ -873,6 +873,9 @@ int hap_compute_merkle_sha256_reader(const hap_reader_t *r, const hap_layout_t *
     if (codesign_bytes && codesign_len > 0U) {
         sha256_update(&top_ctx, codesign_bytes, codesign_len);
     } else if (codesign_len > 0U) {
+        if (codesign_file_off > r->size || (uint64_t)codesign_len > r->size - codesign_file_off) {
+            goto done;
+        }
         uint64_t rem = (uint64_t)codesign_len;
         uint64_t off = 0ULL;
         while (rem > 0ULL) {

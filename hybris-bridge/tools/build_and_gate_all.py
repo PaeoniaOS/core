@@ -344,7 +344,8 @@ def build_round(work_dir: Path, round_dir: Path, tramp_s: Path, gles_asm: Path) 
     )
     vk_so = link_ohos_client(
         SRC_PKG / "src/router/dijun_vk_dual_icd.c", "libvulkan_dijun_dual.so", "libvulkan_panfrost.so",
-        extra_defs=["-DDIJUN_LAZY_HYBRIS_DLOPEN=1"], link_hybris=False,
+        extra_defs=["-DDIJUN_LAZY_HYBRIS_DLOPEN=1", "-DDIJUN_PRODUCTION_BUILD=1", "-fvisibility=hidden"],
+        link_hybris=False,
     )
     probe_exe = link_ohos_client(SRC_PKG / "src/router/dijun_mali_dual_probe.c", "dijun_mali_dual_probe", None, is_exe=True)
     p2c_probe_exe = link_ohos_client(SRC_PKG / "src/router/dijun_mali_p2c_probe.c", "dijun_mali_p2c_probe", None, is_exe=True)
@@ -474,6 +475,9 @@ def check_ohos_elf_gates(artifacts: dict[str, Path], donor_v2: Path, donor_v3: P
 
         dis = run(["llvm-objdump", "-d", str(p)], capture=True)
         autia1716 = len(re.findall(r"\bautia1716\b", dis))
+        tprel = len(re.findall(r"R_AARCH64_TLS_TPREL|TPREL", rels))
+        tlsdesc = len(re.findall(r"R_AARCH64_TLSDESC|TLSDESC", rels))
+        home_path_leaks = p.read_bytes().count(str(HOME_DIR).encode("utf-8"))
 
         defs = nm_defined(p)
         unds = nm_undef(p)
@@ -494,6 +498,9 @@ def check_ohos_elf_gates(artifacts: dict[str, Path], donor_v2: Path, donor_v3: P
         assert rwx == 0, f"{nm_k}: RWX PT_LOAD={rwx}"
         assert not bad_needed, f"{nm_k}: forbidden DT_NEEDED={bad_needed}"
         assert autia1716 == 0, f"{nm_k}: autia1716={autia1716}"
+        assert tprel == 0, f"{nm_k}: TPREL={tprel}"
+        assert tlsdesc == 0, f"{nm_k}: TLSDESC={tlsdesc}"
+        assert home_path_leaks == 0, f"{nm_k}: home_path_leaks={home_path_leaks}"
         assert emutls == 0, f"{nm_k}: emutls={emutls}"
         assert not bad_und, f"{nm_k}: forbidden UND={bad_und}"
 
@@ -507,6 +514,9 @@ def check_ohos_elf_gates(artifacts: dict[str, Path], donor_v2: Path, donor_v3: P
             "full_relro": relro,
             "pac_plt": pac_plt,
             "autia1716": autia1716,
+            "tprel": tprel,
+            "tlsdesc": tlsdesc,
+            "home_path_leaks": home_path_leaks,
             "emutls": emutls,
             "rwx": rwx,
             "textrel": textrel,
@@ -590,9 +600,16 @@ def check_ohos_elf_gates(artifacts: dict[str, Path], donor_v2: Path, donor_v3: P
     shim_notes = run(["readelf", "-n", str(shim_p)], capture=True)
     shim_ph = run(["readelf", "-W", "-l", str(shim_p)], capture=True)
     shim_dyn = run(["readelf", "-d", str(shim_p)], capture=True)
+    shim_rels = run(["readelf", "-W", "-r", str(shim_p)], capture=True)
+    shim_tprel = len(re.findall(r"R_AARCH64_TLS_TPREL|TPREL", shim_rels))
+    shim_tlsdesc = len(re.findall(r"R_AARCH64_TLSDESC|TLSDESC", shim_rels))
+    shim_home_leaks = shim_p.read_bytes().count(str(HOME_DIR).encode("utf-8"))
     assert "BTI" in shim_notes and "PAC" in shim_notes, "bionic_shim missing BTI/PAC"
     assert "TEXTREL" not in shim_dyn, "bionic_shim has TEXTREL"
     assert sum(1 for l in shim_ph.splitlines() if "LOAD " in l and " RWE " in l) == 0, "bionic_shim RWX"
+    assert shim_tprel == 0, f"bionic_shim TPREL={shim_tprel}"
+    assert shim_tlsdesc == 0, f"bionic_shim TLSDESC={shim_tlsdesc}"
+    assert shim_home_leaks == 0, f"bionic_shim home_path_leaks={shim_home_leaks}"
 
     mali_cpp_und = {s for s in nm_undef(MALI_SO) if ("android" in s or "aidl" in s) and (s.startswith("_ZN") or s.startswith("_ZNK"))}
     assert mali_cpp_und.issubset(shim_def), f"Missing Mali C++: {sorted(mali_cpp_und - shim_def)}"
@@ -625,6 +642,9 @@ def check_ohos_elf_gates(artifacts: dict[str, Path], donor_v2: Path, donor_v3: P
     vk_want = nm_defined(W43_VK)
     vk_have = nm_defined(artifacts["libvulkan_dijun_dual.so"])
     vk_icd_req = {"vk_icdGetInstanceProcAddr", "vk_icdNegotiateLoaderICDInterfaceVersion", "vk_icdGetPhysicalDeviceProcAddr"}
+    vk_leaked_test = sorted(s for s in vk_have if "test" in s.lower())
+    assert not vk_leaked_test, f"libvulkan_dijun_dual.so leaked test symbols: {vk_leaked_test}"
+    assert vk_have == vk_icd_req, f"libvulkan_dijun_dual.so unexpected exports: {sorted(vk_have)}"
     assert vk_icd_req.issubset(vk_have) and vk_want.issubset(vk_have)
 
     report["libdijun_mali_bionic_shim.so"] = {
@@ -634,6 +654,9 @@ def check_ohos_elf_gates(artifacts: dict[str, Path], donor_v2: Path, donor_v3: P
         "pac": True,
         "textrel": 0,
         "rwx": 0,
+        "tprel": shim_tprel,
+        "tlsdesc": shim_tlsdesc,
+        "home_path_leaks": shim_home_leaks,
         "mali_cpp_match": f"{len(mali_cpp_und & shim_def)}/{len(mali_cpp_und)}",
         "unwind_match": f"{len(unw_want & shim_def)}/{len(unw_want)}",
     }
@@ -642,6 +665,8 @@ def check_ohos_elf_gates(artifacts: dict[str, Path], donor_v2: Path, donor_v3: P
         "glesv2_w43_exports": f"{len(gles2_want & gles2_have)}/{len(gles2_want)}",
         "glesv3_w43_exports": f"{len(gles3_want & gles3_have)}/{len(gles3_want)}",
         "vulkan_icd_exports": f"{len(vk_want & vk_have)}/{len(vk_want)}",
+        "vulkan_icd_defined_exports": sorted(vk_have),
+        "vulkan_icd_leaked_test_syms": vk_leaked_test,
     }
     return report
 
@@ -760,6 +785,7 @@ def run_host_tests(work_dir: Path, out_dir: Path) -> dict:
     mock_vk_c = iso_dir / "mock_panvk_vk.c"
     mock_vk_c.write_text(
         '#include <stdint.h>\n#include <string.h>\n'
+        'typedef void *(*pfn_vk_void)(void);\n'
         'static int mock_vk_ci(void) { return 0x50414E56; }\n'
         'static int mock_vk_pd(void) { return 0x4D433136; }\n'
         'static int32_t mock_vk_su(void *dev, int32_t fmt, uint32_t u, uint64_t *out_u) {\n'
@@ -767,25 +793,25 @@ def run_host_tests(work_dir: Path, out_dir: Path) -> dict:
         '    if (out_u) *out_u = 0x6ULL;\n'
         '    return 0;\n'
         '}\n'
-        'static void *mock_vk_gdpa(void *dev, const char *nm) {\n'
+        'static pfn_vk_void mock_vk_gdpa(void *dev, const char *nm) {\n'
         '    (void)dev;\n'
-        '    if (nm && strcmp(nm, "vkGetSwapchainGrallocUsageOHOS") == 0) return (void *)mock_vk_su;\n'
-        '    return (void *)0;\n'
+        '    if (nm && strcmp(nm, "vkGetSwapchainGrallocUsageOHOS") == 0) return (pfn_vk_void)(void *)mock_vk_su;\n'
+        '    return (pfn_vk_void)0;\n'
         '}\n'
         'int32_t vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *ver) {\n'
         '    if (ver && *ver > 5U) *ver = 5U; return 0;\n'
         '}\n'
-        'void *vk_icdGetInstanceProcAddr(void *inst, const char *nm) {\n'
+        'pfn_vk_void vk_icdGetInstanceProcAddr(void *inst, const char *nm) {\n'
         '    (void)inst;\n'
-        '    if (nm && strcmp(nm, "vkCreateInstance") == 0) return (void *)mock_vk_ci;\n'
-        '    if (nm && strcmp(nm, "vkGetDeviceProcAddr") == 0) return (void *)mock_vk_gdpa;\n'
-        '    if (nm && strcmp(nm, "vkGetSwapchainGrallocUsageOHOS") == 0) return (void *)mock_vk_su;\n'
-        '    return (void *)0;\n'
+        '    if (nm && strcmp(nm, "vkCreateInstance") == 0) return (pfn_vk_void)(void *)mock_vk_ci;\n'
+        '    if (nm && strcmp(nm, "vkGetDeviceProcAddr") == 0) return (pfn_vk_void)(void *)mock_vk_gdpa;\n'
+        '    if (nm && strcmp(nm, "vkGetSwapchainGrallocUsageOHOS") == 0) return (pfn_vk_void)(void *)mock_vk_su;\n'
+        '    return (pfn_vk_void)0;\n'
         '}\n'
-        'void *vk_icdGetPhysicalDeviceProcAddr(void *inst, const char *nm) {\n'
+        'pfn_vk_void vk_icdGetPhysicalDeviceProcAddr(void *inst, const char *nm) {\n'
         '    (void)inst;\n'
-        '    if (nm && strcmp(nm, "vkGetPhysicalDeviceProperties") == 0) return (void *)mock_vk_pd;\n'
-        '    return (void *)0;\n'
+        '    if (nm && strcmp(nm, "vkGetPhysicalDeviceProperties") == 0) return (pfn_vk_void)(void *)mock_vk_pd;\n'
+        '    return (pfn_vk_void)0;\n'
         '}\n',
         encoding="utf-8",
     )
@@ -816,14 +842,19 @@ def run_host_tests(work_dir: Path, out_dir: Path) -> dict:
              "-ldl", "-lpthread", "-o", str(host_hybris)])
         host_egl = vdir / "host_libEGL_dijun_dual.so"
         host_gles = vdir / "host_libGLESv2_dijun_dual.so"
+        host_gles3 = vdir / "host_libGLESv3_dijun_dual.so"
         host_vk = vdir / "host_libvulkan_dijun_dual.so"
         run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args, "-DDIJUN_LAZY_HYBRIS_DLOPEN=1",
              "-I", str(SRC_PKG / "include"), "-I", str(build_dir),
              str(SRC_PKG / "src/router/dijun_egl_dual_impl.c"), "-ldl", "-lpthread", "-o", str(host_egl)])
         run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args,
-             "-DDIJUN_LAZY_HYBRIS_DLOPEN=1", "-DDIJUN_GLES_LAZY_HOST_EXPORT=1",
+             "-DDIJUN_LAZY_HYBRIS_DLOPEN=1", "-DDIJUN_GLES_LAZY_HOST_EXPORT=1", "-DDIJUN_GLES_VER=2",
              "-I", str(SRC_PKG / "include"), "-I", str(build_dir),
              str(SRC_PKG / "src/router/dijun_gles_lazy_loader.c"), "-ldl", "-lpthread", "-o", str(host_gles)])
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args,
+             "-DDIJUN_LAZY_HYBRIS_DLOPEN=1", "-DDIJUN_GLES_LAZY_HOST_EXPORT=1", "-DDIJUN_GLES_VER=3",
+             "-I", str(SRC_PKG / "include"), "-I", str(build_dir),
+             str(SRC_PKG / "src/router/dijun_gles_lazy_loader.c"), "-ldl", "-lpthread", "-o", str(host_gles3)])
         run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args, "-DDIJUN_LAZY_HYBRIS_DLOPEN=1",
              "-I", str(SRC_PKG / "include"), "-I", str(build_dir),
              str(SRC_PKG / "src/router/dijun_vk_dual_icd.c"), "-ldl", "-lpthread", "-o", str(host_vk)])
@@ -1003,6 +1034,428 @@ def run_host_tests(work_dir: Path, out_dir: Path) -> dict:
     g2next_asan_out = run_g2next_variant("asan", "-fsanitize=address,undefined")
     g2next_tsan_out = run_g2next_variant("tsan", "-fsanitize=thread")
 
+    # 8. P1-A1 Weather 16x16 Mali TE dev->crc_cache AHB lifetime 3-mode regression suite
+    p1a1_srcs = [
+        str(SRC_PKG / "tests/test_p1_a1_vk_swapchain_ahb_lifetime.c"),
+        str(SRC_PKG / "src/loader/dijun_tcb.c"),
+        str(SRC_PKG / "src/loader/dijun_bionic_loader.c"),
+        str(SRC_PKG / "src/bridge/dijun_bionic_libc_bridge.c"),
+        str(SRC_PKG / "src/bridge/dijun_ohos_wsi_bridge.c"),
+        str(SRC_PKG / "src/bridge/dijun_aimapper_v5.c"),
+        str(SRC_PKG / "src/router/dijun_gpu_router.c"),
+        str(SRC_PKG / "src/router/dijun_mali_runtime.c"),
+        str(SRC_PKG / "src/router/dijun_gles_dual_router.c"),
+        str(SRC_PKG / "src/router/dijun_egl_dual_impl.c"),
+        str(SRC_PKG / "src/router/dijun_vk_dual_icd.c"),
+        str(SRC_PKG / "src/router/dijun_mali_trace.c"),
+    ]
+
+    def run_p1a1_variant(tag: str, san_flag: str | None) -> list[str]:
+        san_args = [san_flag] if san_flag else []
+        exe = host_bin / f"test_p1_a1_vk_ahb_{tag}"
+        objs = []
+        for idx, csrc in enumerate(p1a1_srcs):
+            co = host_bin / f"p1a1_{tag}_{idx}.o"
+            extra_warn = ["-Werror"] if idx == 0 else []
+            run([
+                "clang", "-O1", "-g", *san_args, "-fno-omit-frame-pointer",
+                "-Wall", "-Wextra", *extra_warn,
+                "-I", str(SRC_PKG / "include"), "-I", str(build_dir),
+                "-c", csrc, "-o", str(co),
+            ])
+            objs.append(str(co))
+        run([
+            "clang", "-O1", "-g", *san_args, "-fno-omit-frame-pointer",
+            *objs, "-lpthread", "-ldl", "-o", str(exe),
+        ])
+        out = run([str(exe)], capture=True)
+        assert "TEST_P1_A1_VK_SWAPCHAIN_AHB_LIFETIME=PASS" in out, out
+        return out.strip().splitlines()
+
+    p1a1_norm_out = run_p1a1_variant("normal", None)
+    p1a1_asan_out = run_p1a1_variant("asan", "-fsanitize=address,undefined")
+    p1a1_tsan_out = run_p1a1_variant("tsan", "-fsanitize=thread")
+
+    # 9. P3-2C Dual-Engine (Mali / PanVK / ANGLE) router, security hardening, fallback & 8T TSan 3-mode suite
+    p32c_dir = host_bin / "p3_2c"
+    p32c_dir.mkdir(parents=True, exist_ok=True)
+    mock_angle_egl_c = p32c_dir / "mock_angle_egl.c"
+    mock_angle_egl_c.write_text(
+        '#include <stdint.h>\n'
+        'void angle_private_sentinel_sym(void) {}\n'
+        'void *eglGetDisplay(void *nd) { (void)nd; return (void *)(uintptr_t)0xA461E001ULL; }\n'
+        'void *eglGetPlatformDisplay(unsigned int plat, void *nd, const intptr_t *al) {\n'
+        '    (void)al;\n'
+        '    if (plat == 0x34e0U && nd == (void *)(uintptr_t)0xA1B2C300ULL) return (void *)(uintptr_t)0xA461E001ULL;\n'
+        '    return (void *)0;\n'
+        '}\n'
+        'void *eglGetPlatformDisplayEXT(unsigned int plat, void *nd, const int32_t *al) {\n'
+        '    (void)al;\n'
+        '    if (plat == 0x34e0U && nd == (void *)(uintptr_t)0xA1B2C300ULL) return (void *)(uintptr_t)0xA461E002ULL;\n'
+        '    return (void *)0;\n'
+        '}\n'
+        'unsigned int eglInitialize(void *d, int32_t *maj, int32_t *min) {\n'
+        '    if (d != (void *)(uintptr_t)0xA461E001ULL) return 0U;\n'
+        '    if (maj) *maj = 1; if (min) *min = 5; return 1U;\n'
+        '}\n'
+        'const char *eglQueryString(void *d, int32_t nm) {\n'
+        '    (void)d; return (nm == 0x3053) ? "ANGLE (PanVK Mock)" : "EGL_OHOS_image_native_buffer";\n'
+        '}\n'
+        'void *eglCreateWindowSurface(void *d, void *c, void *w, const int32_t *al) {\n'
+        '    (void)d; (void)c; (void)w; (void)al; return (void *)(uintptr_t)0xA4615001ULL;\n'
+        '}\n'
+        'void *eglGetProcAddress(const char *nm) { (void)nm; return (void *)0; }\n',
+        encoding="utf-8",
+    )
+    mock_angle_gles_c = p32c_dir / "mock_angle_gles.c"
+    mock_angle_gles_c.write_text(
+        'const unsigned char *glGetString(unsigned int nm) {\n'
+        '    return (nm == 0x1F01U) ? (const unsigned char *)"ANGLE PanVK GLES3.2 Mock" : (const unsigned char *)"";\n'
+        '}\n'
+        'void glClear(unsigned int mask) { (void)mask; }\n',
+        encoding="utf-8",
+    )
+    mock_angle_vk_c = p32c_dir / "mock_angle_vk.c"
+    mock_angle_vk_c.write_text(
+        '#include <stdint.h>\n#include <string.h>\n'
+        'typedef void *(*pfn_vk_void)(void);\n'
+        'static int mock_vk_ci(void) { return 0x50414E56; }\n'
+        'static int mock_vk_pd(void) { return 0x4D433136; }\n'
+        'int32_t vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *ver) {\n'
+        '    if (ver && *ver > 5U) *ver = 5U; return 0;\n'
+        '}\n'
+        'pfn_vk_void vk_icdGetInstanceProcAddr(void *inst, const char *nm) {\n'
+        '    (void)inst;\n'
+        '    if (nm && strcmp(nm, "vkCreateInstance") == 0) return (pfn_vk_void)(void *)mock_vk_ci;\n'
+        '    return (pfn_vk_void)0;\n'
+        '}\n'
+        'pfn_vk_void vk_icdGetPhysicalDeviceProcAddr(void *inst, const char *nm) {\n'
+        '    (void)inst;\n'
+        '    if (nm && strcmp(nm, "vkGetPhysicalDeviceProperties") == 0) return (pfn_vk_void)(void *)mock_vk_pd;\n'
+        '    return (pfn_vk_void)0;\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    mock_bionic_c = p32c_dir / "mock_bionic.c"
+    mock_bionic_c.write_text(
+        '__attribute__((section(".rodata.bionic_tag"), used)) const char g_tag[] = "Android\\0LIBC\\0";\n'
+        'void *eglGetDisplay(void *nd) { (void)nd; return (void *)0; }\n'
+        'const unsigned char *glGetString(unsigned int nm) { (void)nm; return (const unsigned char *)""; }\n'
+        'void *vk_icdGetInstanceProcAddr(void *i, const char *n) { (void)i; (void)n; return (void *)0; }\n',
+        encoding="utf-8",
+    )
+    mock_broken_egl_c = p32c_dir / "mock_broken_angle_egl.c"
+    mock_broken_egl_c.write_text(
+        '#include <stdint.h>\n'
+        'void *eglGetDisplay(void *nd) { (void)nd; return (void *)(uintptr_t)1ULL; }\n',
+        encoding="utf-8",
+    )
+    mock_hmi_c = p32c_dir / "mock_hmi.c"
+    mock_hmi_c.write_text(
+        'int HMI = 0x484D49;\n'
+        'void *eglGetDisplay(void *nd) { (void)nd; return (void *)0; }\n'
+        'const unsigned char *glGetString(unsigned int nm) { (void)nm; return (const unsigned char *)""; }\n'
+        'void *vk_icdGetInstanceProcAddr(void *i, const char *n) { (void)i; (void)n; return (void *)0; }\n',
+        encoding="utf-8",
+    )
+    # Pad mock_bionic.c so Android\0 sits inside first 8192 bytes (matching real Bionic ELF header/note placement)
+    mock_bionic_note_s = p32c_dir / "mock_bionic_note.S"
+    mock_bionic_note_s.write_text(
+        '.section .note.android.ident,"a",@note\n'
+        '.p2align 2\n'
+        '.long 8\n'
+        '.long 4\n'
+        '.long 1\n'
+        '.asciz "Android"\n'
+        '.long 35\n',
+        encoding="utf-8",
+    )
+
+    # Realistic P3-2B mocks: libGLESv2_angle.so exports EGL_* + 358+ GL symbols + TLS context;
+    # libEGL_angle.so implements EnsureEGLLoaded() reading ANGLE_GLESV2_LIB -> DIJUN_GLESV2_FALLBACK_PATH -> ModuleDir.
+    gles_inc_txt = (build_dir / "dijun_gles_syms.inc").read_text(encoding="utf-8")
+    gles_sym_names = re.findall(r'"(gl[A-Za-z0-9_]+)"', gles_inc_txt)
+    real_angle_gles_lines = [
+        "#define _GNU_SOURCE",
+        "#include <stdint.h>",
+        "#include <string.h>",
+        "static _Thread_local void *g_tls_ctx = (void *)0;",
+        "void angle_private_sentinel_sym(void) {}",
+        "const unsigned char *glGetString(unsigned int nm) {",
+        "    if (nm == 0x1F01U) {",
+        '        if (g_tls_ctx == (void *)(uintptr_t)0xC07E5701ULL) return (const unsigned char *)"ANGLE_CTX_OK_SINGLE_INSTANCE";',
+        '        if (g_tls_ctx == (void *)0) return (const unsigned char *)"ANGLE_CTX_NULL_SPLIT_INSTANCE";',
+        '        return (const unsigned char *)"ANGLE PanVK GLES3.2 Mock";',
+        "    }",
+        '    return (const unsigned char *)"";',
+        "}",
+        "void glViewport(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }",
+        "void glClear(unsigned int mask) { (void)mask; }",
+        "void *EGL_GetDisplay(void *nd) { (void)nd; return (void *)(uintptr_t)0xA461E101ULL; }",
+        "void *EGL_GetPlatformDisplay(unsigned int plat, void *nd, const intptr_t *al) {",
+        "    (void)al;",
+        "    if (plat == 0x34e0U && nd == (void *)(uintptr_t)0xA1B2C300ULL) return (void *)(uintptr_t)0xA461E101ULL;",
+        "    return (void *)0;",
+        "}",
+        "void *EGL_GetPlatformDisplayEXT(unsigned int plat, void *nd, const int32_t *al) {",
+        "    (void)al;",
+        "    if (plat == 0x34e0U && nd == (void *)(uintptr_t)0xA1B2C300ULL) return (void *)(uintptr_t)0xA461E102ULL;",
+        "    return (void *)0;",
+        "}",
+        "unsigned int EGL_Initialize(void *d, int32_t *maj, int32_t *min) {",
+        "    if (d != (void *)(uintptr_t)0xA461E101ULL) return 0U;",
+        "    if (maj) *maj = 1; if (min) *min = 5; return 1U;",
+        "}",
+        "unsigned int EGL_MakeCurrent(void *d, void *dr, void *rd, void *ctx) {",
+        "    (void)d; (void)dr; (void)rd; g_tls_ctx = ctx; return 1U;",
+        "}",
+        'const char *EGL_QueryString(void *d, int32_t nm) { (void)d; return (nm == 0x3053) ? "ANGLE Real P3-2B Mock" : "EGL_OHOS_image_native_buffer"; }',
+        "void *EGL_CreateWindowSurface(void *d, void *c, void *w, const int32_t *al) { (void)d; (void)c; (void)w; (void)al; return (void *)(uintptr_t)0xA4615101ULL; }",
+        "void *EGL_GetProcAddress(const char *nm) { (void)nm; return (void *)0; }",
+    ]
+    for s in gles_sym_names:
+        if s in ("glGetString", "glViewport", "glClear"):
+            continue
+        real_angle_gles_lines.append(f"void {s}(void) {{}}")
+    for idx in range(600):
+        real_angle_gles_lines.append(f"void angle_pad_sym_{idx}(void) {{}}")
+    mock_real_angle_gles_c = p32c_dir / "mock_real_angle_gles.c"
+    mock_real_angle_gles_c.write_text("\n".join(real_angle_gles_lines) + "\n", encoding="utf-8")
+
+    mock_real_angle_egl_c = p32c_dir / "mock_real_angle_egl.c"
+    mock_real_angle_egl_c.write_text(
+        '#define _GNU_SOURCE\n'
+        '#include <dlfcn.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n'
+        'static void *g_lib = 0;\n'
+        'static void ensure_loaded(void) {\n'
+        '    if (g_lib) return;\n'
+        '    const char *ev = getenv("ANGLE_GLESV2_LIB");\n'
+        '    if (!ev || !ev[0]) ev = getenv("DIJUN_GLESV2_FALLBACK_PATH");\n'
+        '    if (ev && ev[0]) { g_lib = dlopen(ev, RTLD_NOW | RTLD_LOCAL); if (g_lib) return; }\n'
+        '    Dl_info di; memset(&di, 0, sizeof(di));\n'
+        '    if (dladdr((void *)ensure_loaded, &di) && di.dli_fname) {\n'
+        '        char p[512]; snprintf(p, sizeof(p), "%s", di.dli_fname);\n'
+        '        char *sl = strrchr(p, \'/\');\n'
+        '        if (sl) { snprintf(sl + 1, sizeof(p) - (size_t)(sl + 1 - p), "libGLESv2_angle.so"); g_lib = dlopen(p, RTLD_NOW | RTLD_LOCAL); }\n'
+        '    }\n'
+        '}\n'
+        'void *eglGetDisplay(void *nd) { ensure_loaded(); void *(*fn)(void *) = g_lib ? dlsym(g_lib, "EGL_GetDisplay") : 0; return fn ? fn(nd) : 0; }\n'
+        'void *eglGetPlatformDisplay(unsigned int p, void *n, const intptr_t *a) { ensure_loaded(); void *(*fn)(unsigned int, void *, const intptr_t *) = g_lib ? dlsym(g_lib, "EGL_GetPlatformDisplay") : 0; return fn ? fn(p, n, a) : 0; }\n'
+        'void *eglGetPlatformDisplayEXT(unsigned int p, void *n, const int32_t *a) { ensure_loaded(); void *(*fn)(unsigned int, void *, const int32_t *) = g_lib ? dlsym(g_lib, "EGL_GetPlatformDisplayEXT") : 0; return fn ? fn(p, n, a) : 0; }\n'
+        'unsigned int eglInitialize(void *d, int32_t *mj, int32_t *mn) { ensure_loaded(); unsigned int (*fn)(void *, int32_t *, int32_t *) = g_lib ? dlsym(g_lib, "EGL_Initialize") : 0; return fn ? fn(d, mj, mn) : 0U; }\n'
+        'unsigned int eglMakeCurrent(void *d, void *dr, void *rd, void *c) { ensure_loaded(); unsigned int (*fn)(void *, void *, void *, void *) = g_lib ? dlsym(g_lib, "EGL_MakeCurrent") : 0; return fn ? fn(d, dr, rd, c) : 0U; }\n'
+        'const char *eglQueryString(void *d, int32_t n) { ensure_loaded(); const char *(*fn)(void *, int32_t) = g_lib ? dlsym(g_lib, "EGL_QueryString") : 0; return fn ? fn(d, n) : ""; }\n'
+        'void *eglCreateWindowSurface(void *d, void *c, void *w, const int32_t *a) { ensure_loaded(); void *(*fn)(void *, void *, void *, const int32_t *) = g_lib ? dlsym(g_lib, "EGL_CreateWindowSurface") : 0; return fn ? fn(d, c, w, a) : 0; }\n'
+        'void *eglGetProcAddress(const char *n) { ensure_loaded(); void *(*fn)(const char *) = g_lib ? dlsym(g_lib, "EGL_GetProcAddress") : 0; return fn ? fn(n) : 0; }\n',
+        encoding="utf-8",
+    )
+    mock_old_mesa_c = p32c_dir / "mock_old_mesa_gles.c"
+    mock_old_mesa_c.write_text(
+        'const unsigned char *glGetString(unsigned int nm) { (void)nm; return (const unsigned char *)"OLD_MESA_HIJACKED"; }\n',
+        encoding="utf-8",
+    )
+    mock_hidden_router_c = p32c_dir / "mock_hidden_gles_router.c"
+    mock_hidden_router_c.write_text(
+        '__attribute__((section(".rodata.hyb_marker"), used)) static const char k_m1[] = "libdijun_mali_hybris.so";\n'
+        '__attribute__((section(".rodata.hyb_marker"), used)) static const char k_m2[] = "DIJUN_MALI_HYBRIS_SO_PATH";\n'
+        '__attribute__((visibility("hidden"))) void *dijun_gles_ensure_slot(unsigned int idx, int ver) { (void)idx; (void)ver; return (void *)0; }\n'
+        'const unsigned char *glGetString(unsigned int nm) { (void)nm; return (const unsigned char *)"RECURSIVE_TRAP"; }\n',
+        encoding="utf-8",
+    )
+    mock_mali_pos_hybris_c = p32c_dir / "mock_mali_pos_hybris.c"
+    mock_mali_pos_hybris_c.write_text(
+        '#define _GNU_SOURCE\n'
+        '#include "dijun_gpu_router.h"\n#include "dijun_bionic_loader.h"\n#include "dijun_ohos_wsi_bridge.h"\n'
+        '#include <stdint.h>\n#include <string.h>\n'
+        'static dijun_mali_runtime_t g_fake_rt = { (dijun_bionic_namespace_t *)(uintptr_t)0x1111, (dijun_bionic_dso_t *)(uintptr_t)0x2222, 1, "" };\n'
+        'static void *m_gd(void *n) { (void)n; return (void *)(uintptr_t)0x0A11D001ULL; }\n'
+        'static unsigned int m_init(void *d, int32_t *mj, int32_t *mn) { (void)d; if (mj) *mj = 1; if (mn) *mn = 5; return 1U; }\n'
+        'static void *m_cws(void *d, void *c, void *w, const int32_t *a) { (void)d; (void)c; (void)w; (void)a; return (void *)(uintptr_t)0x0A115001ULL; }\n'
+        'static void *m_gpa(const char *n) { (void)n; return 0; }\n'
+        'static const char *m_qs(void *d, int32_t n) { (void)d; return (n == 0x3053) ? "MALI_POSITIVE_FALLBACK" : ""; }\n'
+        'static const unsigned char *m_gl_str(unsigned int nm) { return (nm == 0x1F01U) ? (const unsigned char *)"MALI_POSITIVE_FALLBACK" : (const unsigned char *)""; }\n'
+        'dijun_mali_runtime_t *dijun_mali_runtime_acquire(char *e, size_t c) { (void)e; (void)c; return &g_fake_rt; }\n'
+        'void *dijun_bionic_ns_dlsym_wrapped(dijun_bionic_namespace_t *ns, dijun_bionic_dso_t *d, const char *nm) {\n'
+        '    (void)ns; (void)d;\n'
+        '    if (!nm) return 0;\n'
+        '    if (strcmp(nm, "eglGetDisplay") == 0) return (void *)m_gd;\n'
+        '    if (strcmp(nm, "eglInitialize") == 0) return (void *)m_init;\n'
+        '    if (strcmp(nm, "eglCreateWindowSurface") == 0) return (void *)m_cws;\n'
+        '    if (strcmp(nm, "eglGetProcAddress") == 0) return (void *)m_gpa;\n'
+        '    if (strcmp(nm, "eglQueryString") == 0) return (void *)m_qs;\n'
+        '    if (strcmp(nm, "glGetString") == 0) return (void *)m_gl_str;\n'
+        '    return 0;\n'
+        '}\n'
+        'void *dijun_bionic_ns_dlsym_raw(dijun_bionic_namespace_t *ns, dijun_bionic_dso_t *d, const char *nm) { (void)ns; (void)d; (void)nm; return 0; }\n'
+        'void *dijun_tramp_wrap_bionic_fn(void *fn) { return fn; }\n'
+        'void *dijun_tramp_wrap_host_fn(void *fn) { return fn; }\n'
+        'bionic_ANativeWindow_t *dijun_ohos_wrap_window(void *w) { return (bionic_ANativeWindow_t *)w; }\n'
+        'void dijun_ohos_release_wrapped_window(bionic_ANativeWindow_t *w) { (void)w; }\n'
+        'bionic_ANativeWindowBuffer_t *dijun_ohos_wrap_buffer_to_nwb(void *b) { return (bionic_ANativeWindowBuffer_t *)b; }\n'
+        'void dijun_ohos_release_nwb(bionic_ANativeWindowBuffer_t *b) { (void)b; }\n',
+        encoding="utf-8",
+    )
+
+    def run_p32c_variant(tag: str, san_flag: str | None) -> list[str]:
+        vdir = p32c_dir / tag
+        vdir.mkdir(parents=True, exist_ok=True)
+        san_args = [san_flag] if san_flag else []
+        a_egl = vdir / "libEGL_angle.so"
+        a_gles = vdir / "libGLESv2_angle.so"
+        a_vk = vdir / "libvulkan_panfrost.so"
+        a_bio = vdir / "mock_bionic_mali.so"
+        a_brk = vdir / "mock_broken_angle_egl.so"
+        a_hmi = vdir / "mock_hmi_mali.so"
+        a_real_egl = vdir / "mock_real_angle_egl.so"
+        a_real_gles = vdir / "mock_real_angle_gles.so"
+        a_old_mesa = vdir / "mock_old_mesa_gles.so"
+        a_hid_rtr = vdir / "prod_vis_libGLESv2_arm64layout.so"
+        a_mali_pos = vdir / "mock_mali_pos_hybris.so"
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args, str(mock_angle_egl_c), "-o", str(a_egl)])
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args, str(mock_angle_gles_c), "-o", str(a_gles)])
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args, str(mock_angle_vk_c), "-o", str(a_vk)])
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args, str(mock_bionic_c), str(mock_bionic_note_s), "-o", str(a_bio)])
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args, str(mock_broken_egl_c), "-o", str(a_brk)])
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args, str(mock_hmi_c), "-o", str(a_hmi)])
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args, str(mock_real_angle_egl_c), "-ldl", "-o", str(a_real_egl)])
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args, str(mock_real_angle_gles_c), "-o", str(a_real_gles)])
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args, str(mock_old_mesa_c), "-o", str(a_old_mesa)])
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", "-fvisibility=hidden", *san_args, str(mock_hidden_router_c), "-o", str(a_hid_rtr)])
+        run(["clang", "-shared", "-fPIC", "-O1", "-g", *san_args,
+             "-I", str(SRC_PKG / "include"), "-I", str(build_dir),
+             str(mock_mali_pos_hybris_c),
+             str(SRC_PKG / "src/router/dijun_gpu_router.c"),
+             str(SRC_PKG / "src/router/dijun_gles_dual_router.c"),
+             str(SRC_PKG / "src/router/dijun_mali_trace.c"),
+             "-lpthread", "-ldl", "-o", str(a_mali_pos)])
+
+        h_dir = iso_dir / tag
+        exe = vdir / f"test_p3_2c_{tag}"
+        run([
+            "clang", "-O1", "-g", *san_args, "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror",
+            "-I", str(SRC_PKG / "include"), "-I", str(build_dir),
+            str(SRC_PKG / "tests/test_p3_2c_dual_engine_router.c"),
+            str(SRC_PKG / "src/router/dijun_gpu_router.c"),
+            str(SRC_PKG / "src/router/dijun_mali_trace.c"),
+            "-lpthread", "-ldl", "-o", str(exe),
+        ])
+        env_p32c = dict(DET_ENV)
+        env_p32c["DIJUN_TEST_TMPDIR"] = str(vdir)
+        out = run([
+            str(exe),
+            str(SRC_PKG / "configs/gpu_engine.conf"),
+            str(h_dir / "host_libdijun_mali_hybris.so"),
+            str(h_dir / "host_libEGL_dijun_dual.so"),
+            str(h_dir / "host_libGLESv2_dijun_dual.so"),
+            str(h_dir / "host_libGLESv3_dijun_dual.so"),
+            str(h_dir / "host_libvulkan_dijun_dual.so"),
+            str(a_egl), str(a_gles), str(a_vk),
+            str(a_bio), str(a_brk), str(a_hmi),
+            str(a_real_egl), str(a_real_gles), str(a_old_mesa), str(a_hid_rtr),
+            str(a_mali_pos),
+        ], env=env_p32c, capture=True)
+        assert "TEST_P3_2C_DUAL_ENGINE_ROUTER=PASS" in out, out
+        return out.strip().splitlines()
+
+    p32c_norm_out = run_p32c_variant("normal", None)
+    p32c_asan_out = run_p32c_variant("asan", "-fsanitize=address,undefined")
+    p32c_tsan_out = run_p32c_variant("tsan", "-fsanitize=thread")
+
+    # 10. b000044 render_service vkCreateInstance Mali /dev/mali0..9 Fail-Closed preflight 3-mode suite
+    b44_preflight_srcs = [
+        str(SRC_PKG / "tests/test_b44_vk_mali_devnode_preflight.c"),
+        str(SRC_PKG / "src/loader/dijun_tcb.c"),
+        str(SRC_PKG / "src/loader/dijun_bionic_loader.c"),
+        str(SRC_PKG / "src/bridge/dijun_bionic_libc_bridge.c"),
+        str(SRC_PKG / "src/bridge/dijun_ohos_wsi_bridge.c"),
+        str(SRC_PKG / "src/bridge/dijun_aimapper_v5.c"),
+        str(SRC_PKG / "src/router/dijun_gpu_router.c"),
+        str(SRC_PKG / "src/router/dijun_mali_runtime.c"),
+        str(SRC_PKG / "src/router/dijun_gles_dual_router.c"),
+        str(SRC_PKG / "src/router/dijun_egl_dual_impl.c"),
+        str(SRC_PKG / "src/router/dijun_vk_dual_icd.c"),
+        str(SRC_PKG / "src/router/dijun_mali_trace.c"),
+    ]
+
+    def run_b44_preflight_variant(tag: str, san_flag: str | None) -> list[str]:
+        san_args = [san_flag] if san_flag else []
+        exe = host_bin / f"test_b44_devnode_{tag}"
+        objs = []
+        for idx, csrc in enumerate(b44_preflight_srcs):
+            co = host_bin / f"b44_pre_{tag}_{idx}.o"
+            extra_warn = ["-Werror"] if idx == 0 else []
+            run([
+                "clang", "-O1", "-g", *san_args, "-fno-omit-frame-pointer",
+                "-Wall", "-Wextra", *extra_warn,
+                "-I", str(SRC_PKG / "include"), "-I", str(build_dir),
+                "-c", csrc, "-o", str(co),
+            ])
+            objs.append(str(co))
+        run([
+            "clang", "-O1", "-g", *san_args, "-fno-omit-frame-pointer",
+            *objs, "-lpthread", "-ldl", "-o", str(exe),
+        ])
+        h_dir = iso_dir / tag
+        env_b44 = dict(DET_ENV)
+        env_b44["DIJUN_TEST_TMPDIR"] = str(h_dir)
+        out = run([
+            str(exe),
+            str(h_dir / "host_libdijun_mali_hybris.so"),
+            str(h_dir / "host_libEGL_dijun_dual.so"),
+            str(h_dir / "host_libGLESv2_dijun_dual.so"),
+            str(h_dir / "host_libvulkan_dijun_dual.so"),
+            str(h_dir / "dev_dijun_gpu_fb"),
+        ], env=env_b44, capture=True)
+        assert "TEST_B44_VK_MALI_DEVNODE_PREFLIGHT=PASS" in out, out
+        return out.strip().splitlines()
+
+    b44_pre_norm_out = run_b44_preflight_variant("normal", None)
+    b44_pre_asan_out = run_b44_preflight_variant("asan", "-fsanitize=address,undefined")
+    b44_pre_tsan_out = run_b44_preflight_variant("tsan", "-fsanitize=thread")
+
+    # 11. Wave G2-GPU: PanVK 3-move caps policy & RTUv2 passthrough/deny guard 3-mode suite
+    g2_gpu_srcs = [
+        str(SRC_PKG / "tests/test_g2_gpu_overtake_rtuv2_guard.c"),
+        str(SRC_PKG / "src/loader/dijun_tcb.c"),
+        str(SRC_PKG / "src/loader/dijun_bionic_loader.c"),
+        str(SRC_PKG / "src/bridge/dijun_bionic_libc_bridge.c"),
+        str(SRC_PKG / "src/bridge/dijun_ohos_wsi_bridge.c"),
+        str(SRC_PKG / "src/bridge/dijun_aimapper_v5.c"),
+        str(SRC_PKG / "src/router/dijun_gpu_router.c"),
+        str(SRC_PKG / "src/router/dijun_mali_runtime.c"),
+        str(SRC_PKG / "src/router/dijun_gles_dual_router.c"),
+        str(SRC_PKG / "src/router/dijun_egl_dual_impl.c"),
+        str(SRC_PKG / "src/router/dijun_vk_dual_icd.c"),
+        str(SRC_PKG / "src/router/dijun_mali_trace.c"),
+    ]
+
+    def run_g2_gpu_variant(tag: str, san_flag: str | None) -> list[str]:
+        san_args = [san_flag] if san_flag else []
+        exe = host_bin / f"test_g2_gpu_overtake_rtuv2_{tag}"
+        objs = []
+        for idx, csrc in enumerate(g2_gpu_srcs):
+            co = host_bin / f"g2_gpu_{tag}_{idx}.o"
+            extra_warn = ["-Werror"] if idx == 0 else []
+            run([
+                "clang", "-O1", "-g", *san_args, "-fno-omit-frame-pointer",
+                "-Wall", "-Wextra", *extra_warn,
+                "-I", str(SRC_PKG / "include"), "-I", str(build_dir),
+                "-c", csrc, "-o", str(co),
+            ])
+            objs.append(str(co))
+        run([
+            "clang", "-O1", "-g", *san_args, "-fno-omit-frame-pointer",
+            *objs, "-lpthread", "-ldl", "-o", str(exe),
+        ])
+        out = run([str(exe)], env=DET_ENV, capture=True)
+        assert "TEST_G2_GPU_OVERTAKE_RTUV2_GUARD=PASS" in out, out
+        return out.strip().splitlines()
+
+    g2_gpu_norm_out = run_g2_gpu_variant("normal", None)
+    g2_gpu_asan_out = run_g2_gpu_variant("asan", "-fsanitize=address,undefined")
+    g2_gpu_tsan_out = run_g2_gpu_variant("tsan", "-fsanitize=thread")
+
     return {
         "real_mali_elf_closure_asan": cl_out.strip().splitlines(),
         "hybris_bridge_suite_normal": norm_out.strip().splitlines(),
@@ -1023,6 +1476,18 @@ def run_host_tests(work_dir: Path, out_dir: Path) -> dict:
         "r4p9_g2_next_panvk_fallback_egl_normal": g2next_norm_out,
         "r4p9_g2_next_panvk_fallback_egl_asan": g2next_asan_out,
         "r4p9_g2_next_panvk_fallback_egl_tsan": g2next_tsan_out,
+        "p1_a1_vk_swapchain_ahb_lifetime_normal": p1a1_norm_out,
+        "p1_a1_vk_swapchain_ahb_lifetime_asan": p1a1_asan_out,
+        "p1_a1_vk_swapchain_ahb_lifetime_tsan": p1a1_tsan_out,
+        "p3_2c_dual_engine_router_normal": p32c_norm_out,
+        "p3_2c_dual_engine_router_asan": p32c_asan_out,
+        "p3_2c_dual_engine_router_tsan": p32c_tsan_out,
+        "b44_vk_mali_devnode_preflight_normal": b44_pre_norm_out,
+        "b44_vk_mali_devnode_preflight_asan": b44_pre_asan_out,
+        "b44_vk_mali_devnode_preflight_tsan": b44_pre_tsan_out,
+        "g2_gpu_overtake_rtuv2_guard_normal": g2_gpu_norm_out,
+        "g2_gpu_overtake_rtuv2_guard_asan": g2_gpu_asan_out,
+        "g2_gpu_overtake_rtuv2_guard_tsan": g2_gpu_tsan_out,
     }
 
 

@@ -1,7 +1,7 @@
 {
   "install_list_entry": {
-    "app_dir": "/system/app/UniOHOSDeviceServices",
+    "app_dir": "/system/app/PaeoniaOSDeviceServices",
     "removable": false
   },
-  "target_hap_path": "/system/app/UniOHOSDeviceServices/UniOHOSDeviceServices.hap"
+  "target_hap_path": "/system/app/PaeoniaOSDeviceServices/PaeoniaOSDeviceServices.hap"
 }

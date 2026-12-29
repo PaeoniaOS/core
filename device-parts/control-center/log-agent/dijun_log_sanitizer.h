@@ -38,6 +38,10 @@ typedef enum {
     SAN_CAT_TOKEN,
     SAN_CAT_COOKIE,
     SAN_CAT_PRIVATE_KEY,
+    SAN_CAT_SNO,
+    SAN_CAT_CTA,
+    SAN_CAT_FP_UID,
+    SAN_CAT_CAM_FUSE_ID,
     SAN_CAT_COUNT
 } dijun_san_cat_t;
 

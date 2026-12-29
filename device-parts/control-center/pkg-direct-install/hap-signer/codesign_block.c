@@ -367,6 +367,7 @@ static int collect_zip_native_libs_reader(const hap_reader_t *r, const hap_layou
 
             if (cnt == cap) {
                 size_t ncap = cap ? cap * 2U : 16U;
+                if (ncap > CSB_MAX_NATIVE_LIBS) ncap = CSB_MAX_NATIVE_LIBS;
                 cs_zip_lib_t *nl = (cs_zip_lib_t *)realloc(libs, ncap * sizeof(cs_zip_lib_t));
                 if (!nl) {
                     free_cs_zip_libs(libs, cnt);
@@ -499,24 +500,75 @@ int codesign_build_block_reader(const hap_reader_t *r, const hap_layout_t *lay,
     }
     free_cs_zip_libs(zip_libs, nlibs);
 
-    /* 3. Compute exact segment sizes and offsets */
+    /* 3. Compute exact segment sizes and offsets (overflow-safe & bounded) */
     const size_t csb_hdr_size = 32U + 3U * 12U; /* 68 bytes (4B aligned) */
     const size_t seg0_off = csb_hdr_size;
     const size_t seg0_size = 64U;
 
+    if (hap_sig_len > HAP_MAX_SIGN_BLOCK_BYTES - 68U) {
+        free_native_libs(libs, nlibs);
+        free(hap_sig);
+        return -1;
+    }
     const size_t seg1_off = seg0_off + seg0_size;
     const size_t seg1_size = 4U + 60U + align4(hap_sig_len);
 
     const size_t seg2_off = seg1_off + seg1_size;
+    if (nlibs > (HAP_MAX_SIGN_BLOCK_BYTES - 12U) / 16U) {
+        free_native_libs(libs, nlibs);
+        free(hap_sig);
+        return -1;
+    }
     size_t seg2_names_off = 12U + nlibs * 16U;
     size_t seg2_names_bytes = 0U;
-    for (size_t i = 0U; i < nlibs; ++i) seg2_names_bytes += libs[i].name_len;
+    for (size_t i = 0U; i < nlibs; ++i) {
+        if (libs[i].name_len > HAP_MAX_SIGN_BLOCK_BYTES - seg2_names_bytes) {
+            free_native_libs(libs, nlibs);
+            free(hap_sig);
+            return -1;
+        }
+        seg2_names_bytes += libs[i].name_len;
+    }
+    if (seg2_names_off > HAP_MAX_SIGN_BLOCK_BYTES - seg2_names_bytes ||
+        seg2_names_off + seg2_names_bytes > HAP_MAX_SIGN_BLOCK_BYTES - 3U) {
+        free_native_libs(libs, nlibs);
+        free(hap_sig);
+        return -1;
+    }
     size_t seg2_si_base = align4(seg2_names_off + seg2_names_bytes);
     size_t seg2_si_bytes = 0U;
-    for (size_t i = 0U; i < nlibs; ++i) seg2_si_bytes += 60U + align4(libs[i].sig_len);
+    for (size_t i = 0U; i < nlibs; ++i) {
+        if (libs[i].sig_len > HAP_MAX_SIGN_BLOCK_BYTES - 64U) {
+            free_native_libs(libs, nlibs);
+            free(hap_sig);
+            return -1;
+        }
+        size_t si_sz = 60U + align4(libs[i].sig_len);
+        if (si_sz > HAP_MAX_SIGN_BLOCK_BYTES - seg2_si_bytes) {
+            free_native_libs(libs, nlibs);
+            free(hap_sig);
+            return -1;
+        }
+        seg2_si_bytes += si_sz;
+    }
+    if (nlibs > 0U && seg2_si_base > HAP_MAX_SIGN_BLOCK_BYTES - seg2_si_bytes) {
+        free_native_libs(libs, nlibs);
+        free(hap_sig);
+        return -1;
+    }
     const size_t seg2_size = (nlibs == 0U) ? 12U : (seg2_si_base + seg2_si_bytes);
 
+    if (seg2_off > HAP_MAX_SIGN_BLOCK_BYTES - seg2_size) {
+        free_native_libs(libs, nlibs);
+        free(hap_sig);
+        return -1;
+    }
     const size_t csb_total = seg2_off + seg2_size;
+    if (csb_total > SIZE_MAX - 12U || csb_total > UINT32_MAX - 12U) {
+        free_native_libs(libs, nlibs);
+        free(hap_sig);
+        return -1;
+    }
     const size_t tlv_total = 12U + csb_total;
 
     uint8_t *buf = (uint8_t *)calloc(1U, tlv_total);
@@ -774,7 +826,7 @@ int codesign_verify_block_reader(const hap_reader_t *r, const hap_layout_t *lay,
         return -24;
     }
     if ((csb_flags & CSB_FLAG_NATIVE_LIB) != 0U && sec_num == 0U) return -25;
-    if (sec_num > (s2_seg_sz - 12U) / 16U) return -26;
+    if (sec_num > CSB_MAX_NATIVE_LIBS || sec_num > (s2_seg_sz - 12U) / 16U) return -26;
 
     uint8_t *s2 = (uint8_t *)malloc((size_t)s2_seg_sz);
     if (!s2) return -24;

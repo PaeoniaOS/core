@@ -35,7 +35,7 @@ Covers:
      - patch_resources_index: forward, fail-closed duplicate, idempotent byte-equal, bad u16 fail,
        car_rescue_assist 0x03000112 preservation check.
      - patch_external_info_json: removes callaiservice (N -> N-1), appends accessibility_text_call
-       to org.uniohos.device.services/entry, idempotent, preserves restores & batterycare.
+       to org.paeoniaos.device.services/entry, idempotent, preserves restores & batterycare.
      - validate_page_info_json: confirms visible/hidden invariants.
   4. Optional built HAP artifact verification (--uods-hap, --settings-hap, --system-resources-hap).
 """
@@ -67,7 +67,7 @@ TOOLS_DIR = CTRL_ROOT / "tools"
 PATCH_R8R9 = TOOLS_DIR / "patch_and_resign_settings_r8r9.py"
 
 FORBIDDEN_MIDDOTS = ("\u00b7", "\u30fb")
-EXPECTED_UODS_OWNER_ID = "1709834500321156967"
+EXPECTED_UODS_OWNER_ID = "5978396612949849338"
 EXPECTED_SETTINGS_OWNER_ID = "5765880207852919475"
 
 # Allowed literal hexes inside page files (white text on solid accent button, fully transparent)
@@ -145,7 +145,7 @@ def load_r8r9_patcher():
 def test_static_p0_p1_p15(id_defined_path: Path | None, sysres_hap: Path | None) -> int:
     checks = 0
     pages = sorted(PAGES_DIR.glob("*.ts"))
-    assert len(pages) == 6, f"Expected 6 pages, got {[p.name for p in pages]}"
+    assert len(pages) == 7, f"Expected 7 pages, got {[p.name for p in pages]}"
     checks += 1
 
     # Retired PoweroffProxyExtAbility.ts must be gone; router & stock config intact
@@ -221,7 +221,7 @@ def test_static_p0_p1_p15(id_defined_path: Path | None, sysres_hap: Path | None)
         assert "WordBreak.BREAK_ALL" not in code, f"WordBreak.BREAK_ALL remains in {p.name}"
         assert '"←"' not in code and "'←'" not in code, f"Unicode back arrow remains in {p.name}"
         assert "[●]" not in code and '"[ ] "' not in code, f"ASCII radio remains in {p.name}"
-        for leaf in ("Slider", "Radio", "Divider", "SymbolGlyph", "TextInput"):
+        for leaf in ("Slider", "Radio", "Divider", "SymbolGlyph", "TextInput", "Image"):
             assert f"{leaf}.pop(" not in code, f"Forbidden {leaf}.pop() in {p.name}"
         # Zero hardcoded hex colors outside white/transparent
         hexes = {h.upper() for h in re.findall(r"#[0-9A-Fa-f]{6,8}\b", code)}
@@ -240,23 +240,29 @@ def test_static_p0_p1_p15(id_defined_path: Path | None, sysres_hap: Path | None)
     # Also verify NativeUiKit leaf .pop() & zero middots/host leaks
     uikit_raw = (MODEL_DIR / "NativeUiKit.ts").read_text(encoding="utf-8")
     uikit_code = strip_comments(uikit_raw)
-    for leaf in ("Slider", "Radio", "Divider", "SymbolGlyph", "TextInput"):
+    for leaf in ("Slider", "Radio", "Divider", "SymbolGlyph", "TextInput", "Image"):
         assert f"{leaf}.pop(" not in uikit_code, f"Forbidden {leaf}.pop() in NativeUiKit.ts"
     assert "Toggle.pop()" in uikit_code, "Toggle.pop() missing in NativeUiKit.ts"
     assert "createWithLabel" not in uikit_code
     checks += 2
 
-    # Check zero old PowerProxy string keys & no host path in patcher/tests/uikit
-    for str_p in (
-        HAP_ROOT / "entry/src/main/resources/base/element/string.json",
-        HAP_ROOT / "entry/src/main/resources/en_US/element/string.json",
+    # Check zero old PowerProxy string keys & enforce bilingual PaeoniaOS brand names
+    for str_p, exp_brand in (
+        (HAP_ROOT / "AppScope/resources/base/element/string.json", "PaeoniaOS 设备增强"),
+        (HAP_ROOT / "AppScope/resources/en_US/element/string.json", "PaeoniaOS Device Services"),
+        (HAP_ROOT / "entry/src/main/resources/base/element/string.json", "PaeoniaOS 设备增强"),
+        (HAP_ROOT / "entry/src/main/resources/en_US/element/string.json", "PaeoniaOS Device Services"),
     ):
         stxt = str_p.read_text(encoding="utf-8")
         assert "PowerProxy_label" not in stxt and "PowerProxy_desc" not in stxt
         assert "IPv4/IPv6" not in stxt
         for md in FORBIDDEN_MIDDOTS:
             assert md not in stxt
-    checks += 2
+        smap = {s["name"]: s["value"] for s in json.loads(stxt)["string"]}
+        assert smap.get("app_name") == exp_brand, f"app_name mismatch in {str_p}: {smap.get('app_name')!r}"
+        if "EntryAbility_label" in smap:
+            assert smap["EntryAbility_label"] == exp_brand, f"EntryAbility_label mismatch in {str_p}"
+    checks += 4
 
     # InstallSheet & AnCoPlanBPage must reuse shared sanitizeUserMessage (no stale local sanitizer)
     inst_code = strip_comments((PAGES_DIR / "InstallSheet.ts").read_text(encoding="utf-8"))
@@ -339,6 +345,7 @@ def test_static_p0_p1_p15(id_defined_path: Path | None, sysres_hap: Path | None)
         TOOLS_DIR / "build_dijun_control_hap.py",
         MODEL_DIR / "NativeUiKit.ts",
         MODEL_DIR / "SafeAreaBus.ts",
+        MODEL_DIR / "TorchTheme.ts",
         MODEL_DIR / "SectionBus.ts",
         EXT_DIR / "TouchAssistExtAbility.ts",
         EXT_DIR / "SettingsMenuExtAbility.ts",
@@ -354,7 +361,75 @@ def test_static_p0_p1_p15(id_defined_path: Path | None, sysres_hap: Path | None)
         if user and len(user) >= 3:
             assert user not in ct, f"Host username leaked in {chk_p.name}"
         assert home_s not in ct, f"Home path leaked in {chk_p.name}"
-    checks += 2
+    # b000030 T4 HarmonyOS 7.0 native Settings visual conformance checks:
+    # 32vp colored circle badges (18vp white icon, 60vp divider indent), COMPONENT_THICK + 12vp feather topbar,
+    # recessed segmented control, 5vp slim sliders, floating capsule toast (zero BlurStyle), zero disclaimer copy.
+    uikit_raw2 = (MODEL_DIR / "NativeUiKit.ts").read_text(encoding="utf-8")
+    assert "export const ROW_ICON_BOX: number = 32;" in uikit_raw2
+    assert "export const ROW_ICON_SIZE: number = 18;" in uikit_raw2
+    assert "export const SUBTITLE_FP: number = 13;" in uikit_raw2
+    assert "export const HEADER_BACK_SIZE: number = 40;" in uikit_raw2
+    assert "export const NAV_ICON_DIVIDER_INDENT: number = 60;" in uikit_raw2
+    assert "export const TOP_BAR_FEATHER_H: number = 12;" in uikit_raw2
+    assert "export const SLIDER_TRACK_THICKNESS: number = 5;" in uikit_raw2
+    assert "export const CHEVRON_WIDTH: number = 12;" in uikit_raw2
+    assert "export const CHEVRON_HEIGHT: number = 20;" in uikit_raw2
+    assert "export const CHEVRON_SIZE: number = 20;" in uikit_raw2
+    assert "th.headerGlassBg" in uikit_raw2 and "COMPONENT_THICK" in uikit_raw2
+    assert "export function renderSegmentedControl(" in uikit_raw2
+    assert "export function renderFloatingToast(" in uikit_raw2
+    assert "getBg(th)" in uikit_raw2, "renderNavRow must restore 32vp colored circular icon badges"
+    assert "opts.subtitleMaxLines !== undefined ? opts.subtitleMaxLines : 2" in uikit_raw2
+    assert (MODEL_DIR / "TorchTheme.ts").is_file(), "TorchTheme.ts must be extracted"
+    sab_raw = (MODEL_DIR / "SafeAreaBus.ts").read_text(encoding="utf-8")
+    assert 'headerGlassBg: "#B3' in sab_raw, "headerGlassBg must be 70% translucent (#B3...)"
+    sab_hexes = {h.upper() for h in re.findall(r"#[0-9A-Fa-f]{6,8}\b", sab_raw)}
+    assert len(sab_hexes) <= 64, f"SafeAreaBus.ts hex bloat regression: {len(sab_hexes)}"
+    assert "getTorchThemePalette" in sab_raw
+    idx_code2 = strip_comments((PAGES_DIR / "Index.ts").read_text(encoding="utf-8"))
+    for grp_lbl in ('"硬件与体验"', '"隐私与生态"', '"系统与诊断"'):
+        assert grp_lbl in idx_code2, f"Missing native group header {grp_lbl} in Index.ts"
+    assert '"游戏触控增强状态"' in idx_code2, "Missing game touch status row in touch_assist"
+    assert '"小米屏幕多屏同色"' in idx_code2, "Missing display_color multi-panel color group in Index.ts"
+    for banned_t4 in ('"原生直连"', '"小米 15S Pro 原生硬件增强与设置集成"', '"显示与小米屏幕多屏同色"', '"系统显示服务就绪后自动生效"'):
+        assert banned_t4 not in extract_string_literals(idx_code2), f"b000030 T4 forbidden copy remains in Index.ts: {banned_t4}"
+    assert '"分类总览"' not in idx_code2, "Redundant 分类总览 rightAction must be removed"
+    assert '"0.0 dB"' not in idx_code2 and '(#"' not in idx_code2, "Audio engineering strings must be removed"
+    # Verify Hub subtitles <= 16 chars (zero orphan wraps) across all 7 sections
+    hub_subs = re.findall(r'subtitle:\s*"([^"]+)"', idx_code2.split("const SECTION_METAS")[1].split("const SECTION_GROUPS")[0])
+    assert len(hub_subs) == 7, f"Expected 7 hub subtitles, got {len(hub_subs)}"
+    for sub_txt in hub_subs:
+        assert len(sub_txt) <= 16, f"Hub subtitle exceeds 16 chars: {sub_txt!r} ({len(sub_txt)})"
+    # Verify decoupled section UIExtensionAbilities registered in module.json5 & pack.info
+    for dec_ext in (
+        "DisplayColorExtAbility", "BatteryExtAbility", "AudioHapticsExtAbility",
+        "PrivacyPurifyExtAbility", "AndroidCompatExtAbility", "SystemToolsExtAbility",
+    ):
+        assert dec_ext in exts, f"Missing decoupled extensionAbility {dec_ext} in module.json5"
+        assert dec_ext in pack_exts, f"Missing decoupled extensionAbility {dec_ext} in pack.info"
+    # Verify AnCoPlanBPage removed legacy dual-tab shell and numbered headings
+    anco_src_check = strip_comments((PAGES_DIR / "AnCoPlanBPage.ts").read_text(encoding="utf-8"))
+    for removed_anco in ('"硬件与系统"', '"一、', '"二、', '"三、', '"四、', '"五、', '(待宿主桌面核验)', '(未主动探测后台服务)'):
+        assert removed_anco not in anco_src_check, f"Removed legacy AnCo token still present: {removed_anco}"
+    # Verify FeedbackLogPage removed redundant 返回总览 and fixed top padding under floating header
+    fb_src_check = strip_comments((PAGES_DIR / "FeedbackLogPage.ts").read_text(encoding="utf-8"))
+    assert '"返回总览"' not in fb_src_check, "Redundant 返回总览 rightAction must be removed"
+    assert "top: Number(this.__safeTopVp.get() || 0) + 68" in fb_src_check, "FeedbackLogPage top padding must clear header"
+    # Verify Stack floating frosted-glass top bar on Index/FeedbackLogPage/AnCoPlanBPage
+    for p_name in ("Index.ts", "FeedbackLogPage.ts", "AnCoPlanBPage.ts"):
+        p_code = strip_comments((PAGES_DIR / p_name).read_text(encoding="utf-8"))
+        assert "Stack.create({ alignContent: Alignment.TopStart })" in p_code, f"Missing Stack root in {p_name}"
+        assert "Stack.pop();" in p_code, f"Missing Stack.pop() in {p_name}"
+        p_lits = extract_string_literals(p_code)
+        for bad_tok in ("->", "<->", "「", "」"):
+            assert bad_tok not in p_lits, f"Forbidden punctuation {bad_tok!r} in {p_name} string literal"
+    # Expand punctuation hygiene scan across ALL model/*.ts UI string literals
+    for mp in sorted(MODEL_DIR.glob("*.ts")):
+        m_code = strip_comments(mp.read_text(encoding="utf-8"))
+        m_lits = extract_string_literals(m_code)
+        for bad_tok in ("->", "<->", "「", "」"):
+            assert bad_tok not in m_lits, f"Forbidden punctuation {bad_tok!r} in model/{mp.name} string literal"
+    checks += 8
     return checks
 
 
@@ -373,6 +448,7 @@ const calls = {
   setTouchAssist: 0,
   setPrivacyPurify: 0,
   setPrivacyPurifyEx: 0,
+  setDisplayColor: 0,
   setTorch: 0,
   ancoControl: 0,
   sentPop: 0,
@@ -399,7 +475,15 @@ const nativeState = {
   torchLevel: 64, torchCct: 50, torchMa: 90,
   torchDualCctVerified: true, torchThermalState: 0,
   gameBridgeActive: false, gameBridgeBundle: "none", gameBridgeRateHz: 135,
-  rebootTarget: 0
+  rebootTarget: 0,
+  dispMultiScreenSameColor: true,
+  dispColorModePreset: 0,
+  dispDcEnable: false, dispDcBacklight: 2048, dispGirPolicy: 2, dispDbiEnable: true,
+  dispDbiRaw: 36, dispCie2015D75: false, dispNonblankBlFloorHw: 0,
+  dispTruetoneEnable: false, dispPaperMatteEbook: false, dispPolicySynced: true,
+  dispRuntimeStatePresent: true, dispCie2015Active: true, dispCie2015Source: "vendor_o2s",
+  dispCie2015LutFile: "miLut_16.txt", dispDcHwSupported: true, dispFlatmodeHwSupported: false,
+  dispDbiHwVal: 32, dispAmbientCctK: 5200
 };
 
 globalThis.__mockNative = {
@@ -411,6 +495,23 @@ globalThis.__mockNative = {
   setTouchAssist: () => { calls.setTouchAssist++; return true; },
   setPrivacyPurify: () => { calls.setPrivacyPurify++; return true; },
   setPrivacyPurifyEx: () => { calls.setPrivacyPurifyEx++; return JSON.stringify({ ok: true, code: 0, configSaved: true, privacyApplied: true }); },
+  /* Strict 11-arg signature aligned 1:1 with ControlBridge.ts:saveDisplayColor & control_napi.c:js_set_display_color */
+  setDisplayColor: (cieD75, dc, dcBl, gir, dbi, dbiRaw, blFloor, tt, pm, multiScreen = 1, colorPreset = 0) => {
+    calls.setDisplayColor++;
+    nativeState.dispCie2015D75 = Boolean(cieD75);
+    nativeState.dispDcEnable = Boolean(dc);
+    nativeState.dispDcBacklight = Number(dcBl);
+    nativeState.dispGirPolicy = Number(gir);
+    nativeState.dispDbiEnable = Boolean(dbi);
+    nativeState.dispDbiRaw = Number(dbiRaw);
+    nativeState.dispNonblankBlFloorHw = Number(blFloor);
+    nativeState.dispTruetoneEnable = Boolean(tt);
+    nativeState.dispPaperMatteEbook = Boolean(pm);
+    nativeState.dispMultiScreenSameColor = Boolean(multiScreen);
+    nativeState.dispColorModePreset = Number(colorPreset);
+    return JSON.stringify({ ok: true, code: 0, configSaved: true, displayPrimaryWritten: true, hotNotifySent: true, dispPolicySynced: true });
+  },
+  setWaveH2DisplayFeature: () => JSON.stringify({ ok: true, code: 0, configSaved: true, displayPrimaryWritten: true }),
   setAndroidCompat: () => false,
   setPowerMenuAdvanced: () => false,
   setTorch: (l, c) => {
@@ -438,7 +539,7 @@ globalThis.__mockNative = {
 
 module.registerHooks({
   resolve(spec, ctx, next) {
-    if (spec === "@app:org.uniohos.device.services/entry/dijuncontrolnapi") return { shortCircuit: true, url: "mock://native" };
+    if (spec === "@app:org.paeoniaos.device.services/entry/dijuncontrolnapi") return { shortCircuit: true, url: "mock://native" };
     if (spec.startsWith("@ohos:")) return { shortCircuit: true, url: "mock://" + spec.slice(6) };
     if ((spec.startsWith("./") || spec.startsWith("../")) && !/\.(ts|js|mjs)$/.test(spec) && ctx.parentURL?.startsWith("file://")) {
       const cand = path.resolve(path.dirname(fileURLToPath(ctx.parentURL)), spec + ".ts");
@@ -454,10 +555,20 @@ module.registerHooks({
     if (url === "mock://app.ability.UIExtensionAbility") return { shortCircuit: true, format: "module", source: "export default class UIExtensionAbility {};" };
     if (url === "mock://vibrator") return { shortCircuit: true, format: "module", source: "export default { startVibration(){} };" };
     if (url === "mock://systemParameterEnhance") return { shortCircuit: true, format: "module", source: "export default { getSync(_k, d){ return d; }, setSync(){} };" };
+    if (url === "mock://hmos_fusion_manager_napi") return { shortCircuit: true, format: "module", source: "const p = new Proxy({}, { get(_t, k) { const o = globalThis.__mockFusion; return o ? o[k] : undefined; } }); export default p;" };
     if (url.startsWith("mock://")) return { shortCircuit: true, format: "module", source: "export default {};" };
     return next(url, _ctx);
   }
 });
+globalThis.__mockFusion = {
+  setPrivacyStatusV2: async () => 0,
+  getPrivacyStatusV2: async () => ({ protocolVersion: "1402", operation: 0 }),
+  prepareEnvAsync: async () => 0,
+  startContainer: async () => 0,
+  stopContainer: async () => 0,
+  getRunningStatus: async () => 1,
+  getEnvState: async () => 2
+};
 globalThis.__rb = 0;
 globalThis.__routerLen = 1;
 
@@ -520,13 +631,15 @@ function makeComp(tag, isLeaf = false) {
     }
   };
   for (const m of [
-    "width", "height", "padding", "margin", "backgroundColor", "borderRadius", "border", "backdropBlur",
+    "width", "height", "padding", "margin", "backgroundColor", "backgroundBlurStyle", "borderRadius", "border", "backdropBlur",
     "justifyContent", "alignItems", "layoutWeight", "flexShrink", "constraintSize",
     "fontSize", "maxFontScale", "fontWeight", "fontColor", "textAlign", "maxLines",
     "textOverflow", "wordBreak", "visibility", "onClick", "onChange", "placeholderColor",
-    "align", "clip", "scrollBar", "edgeEffect", "strokeWidth", "color", "vertical", "checked",
+    "align", "clip", "scrollBar", "scrollBarWidth", "onDidScroll", "onScroll", "onScrollEdge",
+    "edgeEffect", "strokeWidth", "color", "vertical", "checked",
     "draggable", "selectedColor", "switchPointColor", "trackColor", "blockColor",
-    "trackThickness", "showSteps", "accessibilityText", "enabled"
+    "trackThickness", "showSteps", "accessibilityText", "enabled",
+    "linearGradient", "shadow", "onTouch", "hitTestBehavior", "opacity", "objectFit"
   ]) {
     c[m] = (val) => {
       const n = curView._re || curView._last || curView._stack[curView._stack.length - 1];
@@ -537,7 +650,9 @@ function makeComp(tag, isLeaf = false) {
 }
 Object.assign(globalThis, {
   ViewPU, ObservedPropertySimplePU, SubscriberManager: { Get: () => ({ delete() {} }) },
+  Stack: makeComp("Stack"),
   Column: makeComp("Column"), Row: makeComp("Row"), Scroll: makeComp("Scroll"),
+  Image: makeComp("Image", true), ImageFit: { Contain: 0, Cover: 1, Auto: 2, Fill: 3 },
   Text: makeComp("Text"), TextInput: makeComp("TextInput", true), Button: makeComp("Button"),
   Toggle: makeComp("Toggle"),
   Slider: makeComp("Slider", true), Radio: makeComp("Radio", true),
@@ -545,10 +660,14 @@ Object.assign(globalThis, {
   ButtonType: { Normal: 0 }, ToggleType: { Checkbox: 0, Switch: 1, Button: 2 },
   SliderStyle: { OutSet: 0, InSet: 1 }, Axis: { Vertical: 0, Horizontal: 1 },
   HorizontalAlign: { Start: 0, Center: 1 }, VerticalAlign: { Center: 1 },
-  Alignment: { TopStart: 0 }, FlexAlign: { Center: 1, SpaceBetween: 3 },
+  Alignment: { TopStart: 0, Center: 4, Bottom: 7 },
+  FlexAlign: { Start: 0, Center: 1, End: 2, SpaceBetween: 3, SpaceEvenly: 5 },
+  GradientDirection: { Left: 0, Top: 1, Right: 2, Bottom: 3 },
+  TouchType: { Down: 0, Up: 1, Move: 2, Cancel: 3 },
+  HitTestMode: { Default: 0, Block: 1, Transparent: 2, None: 3 },
   FontWeight: { Normal: 400, Medium: 500, Bold: 700 }, TextAlign: { Center: 1 },
   TextOverflow: { Ellipsis: 1 }, WordBreak: { NORMAL: 0, BREAK_ALL: 1, BREAK_WORD: 2 },
-  Visibility: { Visible: 0, None: 2 }, BarState: { Auto: 1 }, EdgeEffect: { Spring: 0 },
+  Visibility: { Visible: 0, None: 2 }, BarState: { Auto: 1, Off: 0 }, EdgeEffect: { Spring: 0 },
   __namedRoutes: {},
   registerNamedRoute: (builder, _empty, opts) => {
     if (opts && opts.pagePath && typeof builder === "function") {
@@ -574,8 +693,14 @@ const { AnCoPlanBPage } = await import(pathToFileURL(path.join(ETS_DIR, "pages/A
 const { FeedbackLogPage } = await import(pathToFileURL(path.join(ETS_DIR, "pages/FeedbackLogPage.ts")).href);
 const { InstallSheet } = await import(pathToFileURL(path.join(ETS_DIR, "pages/InstallSheet.ts")).href);
 const { PowerDialog } = await import(pathToFileURL(path.join(ETS_DIR, "pages/PowerDialog.ts")).href);
-const { QuickTile } = await import(pathToFileURL(path.join(ETS_DIR, "pages/QuickTile.ts")).href);
+const { QuickTile, QUICK_TILE_COMPACT_BUDGET_VP, QUICK_TILE_COMPACT_LAYOUT, computeQuickTileCompactHeightVp } = await import(pathToFileURL(path.join(ETS_DIR, "pages/QuickTile.ts")).href);
 const TouchAssistExt = (await import(pathToFileURL(path.join(ETS_DIR, "extension/TouchAssistExtAbility.ts")).href)).default;
+const DisplayColorExt = (await import(pathToFileURL(path.join(ETS_DIR, "extension/DisplayColorExtAbility.ts")).href)).default;
+const BatteryExt = (await import(pathToFileURL(path.join(ETS_DIR, "extension/BatteryExtAbility.ts")).href)).default;
+const AudioHapticsExt = (await import(pathToFileURL(path.join(ETS_DIR, "extension/AudioHapticsExtAbility.ts")).href)).default;
+const PrivacyPurifyExt = (await import(pathToFileURL(path.join(ETS_DIR, "extension/PrivacyPurifyExtAbility.ts")).href)).default;
+const AndroidCompatExt = (await import(pathToFileURL(path.join(ETS_DIR, "extension/AndroidCompatExtAbility.ts")).href)).default;
+const SystemToolsExt = (await import(pathToFileURL(path.join(ETS_DIR, "extension/SystemToolsExtAbility.ts")).href)).default;
 const SettingsMenuExt = (await import(pathToFileURL(path.join(ETS_DIR, "extension/SettingsMenuExtAbility.ts")).href)).default;
 const PowerDialogExt = (await import(pathToFileURL(path.join(ETS_DIR, "extension/PowerDialogExtAbility.ts")).href)).default;
 const QuickControlTileExt = (await import(pathToFileURL(path.join(ETS_DIR, "extension/QuickControlTileExtAbility.ts")).href)).default;
@@ -642,15 +767,92 @@ for (const [name, factory] of [
   v.aboutToBeDeleted();
 }
 
-/* 2b. QuickTile CCT slider strictly hidden when torchDualCctVerified === false, plus same-value guard */
+/* 2b. QuickTile uses Stack liquid light pillar (0 Sliders when dualCctVerified=false), plus transparent floating mode */
 nativeState.torchDualCctVerified = false;
 const qtNoCct = new QuickTile(undefined, {});
 render(qtNoCct);
-ok(collect(qtNoCct._root, "Slider").length === 1, "QuickTile hides CCT slider when dualCctVerified=false");
+ok(collect(qtNoCct._root, "Slider").length === 0, "QuickTile hides CCT slider & uses liquid pillar when dualCctVerified=false");
+ok(collect(qtNoCct._root, "Stack").length === 1, "QuickTile renders 1 Stack liquid light pillar");
 const tBefore = calls.setTorch;
-collect(qtNoCct._root, "Slider")[0].props.onChange(64); // same as torchLevel=64
-ok(calls.setTorch === tBefore, "QuickTile slider same-value echo causes 0 writes");
+qtNoCct.handlePillarTouch(3, 100, 236); // Cancel causes 0 writes
+ok(calls.setTorch === tBefore, "QuickTile pillar touch cancel causes 0 writes");
 qtNoCct.aboutToBeDeleted();
+{
+  const qtExt = new QuickControlTileExt();
+  const order = [];
+  const sess = {
+    loadContent: (p) => order.push(["loadContent", p]),
+    setWindowBackgroundColor: (c) => order.push(["setBg", c]),
+    getUIExtensionWindowProxy: () => ({
+      setWindowBackgroundColor: (c) => order.push(["setProxyBg", c])
+    }),
+    sendData: () => {}
+  };
+  qtExt.onSessionCreate({ parameters: {} }, sess);
+  const lcIdx = order.findIndex((e) => e[0] === "loadContent");
+  const bgIdx = order.findIndex((e) => e[0] === "setBg");
+  const wpIdx = order.findIndex((e) => e[0] === "setProxyBg");
+  ok(lcIdx >= 0 && bgIdx > lcIdx && order[bgIdx][1] === "#00000000",
+     `QuickControlTileExtAbility sets #00000000 AFTER loadContent (${JSON.stringify(order)})`);
+  ok(wpIdx > lcIdx && order[wpIdx][1] === "#00000000",
+     `QuickControlTileExtAbility sets winProxy #00000000 AFTER loadContent (${JSON.stringify(order)})`);
+  order.length = 0;
+  qtExt.onConfigurationUpdate({ colorMode: 0 });
+  ok(order.some((e) => e[0] === "setBg" && e[1] === "#00000000") &&
+     order.some((e) => e[0] === "setProxyBg" && e[1] === "#00000000"),
+     `QuickControlTileExtAbility reapplies session + winProxy #00000000 on config update (${JSON.stringify(order)})`);
+  const fTok = safe.registerHostSession("panel", "QuickControlTileExtAbility", "pages/QuickTile", sess);
+  const qtFloat = new QuickTile(undefined, { [safe.HOST_SESSION_TOKEN_KEY]: fTok });
+  render(qtFloat);
+  ok(qtFloat._root.props.backgroundColor === "#00000000", "Floating QuickTile root is strictly transparent");
+  ok(collect(qtFloat._root, "Scroll").length === 0, "Floating QuickTile has zero Scroll wrapper");
+  ok(!collect(qtFloat._root, "Button").some((b) => b.props.accessibilityText === "关闭"),
+     "Floating QuickTile removes redundant X close button");
+  ok(computeQuickTileCompactHeightVp() <= QUICK_TILE_COMPACT_BUDGET_VP && QUICK_TILE_COMPACT_BUDGET_VP <= 398,
+     `Floating QuickTile height ${computeQuickTileCompactHeightVp()} <= 398 vp`);
+  const pillar = collect(qtFloat._root, "Stack")[0];
+  ok(pillar && pillar.props.width === QUICK_TILE_COMPACT_LAYOUT.pillarWidthVp &&
+     pillar.props.height === QUICK_TILE_COMPACT_LAYOUT.pillarHeightVp &&
+     pillar.props.borderRadius === QUICK_TILE_COMPACT_LAYOUT.pillarRadiusVp &&
+     pillar.props.border && pillar.props.border.radius === QUICK_TILE_COMPACT_LAYOUT.pillarRadiusVp &&
+     pillar.props.clip === true,
+     "Floating QuickTile liquid pillar geometry, border radius & clip match polished spec");
+  const badgeBtn = collect(qtFloat._root, "Button")[0];
+  ok(badgeBtn &&
+     badgeBtn.props.width === QUICK_TILE_COMPACT_LAYOUT.badgeSizeVp &&
+     badgeBtn.props.height === QUICK_TILE_COMPACT_LAYOUT.badgeSizeVp &&
+     badgeBtn.props.borderRadius === QUICK_TILE_COMPACT_LAYOUT.badgeRadiusVp &&
+     badgeBtn.props.border && badgeBtn.props.border.radius === QUICK_TILE_COMPACT_LAYOUT.badgeRadiusVp &&
+     badgeBtn.props.clip === true,
+     "Floating QuickTile top flashlight badge is true circle with explicit border.radius (zero square frame)");
+  const fills = collect(pillar, "Column").filter((c) => Boolean(c.props.linearGradient));
+  ok(fills.length === 1 && fills[0].props.linearGradient.colors[0][0] === "#FFFDF7" &&
+     fills[0].props.linearGradient.colors[2][0] === "#FFE08A",
+     "Floating QuickTile pillar uses warm-white to soft warm-gold gradient");
+  {
+    const realNow = Date.now;
+    let cancelStopped = false;
+    Date.now = () => 1700000000000;
+    try {
+      pillar.props.onTouch({ type: 0, touches: [{ y: 160 }] });
+      const committedAfterDown = qtFloat.getVisualLevel();
+      ok(qtFloat.isPillarDragging() === true, "Pillar TouchType.Down enters dragging state");
+      pillar.props.onTouch({ type: 2, touches: [{ y: 40 }] });
+      ok(qtFloat.isPillarDragging() === true && qtFloat.getVisualLevel() > committedAfterDown,
+         "Pillar TouchType.Move updates visual level before throttle commit");
+      pillar.props.onTouch({ type: 3, touches: [], stopPropagation: () => { cancelStopped = true; } });
+      ok(cancelStopped === true, "Empty-touches TouchType.Cancel calls stopPropagation");
+      ok(qtFloat.isPillarDragging() === false, "Empty-touches TouchType.Cancel clears pillarDragging");
+      ok(qtFloat.getVisualLevel() === committedAfterDown,
+         `Empty-touches TouchType.Cancel snaps visualLevel (${qtFloat.getVisualLevel()}) back to committed (${committedAfterDown})`);
+    } finally {
+      Date.now = realNow;
+    }
+  }
+  qtFloat.aboutToBeDeleted();
+  safe.unregisterHostSession(fTok);
+  qtExt.onDestroy();
+}
 nativeState.torchDualCctVerified = true;
 
 /* 2c. P1-1 battery health UI parity & zero-fabrication (never show 100%/0% when offline or unreadable) */
@@ -688,7 +890,7 @@ ppsToggle.props.onChange(false); // real flip
 ok(calls.setBattery === batBefore + 1, "Toggle onChange flip writes once");
 
 const sliders = collect(idx._root, "Slider");
-ok(sliders.length === 8, `Index has 8 native Sliders (got ${sliders.length})`);
+ok(sliders.length === 10, `Index has 10 native Sliders (incl. DC trigger + ultra-dark floor, got ${sliders.length})`);
 const limitSlider = sliders[0]; // chargeLimit === 85
 const sBefore = calls.setBattery;
 limitSlider.props.onChange(90, 0); // Begin
@@ -698,7 +900,95 @@ limitSlider.props.onChange(85, 2); // End back at original committed value
 ok(calls.setBattery === sBefore, "Slider End at committed value causes 0 writes");
 limitSlider.props.onChange(90, 2); // End at new value
 ok(calls.setBattery === sBefore + 1, "Slider End at new value commits once");
+/* b000030 T4: display_color switches/4-way color mode/whitepoint/GIR/sliders + dc_backlight/dbi_raw preservation */
+const dispBefore = calls.setDisplayColor;
+sliders[9].props.onChange(45, 2);
+ok(calls.setDisplayColor === dispBefore + 1 && nativeState.dispNonblankBlFloorHw === 45 &&
+   nativeState.dispDcBacklight === 2048 && nativeState.dispDbiRaw === 36,
+   "display_color ultra-dark floor slider writes mi_disp_policy.conf and preserves dc_backlight/dbi_raw");
+
+/* Last 5 toggles in Index belong to Section 7 display_color:
+ * [multi_screen_same_color, truetone_enable, dc_enable, dbi_enable, paper_matte_ebook] */
+const dispToggles = toggles.slice(-5);
+ok(dispToggles.length === 5, "display_color exposes all 5 native Toggle controls");
+dispToggles[0].props.onChange(false);
+ok(nativeState.dispMultiScreenSameColor === false && nativeState.dispDcBacklight === 2048 && nativeState.dispDbiRaw === 36,
+   "multi_screen_same_color toggle updates dispMultiScreenSameColor and preserves dc_backlight/dbi_raw");
+dispToggles[1].props.onChange(true);
+ok(nativeState.dispTruetoneEnable === true && nativeState.dispDcBacklight === 2048 && nativeState.dispDbiRaw === 36,
+   "truetone_enable toggle updates dispTruetoneEnable and preserves dc_backlight/dbi_raw");
+dispToggles[2].props.onChange(true);
+ok(nativeState.dispDcEnable === true && nativeState.dispDcBacklight === 2048 && nativeState.dispDbiRaw === 36,
+   "dc_enable toggle updates dispDcEnable and preserves dc_backlight/dbi_raw");
+dispToggles[3].props.onChange(false);
+ok(nativeState.dispDbiEnable === false && nativeState.dispDcBacklight === 2048 && nativeState.dispDbiRaw === 36,
+   "dbi_enable toggle updates dispDbiEnable and preserves dc_backlight/dbi_raw");
+dispToggles[4].props.onChange(true);
+ok(nativeState.dispPaperMatteEbook === true && nativeState.dispDcBacklight === 2048 && nativeState.dispDbiRaw === 36,
+   "paper_matte_ebook toggle updates dispPaperMatteEbook and preserves dc_backlight/dbi_raw");
+
+const allBtns = collect(idx._root, "Button");
+const findBtnByText = (label) => allBtns.find((b) => collect(b, "Text").some((t) => String(t.arg ?? "") === label));
+const d75Btn = findBtnByText("清透冷白 (D75)");
+const girOnBtn = findBtnByText("始终开启");
+const vividBtn = findBtnByText("生动");
+const proBtn = findBtnByText("专业原色");
+ok(Boolean(d75Btn) && Boolean(girOnBtn) && Boolean(vividBtn) && Boolean(proBtn), "display_color renders color mode, whitepoint and GIR segmented controls");
+/* When multi_screen_same_color is OFF, whitepoint button MUST be disabled (0 writes) */
+const beforeDisabledWp = calls.setDisplayColor;
+d75Btn.props.onClick();
+ok(calls.setDisplayColor === beforeDisabledWp && nativeState.dispCie2015D75 === false,
+   "b000030 T4: whitepoint segment button is disabled when multi_screen_same_color is OFF");
+/* Re-enable multi_screen_same_color, switch to vivid preset -> D75 MUST stay blocked under Vivid (P1-1) */
+dispToggles[0].props.onChange(true);
+ok(nativeState.dispMultiScreenSameColor === true && nativeState.dispColorModePreset === 0,
+   "multi_screen_same_color re-enabled and restores preset=0");
+vividBtn.props.onClick();
+ok(nativeState.dispColorModePreset === 1, "4-way color mode preset updates dispColorModePreset=1");
+const beforeVividWp = calls.setDisplayColor;
+d75Btn.props.onClick();
+ok(calls.setDisplayColor === beforeVividWp && nativeState.dispCie2015D75 === false,
+   "b000030 T4 P1-1: whitepoint segment button is blocked under Vivid preset (preset=1)");
+/* Switch back to 专业原色 (preset=0), then switch to cool white D75 */
+proBtn.props.onClick();
+ok(nativeState.dispColorModePreset === 0 && nativeState.dispMultiScreenSameColor === true,
+   "4-way color mode preset restores 专业原色 (preset=0)");
+d75Btn.props.onClick();
+ok(nativeState.dispCie2015D75 === true && nativeState.dispDcBacklight === 2048 && nativeState.dispDbiRaw === 36,
+   "Multi-panel cool white segment button updates dispCie2015D75 and preserves dc_backlight/dbi_raw");
+girOnBtn.props.onClick();
+ok(nativeState.dispGirPolicy === 1 && nativeState.dispDcBacklight === 2048 && nativeState.dispDbiRaw === 36,
+   "GIR segment button updates dispGirPolicy and preserves dc_backlight/dbi_raw");
+ok(calls.setDisplayColor === dispBefore + 11,
+   `All display_color controls committed cleanly (got delta=${calls.setDisplayColor - dispBefore})`);
+
+const dispTexts = collect(idx._root, "Text").map((t) => String(t.arg ?? ""));
+ok(!dispTexts.includes("原生直连") && dispTexts.includes("多屏同色白点风格") &&
+   dispTexts.includes("小米屏幕多屏同色") && dispTexts.includes("系统色彩调节与色温") &&
+   !dispTexts.some((t) => t.includes("系统显示服务就绪后自动生效")),
+   "b000030 T4: Index preserves 小米屏幕多屏同色, removes disclaimer, adds system color nav");
+ok(dispTexts.includes("当前电量") && dispTexts.includes("电池健康度") && !dispTexts.some((t) => t.includes("0.0 dB") || t.includes("(#")),
+   "Battery uses 2x2 metric capsules and audio removes 0.0 dB / (#0)");
 idx.aboutToBeDeleted();
+
+/* 3b. All 6 newly decoupled UIExtensionAbilities route directly to their section/page */
+for (const [ExtCls, expPage, expSec] of [
+  [DisplayColorExt, "pages/Index", "display_color"],
+  [BatteryExt, "pages/Index", "battery"],
+  [AudioHapticsExt, "pages/Index", "audio_haptics"],
+  [PrivacyPurifyExt, "pages/Index", "privacy_purify"],
+  [AndroidCompatExt, "pages/AnCoPlanBPage", "android_compat"],
+  [SystemToolsExt, "pages/Index", "system_tools"],
+]) {
+  const eInst = new ExtCls();
+  const lPages = [];
+  const eSess = { loadContent: (p) => lPages.push(p), setWindowBackgroundColor() {}, sendData() {} };
+  eInst.onSessionCreate({}, eSess);
+  ok(lPages[0] === expPage && sec.getActiveSection() === expSec && sec.getEntryRootSection() === expSec,
+     `Decoupled ${ExtCls.name} routes to ${expPage}/${expSec}`);
+  eInst.onSessionDestroy(eSess);
+  eInst.onDestroy();
+}
 
 /* 4. Radio counts */
 const fb = new FeedbackLogPage(undefined, {});
@@ -773,9 +1063,20 @@ ok(ancoToggles[0].createCount > ancoOrigCount, "AnCoPlanBPage failed Toggle re-i
 ok(Boolean(ancoToggles[0].arg.isOn) === ancoOrigOn, "AnCoPlanBPage failed Toggle keeps original isOn");
 ok(!String(anco.__noticeMsg.get() || "").includes("Fail-Closed"), "AnCoPlanBPage failed Toggle notice sanitized");
 globalThis.__mockNative.ancoControlAsync = origAnCoCtl;
+/* 8c. b000029 T5: When fusion NAPI is unavailable, container Toggle MUST be disabled with clear reason */
+const savedFusion = globalThis.__mockFusion;
+globalThis.__mockFusion = {};
+const ancoNoFusion = new AnCoPlanBPage(undefined, {});
+render(ancoNoFusion);
+const nfToggles = collect(ancoNoFusion._root, "Toggle");
+ok(nfToggles[0].props.enabled === false, "b000029 T5: AnCoPlanBPage Toggle disabled when fusion service unavailable");
+const nfTexts = collect(ancoNoFusion._root, "Text").map((t) => String(t.arg ?? ""));
+ok(nfTexts.some((t) => t.includes("系统融合服务未就绪")), "b000029 T5: AnCoPlanBPage explains disabled reason");
+ancoNoFusion.aboutToBeDeleted();
+globalThis.__mockFusion = savedFusion;
 anco.aboutToBeDeleted();
 
-/* 9. SettingsMenuExtAbility calls setWindowBackgroundColor strictly AFTER loadContent (fixes ret=6 uiContent is null) */
+  /* 9. SettingsMenuExtAbility calls setWindowBackgroundColor strictly AFTER loadContent (fixes ret=6 uiContent is null) */
 for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   const order = [];
   const sm = new SettingsMenuExt();
@@ -791,6 +1092,33 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   ok(lcIdx >= 0 && bgIdx > lcIdx, `SettingsMenuExtAbility mode=${mode} sets bg AFTER loadContent (${JSON.stringify(order)})`);
   ok(order[bgIdx][1] === expHex, `SettingsMenuExtAbility mode=${mode} bg=${order[bgIdx][1]} === ${expHex}`);
   sm.onDestroy();
+}
+{
+  const order = [];
+  const smQ = new SettingsMenuExt();
+  smQ.context = { config: { colorMode: 1 } };
+  const sess = {
+    loadContent: (p) => order.push(["loadContent", p]),
+    setWindowBackgroundColor: (c) => order.push(["setBg", c]),
+    getUIExtensionWindowProxy: () => ({
+      setWindowBackgroundColor: (c) => order.push(["setProxyBg", c])
+    }),
+    sendData: () => {}
+  };
+  smQ.onSessionCreate({ parameters: { page: "pages/QuickTile" } }, sess);
+  const lcIdx = order.findIndex((e) => e[0] === "loadContent");
+  const bgIdx = order.findIndex((e) => e[0] === "setBg");
+  const wpIdx = order.findIndex((e) => e[0] === "setProxyBg");
+  ok(lcIdx >= 0 && bgIdx > lcIdx && order[bgIdx][1] === "#00000000",
+     "SettingsMenuExtAbility uses transparent session bg AFTER loadContent for pages/QuickTile");
+  ok(wpIdx > lcIdx && order[wpIdx][1] === "#00000000",
+     `SettingsMenuExtAbility sets winProxy #00000000 AFTER loadContent for pages/QuickTile (${JSON.stringify(order)})`);
+  order.length = 0;
+  smQ.onConfigurationUpdate({ colorMode: 0 });
+  ok(order.some((e) => e[0] === "setBg" && e[1] === "#00000000") &&
+     order.some((e) => e[0] === "setProxyBg" && e[1] === "#00000000"),
+     `SettingsMenuExtAbility reapplies session + winProxy #00000000 on config update (${JSON.stringify(order)})`);
+  smQ.onDestroy();
 }
 
 /* 9b. EntryAbility reapplies window theme inside loadContent callback */
@@ -876,7 +1204,7 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   const allTexts = collect(idxF._root, "Text").map((t) => String(t.arg ?? ""));
   ok(!allTexts.some((t) => t.includes("undefined")), "Index guards out-of-range spatial_dapDax3Profile");
   const idxSliders = collect(idxF._root, "Slider");
-  ok(idxSliders.length === 8 && idxSliders.every((s) => s.props.trackThickness === 20), "All 8 Index InSet sliders use trackThickness 20");
+  ok(idxSliders.length === 10 && idxSliders.every((s) => s.props.trackThickness === 5), "All 10 Index OutSet sliders use sleek trackThickness 5");
   const idxToggles = collect(idxF._root, "Toggle");
   const origSetBat = globalThis.__mockNative.setBattery;
   globalThis.__mockNative.setBattery = () => false;
@@ -898,20 +1226,25 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   nativeState.spatial_dapDax3Profile = 2;
   idxF.aboutToBeDeleted();
 
-  /* QuickTile CCT trackThickness === 20 + failure snapback + sanitization */
+  /* QuickTile CCT trackThickness === 20 + liquid pillar failure snapback + friendly error sanitization */
   nativeState.torchDualCctVerified = true;
   nativeState.torchLevel = 64;
   const qtF = new QuickTile(undefined, {});
   render(qtF);
   const qtSliders = collect(qtF._root, "Slider");
-  ok(qtSliders.length === 2 && qtSliders[1].props.trackThickness === 20, "QuickTile CCT InSet slider uses trackThickness 20");
+  ok(qtSliders.length === 1 && qtSliders[0].props.trackThickness === 20, "QuickTile CCT InSet slider uses trackThickness 20");
   const origSetTorch = globalThis.__mockNative.setTorch;
-  globalThis.__mockNative.setTorch = () => JSON.stringify({ ok: false, code: -16, error: "相机占用 (Fail-Closed)" });
-  const qscBefore = qtSliders[0].createCount;
-  qtSliders[0].props.onChange(128);
+  globalThis.__mockNative.setTorch = () => JSON.stringify({ ok: false, code: -13, error: "获取补光灯互斥锁失败 (step=flock rc=-13)" });
+  const vibBefore = qtF.getHapticTickCount();
+  let stopped = false;
+  collect(qtF._root, "Stack")[0].props.onTouch({ type: 0, touches: [{ y: 40 }], stopPropagation: () => { stopped = true; } });
   qtF.updateDirtyElements();
-  ok(qtSliders[0].createCount > qscBefore && qtSliders[0].arg.value === 64, "QuickTile failed Slider snaps back to 64");
-  ok(!String(qtF.__statusNote.get() || "").includes("Fail-Closed"), "QuickTile status sanitized");
+  ok(stopped === true, "QuickTile liquid pillar stops touch propagation");
+  ok(qtF.getVisualLevel() === 64, "QuickTile failed pillar touch snaps back to 64");
+  ok(qtF.getHapticTickCount() === vibBefore, "QuickTile failed pillar touch emits zero haptic jitter");
+  const stNote = String(qtF.__statusNote.get() || "");
+  ok(!stNote.includes("step=") && !stNote.includes("rc=") && !stNote.includes("Fail-Closed"),
+     `QuickTile status sanitized: ${stNote}`);
   globalThis.__mockNative.setTorch = origSetTorch;
   qtF.aboutToBeDeleted();
 }
@@ -930,7 +1263,7 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   ok(!s4.includes("pending_bms_sync") && !s4.includes("ctrl-agent") && !s4.includes("Shell") &&
      !s4.includes(mid1) && !s4.includes(mid2), `sanitize misc tokens & middots: ${s4}`);
   const s5 = kit.sanitizeUserMessage("停服接口返回成功但容器仍处于运行态 (running=true 未收敛)，已按 Fail-Closed 中止", "fb");
-  ok(s5.includes("running=true 未收敛") && !s5.includes("Fail-Closed"), `sanitize preserves running=true 未收敛: ${s5}`);
+  ok(s5.includes("运行状态 未收敛") && !s5.includes("running=true") && !s5.includes("Fail-Closed"), `sanitize scrubs running=true & Fail-Closed: ${s5}`);
   ok(kit.sanitizeUserMessage(" (Fail-Closed) ", "默认回退") === "默认回退", "sanitize falls back when stripped empty");
   const s6 = kit.sanitizeUserMessage("按需控制代理套接字不存在，请确认服务已就绪 (ENOENT)", "fb");
   ok(!s6.includes("套接字") && !s6.includes("ENOENT") && !s6.includes("按需控制代理") && s6.includes("系统设置服务连接"),
@@ -958,6 +1291,9 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
      `sanitize log/install proxies: ${s14}`);
   ok(kit.sanitizeUserMessage(" EROFS ", "只读镜像") === "只读镜像", "sanitize bare EROFS falls back");
   ok(kit.sanitizeUserMessage("/data/x/img.erofs", "只读镜像") === "/data/x/img.erofs", "sanitize preserves .erofs path");
+  const s15 = kit.sanitizeUserMessage("准备屏障核验失败: getEnvState 返回非已知就绪态 (30)，已按安全策略中止", "fb");
+  ok(!s15.includes("getEnvState") && !s15.includes("(30)") && s15.includes("安卓运行环境尚未准备就绪"),
+     `sanitize V2 02:02 getEnvState(30): ${s15}`);
 
   /* PowerDialog.ts:235 (ok) & 239 (error) */
   const origExecPwr = globalThis.__mockNative.execPowerAction;
@@ -1157,7 +1493,7 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   const settingsExt = new SettingsMenuExt();
   settingsExt.onSessionCreate({ parameters: { section: "hub" } }, settingsSess);
 
-  /* 13a. QuickControlTileExtAbility (no LocalStorage) closes own session, never pops Settings */
+  /* 13a. QuickControlTileExtAbility (no LocalStorage) sends hideSubPage, never calls terminateSelf or pops Settings */
   let qTerm = 0, qCtxTerm = 0;
   const qPops = [];
   const qExt = new QuickControlTileExt();
@@ -1172,9 +1508,9 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
      "QuickControlTileExtAbility does not clobber Settings hostEmbedded/activeExtSession");
   const qtStandalone = new QuickTile(undefined, {});
   render(qtStandalone);
-  findCloseBtn(qtStandalone, true).props.onClick();
-  ok(qTerm === 1 && qPops.length === 0 && settingsPops.length === 0,
-     `QuickTile closes via own session.terminateSelf without popping Settings (qTerm=${qTerm}, sPops=${settingsPops.length})`);
+  qtStandalone._root.props.onClick();
+  ok(qTerm === 0 && qCtxTerm === 0 && qPops.length === 1 && qPops[0].method === "hideSubPage" && settingsPops.length === 0,
+     `QuickTile closes via SubPageLayout hideSubPage without terminateSelf or popping Settings (qTerm=${qTerm}, qPops=${JSON.stringify(qPops)}, sPops=${settingsPops.length})`);
   qtStandalone.aboutToBeDeleted();
   qExt.onSessionDestroy(qSess);
 
@@ -1201,7 +1537,7 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   q2Ext.onSessionCreate({}, q2Sess);
   const qt2 = new QuickTile(undefined, {});
   render(qt2);
-  findCloseBtn(qt2, true).props.onClick();
+  qt2._root.props.onClick();
   await new Promise((r) => setTimeout(r, 15));
   ok(q2CtxTerm === 1 && settingsPops.length === 0, "Rejected session.terminateSelf falls back to own context.terminateSelf");
   qt2.aboutToBeDeleted();
@@ -1214,8 +1550,8 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   const pdTile = new PowerDialog(undefined, {});
   render(pdTile);
   findCloseBtn(pdTile, false).props.onClick();
-  ok(q3Pops.length === 1 && q3Pops[0].action === "pop" && settingsPops.length === 0,
-     "tileMode=power sendData-only panel pops own session, not Settings");
+  ok(q3Pops.length === 1 && q3Pops[0].method === "hideSubPage" && settingsPops.length === 0,
+     "QuickControlTileExtAbility sendData-only panel sends hideSubPage, not Settings pop");
   pdTile.aboutToBeDeleted();
   q3Ext.onDestroy();
 
@@ -1240,7 +1576,7 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
     setWindowBackgroundColor() {},
     sendData: (d) => sConcPops.push(d)
   };
-  sConcExt.onSessionCreate({ action: "org.uniohos.device.services.OPEN_POWER_MENU" }, sConcSess);
+  sConcExt.onSessionCreate({ action: "org.paeoniaos.device.services.OPEN_POWER_MENU" }, sConcSess);
   const pdFromPanel = new PowerDialog(undefined, {}, capturedPanelLs);
   const pdFromSettings = new PowerDialog(undefined, {}, capturedSettingsLs);
   render(pdFromPanel);
@@ -1268,12 +1604,12 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
     getHostContext: () => ({ abilityInfo: { name: "EntryAbility" }, terminateSelf: () => { entryTerm++; return Promise.resolve(); } })
   });
   render(qtEntry);
-  findCloseBtn(qtEntry, true).props.onClick();
+  qtEntry._root.props.onClick();
   ok(entryTerm === 1 && taPops.length === 0 && settingsPops.length === 0,
      "EntryAbility-hosted QuickTile calls entryCtx.terminateSelf, never pops TouchAssist/Settings");
   globalThis.__routerLen = 2;
   const rbBefore = globalThis.__rb;
-  findCloseBtn(qtEntry, true).props.onClick();
+  qtEntry._root.props.onClick();
   ok(globalThis.__rb === rbBefore + 1 && entryTerm === 1, "routerLen > 1 calls router.back()");
   globalThis.__routerLen = 1;
   qtEntry.aboutToBeDeleted();
@@ -1288,7 +1624,7 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
     getHostContext: () => ({ abilityInfo: { name: "EntryAbility" }, terminateSelf: () => { eStolenTerm++; return Promise.resolve(); } })
   });
   render(qtEntryRace);
-  findCloseBtn(qtEntryRace, true).props.onClick();
+  qtEntryRace._root.props.onClick();
   ok(eStolenTerm === 1 && qStolenTerm === 0 && taPops.length === 0 && settingsPops.length === 0,
      "EntryAbility with mismatched pending token terminates itself, never QuickControlTileExtAbility");
   qtEntryRace.aboutToBeDeleted();
@@ -1305,7 +1641,7 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
     getHostContext: () => ({ abilityInfo: { name: "EntryAbility" }, terminateSelf: () => { eDeadTerm++; return Promise.resolve(); } })
   });
   render(qtEntryDead);
-  findCloseBtn(qtEntryDead, true).props.onClick();
+  qtEntryDead._root.props.onClick();
   ok(eDeadTerm === 1 && taPops.length === 0 && settingsPops.length === 0,
      "EntryAbility still terminates after stolen QuickControlTileExtAbility token is destroyed");
   qtEntryDead.aboutToBeDeleted();
@@ -1314,7 +1650,7 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   const sDeadExt = new SettingsMenuExt();
   const sDeadPops = [];
   const sDeadSess = { loadContent() {}, setWindowBackgroundColor() {}, sendData: (d) => sDeadPops.push(d) };
-  sDeadExt.onSessionCreate({ action: "org.uniohos.device.services.OPEN_POWER_MENU" }, sDeadSess);
+  sDeadExt.onSessionCreate({ action: "org.paeoniaos.device.services.OPEN_POWER_MENU" }, sDeadSess);
   let pLiveTerm = 0;
   const pLiveCtx = { extensionAbilityInfo: { name: "PowerDialogExtAbility" }, terminateSelf: () => Promise.resolve() };
   const pLiveExt = new PowerDialogExt();
@@ -1346,7 +1682,7 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   qtSame2.getUIContext = () => ({ getHostContext: () => sameCtx });
   sameExt.onSessionDestroy(sameQ1Sess);
   render(qtSame1);
-  findCloseBtn(qtSame1, true).props.onClick();
+  qtSame1._root.props.onClick();
   ok(sameQ2Term === 0 && sameCtxTerm === 0,
      "Destroyed same-ability token Q1 fails closed without killing live sibling Q2 or hostCtx");
   qtSame1.aboutToBeDeleted();
@@ -1372,7 +1708,7 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   qtFresh.boundHostSessionToken = wrongTok;
   qtFresh.getUIContext = () => ({ getHostContext: () => shCtx, getSharedLocalStorage: () => shLs1 });
   render(qtFresh);
-  findCloseBtn(qtFresh, true).props.onClick();
+  qtFresh._root.props.onClick();
   ok(shQ1Term === 1 && shQ2Term === 0,
      "Fresh getSharedLocalStorage token overrides mismatched boundToken and closes Q1 only");
   /* Ambiguous 2 active sessions on same hostCtx with NO distinguishing token fails closed */
@@ -1397,17 +1733,17 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
 
   /* 13j. Late async reject after destroy must NOT kill sharedCtx; sibling active session prevents ctx.terminateSelf */
   let lateCtxTerm = 0;
-  const lateCtx = { extensionAbilityInfo: { name: "QuickControlTileExtAbility" }, terminateSelf: () => { lateCtxTerm++; return Promise.resolve(); } };
-  const lateExt = new QuickControlTileExt();
+  const lateCtx = { extensionAbilityInfo: { name: "PowerDialogExtAbility" }, terminateSelf: () => { lateCtxTerm++; return Promise.resolve(); } };
+  const lateExt = new PowerDialogExt();
   lateExt.context = lateCtx;
   let rejectLate = null;
   const lateQ1Pops = [];
   const lateQ1 = { loadContent() {}, terminateSelf: () => new Promise((_res, rej) => { rejectLate = rej; }), sendData: (d) => lateQ1Pops.push(d) };
   const lateQ2 = { loadContent() {}, terminateSelf: () => Promise.resolve() };
   lateExt.onSessionCreate({}, lateQ1);
-  const qtLate1 = new QuickTile(undefined, {});
+  const qtLate1 = new PowerDialog(undefined, {});
   render(qtLate1);
-  findCloseBtn(qtLate1, true).props.onClick();
+  findCloseBtn(qtLate1, false).props.onClick();
   lateExt.onSessionDestroy(lateQ1);
   lateExt.onSessionCreate({}, lateQ2);
   rejectLate(new Error("late deny"));
@@ -1418,22 +1754,118 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   lateExt.onDestroy();
 
   let sibCtxTerm = 0;
-  const sibCtx = { extensionAbilityInfo: { name: "QuickControlTileExtAbility" }, terminateSelf: () => { sibCtxTerm++; return Promise.resolve(); } };
-  const sibExt = new QuickControlTileExt();
+  const sibCtx = { extensionAbilityInfo: { name: "PowerDialogExtAbility" }, terminateSelf: () => { sibCtxTerm++; return Promise.resolve(); } };
+  const sibExt = new PowerDialogExt();
   sibExt.context = sibCtx;
   const sibQ1Pops = [];
   const sibQ1 = { loadContent() {}, terminateSelf: () => Promise.reject(new Error("deny")), sendData: (d) => sibQ1Pops.push(d) };
   const sibQ2 = { loadContent() {}, terminateSelf: () => Promise.resolve() };
   sibExt.onSessionCreate({}, sibQ1);
-  const qtSib1 = new QuickTile(undefined, {});
+  const qtSib1 = new PowerDialog(undefined, {});
   sibExt.onSessionCreate({}, sibQ2);
   render(qtSib1);
-  findCloseBtn(qtSib1, true).props.onClick();
+  findCloseBtn(qtSib1, false).props.onClick();
   await new Promise((r) => setTimeout(r, 15));
   ok(sibCtxTerm === 0 && sibQ1Pops.length === 1 && sibQ1Pops[0].action === "pop",
      "Active sibling session prevents shared ctx.terminateSelf on reject and falls back to own sendData pop");
   qtSib1.aboutToBeDeleted();
   sibExt.onDestroy();
+
+  /* 13n. Cross-module SubPageLayout contract: compact height <= 304 vp, no Scroll/scrim/48-16 safeArea, hideSubPage & fallback */
+  globalThis.LocalStorage = TestLocalStorage;
+  safe.updateSafeArea(48, 16, 4, 4);
+  const prevDualCct = nativeState.torchDualCctVerified;
+  nativeState.torchDualCctVerified = false;
+  let fLs = null, fTerm = 0, fCtxTerm = 0;
+  const fSent = [];
+  const fExt = new QuickControlTileExt();
+  fExt.context = { config: { colorMode: 1 }, terminateSelf: () => { fCtxTerm++; return Promise.resolve(); } };
+  const fSess = {
+    loadContent: (_p, ls) => { fLs = ls; },
+    sendData: (d) => fSent.push(d),
+    terminateSelf: () => { fTerm++; return Promise.resolve(); }
+  };
+  fExt.onSessionCreate({}, fSess);
+  ok(fLs && fLs.get(safe.HOST_FLOATING_TILE_KEY) === "1", "QuickControlTileExtAbility tags floating QuickTile LocalStorage");
+  const qtFloat = new QuickTile(undefined, {}, fLs);
+  ok(qtFloat.isFloatingTileMode() === true, "QuickTile detects floating SubPageLayout mode");
+  ok(qtFloat.__safeTopVp.get() === 0 && qtFloat.__safeBottomVp.get() === 0 &&
+     qtFloat.__safeLeftVp.get() === 0 && qtFloat.__safeRightVp.get() === 0,
+     "QuickTile floating mode zeroes safe-area (ignores default 48/16)");
+  safe.updateSafeArea(60, 28, 8, 8);
+  ok(qtFloat.__safeTopVp.get() === 0 && qtFloat.__safeBottomVp.get() === 0,
+     "QuickTile floating mode stays immune to global safe-area updates");
+  render(qtFloat);
+  ok(qtFloat._root.props.backgroundColor === "#00000000" && qtFloat._root.props.backdropBlur === undefined,
+     "QuickTile floating mode removes double overlayScrim and root backdropBlur(36)");
+  ok(collect(qtFloat._root, "Scroll").length === 0,
+     "QuickTile floating mode omits Scroll wrapper around vertical Slider");
+  const fPanel = qtFloat._root.children[0];
+  ok(fPanel && fPanel.tag === "Column" && fPanel.props.padding.top === 14 && fPanel.props.padding.bottom === 14,
+     "QuickTile floating panel uses balanced 14/14 top/bottom padding");
+  const fComputedTotal = computeQuickTileCompactHeightVp();
+  ok(fComputedTotal === 384 && fComputedTotal <= QUICK_TILE_COMPACT_BUDGET_VP && fComputedTotal <= 398,
+     `QuickTile floating computed height=${fComputedTotal} vp <= 398 vp SubPageLayout portrait budget`);
+  const fPillars = collect(qtFloat._root, "Stack");
+  ok(fPillars.length === 1 && fPillars[0].props.width === 112 && fPillars[0].props.height === 206 &&
+     fPillars[0].props.borderRadius === 34 && fPillars[0].props.border && fPillars[0].props.border.radius === 34,
+     "QuickTile floating vertical liquid light pillar matches polished 112x206 r=34 spec");
+  const fSliders = collect(qtFloat._root, "Slider");
+  ok(fSliders.length === 0,
+     "QuickTile floating unverified mode renders 0 ArkUI Sliders (pure liquid glass pillar)");
+  qtFloat._root.props.onClick();
+  ok(fSent.length === 1 && fSent[0].method === "hideSubPage" && fTerm === 0 && fCtxTerm === 0,
+     "QuickTile floating backdrop tap sends hideSubPage without terminateSelf");
+  qtFloat.aboutToBeDeleted();
+  fExt.onDestroy();
+
+  /* Floating mode with dualCctVerified === true stays Scroll-free and <= 398 vp */
+  nativeState.torchDualCctVerified = true;
+  let fCctLs = null;
+  const fCctExt = new QuickControlTileExt();
+  fCctExt.onSessionCreate({}, { loadContent: (_p, ls) => { fCctLs = ls; }, sendData() {} });
+  const qtFloatCct = new QuickTile(undefined, {}, fCctLs);
+  render(qtFloatCct);
+  const fCctSliders = collect(qtFloatCct._root, "Slider");
+  ok(collect(qtFloatCct._root, "Scroll").length === 0 && fCctSliders.length === 1 && fCctSliders[0].props.trackThickness === 20,
+     "QuickTile floating dual-CCT mode stays Scroll-free with side-by-side CCT trackThickness=20");
+  qtFloatCct.aboutToBeDeleted();
+  fCctExt.onDestroy();
+  nativeState.torchDualCctVerified = prevDualCct;
+
+  /* sendData throw on QuickControlTileExtAbility falls back to session.terminateSelf; PowerDialogExtAbility unaffected */
+  let fThrowTerm = 0, pKeepTerm = 0;
+  const pKeepSent = [];
+  const fThrowExt = new QuickControlTileExt();
+  let fThrowLs = null;
+  fThrowExt.onSessionCreate({}, {
+    loadContent: (_p, ls) => { fThrowLs = ls; },
+    sendData: () => { throw new Error("ipc_down"); },
+    terminateSelf: () => { fThrowTerm++; return Promise.resolve(); }
+  });
+  const qtThrow = new QuickTile(undefined, {}, fThrowLs);
+  render(qtThrow);
+  qtThrow._root.props.onClick();
+  ok(fThrowTerm === 1, "QuickControlTileExtAbility sendData throw falls back to session.terminateSelf");
+  qtThrow.aboutToBeDeleted();
+  fThrowExt.onDestroy();
+
+  const pKeepExt = new PowerDialogExt();
+  let pKeepLs = null;
+  pKeepExt.onSessionCreate({}, {
+    loadContent: (_p, ls) => { pKeepLs = ls; },
+    sendData: (d) => pKeepSent.push(d),
+    terminateSelf: () => { pKeepTerm++; return Promise.resolve(); }
+  });
+  const pdKeep = new PowerDialog(undefined, {}, pKeepLs);
+  render(pdKeep);
+  findCloseBtn(pdKeep, false).props.onClick();
+  ok(pKeepTerm === 1 && pKeepSent.length === 0,
+     "PowerDialogExtAbility close path keeps terminateSelf and never sends hideSubPage");
+  pdKeep.aboutToBeDeleted();
+  pKeepExt.onDestroy();
+  safe.updateSafeArea(48, 16, 0, 0);
+  delete globalThis.LocalStorage;
 
   /* 13k. loadContent throw cleans up dangling pending token on PowerDialogExt, QuickControlTileExt, SettingsMenuExt */
   const pThrowExt = new PowerDialogExt();
@@ -1442,7 +1874,7 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   qThrowExt.onSessionCreate({}, { loadContent() { throw new Error("boom"); } });
   const sThrowExt = new SettingsMenuExt();
   const sThrowSess = { loadContent() { throw new Error("boom"); }, setWindowBackgroundColor() {} };
-  sThrowExt.onSessionCreate({ action: "org.uniohos.device.services.OPEN_POWER_MENU" }, sThrowSess);
+  sThrowExt.onSessionCreate({ action: "org.paeoniaos.device.services.OPEN_POWER_MENU" }, sThrowSess);
   ok(safe.resolvePageHostSessionToken("pages/PowerDialog") === "", "loadContent throw leaves no pending PowerDialog token");
   ok(safe.resolvePageHostSessionToken("pages/QuickTile") === "", "loadContent throw leaves no pending QuickTile token");
   sThrowExt.onSessionDestroy(sThrowSess);
@@ -1453,7 +1885,7 @@ for (const [mode, expHex] of [[0, "#000000"], [1, "#F1F3F5"]]) {
   const s1Ext = new SettingsMenuExt();
   s1Ext.context = s1Ctx;
   const s1Sess = { loadContent() {}, setWindowBackgroundColor() {}, sendData: (d) => s1Pops.push(d) };
-  s1Ext.onSessionCreate({ action: "org.uniohos.device.services.OPEN_POWER_MENU" }, s1Sess);
+  s1Ext.onSessionCreate({ action: "org.paeoniaos.device.services.OPEN_POWER_MENU" }, s1Sess);
   const s2Ext = new TouchAssistExt();
   const s2Sess = { loadContent() {}, setWindowBackgroundColor() {}, sendData: (d) => s2Pops.push(d) };
   s2Ext.onSessionCreate({ abilityName: "SettingsUIExtAbility" }, s2Sess);
@@ -1596,7 +2028,7 @@ def test_r8r9_patcher_synthetic() -> int:
         "externalInfos": [
             {"bundleName": "com.huawei.hmos.callaiservice", "moduleName": "entry", "entryKey": ["accessibility_text_call"]},
             {"bundleName": "com.huawei.hmos.restores", "moduleName": "entry", "entryKey": ["application_restore_settings"]},
-            {"bundleName": "org.uniohos.device.services", "moduleName": "entry", "entryKey": ["car_rescue_assist_entry"]},
+            {"bundleName": "org.paeoniaos.device.services", "moduleName": "entry", "entryKey": ["car_rescue_assist_entry"]},
         ]
     }).encode("utf-8")
     ext1, er1 = mod.patch_external_info_json(ext_in, allow_idempotent=False)
@@ -1654,8 +2086,12 @@ def verify_artifacts(uods_hap: Path | None, settings_hap: Path | None) -> int:
             assert len(ext) == 54
             assert not any(it.get("bundleName") == "com.huawei.hmos.callaiservice" for it in ext)
             assert any(it.get("bundleName") == "com.huawei.hmos.restores" for it in ext)
-            uods = [it for it in ext if it.get("bundleName") == "org.uniohos.device.services"]
-            assert len(uods) == 1 and uods[0]["entryKey"] == ["car_rescue_assist_entry", "accessibility_text_call"]
+            uods = [it for it in ext if it.get("bundleName") == "org.paeoniaos.device.services"]
+            assert len(uods) == 1 and uods[0]["entryKey"] == ["accessibility_text_call", "forced_landscape", *mod.STAGE_B_ENTRY_KEYS]
+            assert not any("car_rescue_assist_entry" in (it.get("entryKey") or []) for it in ext)
+            pg = json.loads(zf.read(mod.PAGE_INFO_ENTRY).decode("utf-8"))["pageInfos"]
+            car = next(x for x in pg if x.get("entryKey") == "car_rescue_assist_entry")
+            assert car.get("isVisible") is False
             abc = zf.read("ets/modules.abc")
             assert abc[mod.CALLAI_STR_OFF : mod.CALLAI_STR_OFF + 31] == mod.CALLAI_STR_NEW
             assert abc[mod.REFRESH_UI_OFF : mod.REFRESH_UI_OFF + 2] == mod.REFRESH_UI_NEW

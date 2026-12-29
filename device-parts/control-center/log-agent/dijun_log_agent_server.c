@@ -34,12 +34,20 @@ void dijun_peer_policy_defaults(dijun_peer_policy_t *pol) {
     if (!pol) return;
     memset(pol, 0, sizeof(*pol));
     snprintf(pol->proc_root, sizeof(pol->proc_root), "/proc");
-    snprintf(pol->allowed_cmdline, sizeof(pol->allowed_cmdline), "org.uniohos.device.services");
+    snprintf(pol->allowed_cmdline, sizeof(pol->allowed_cmdline), "org.paeoniaos.device.services");
     pol->allow_root_uid = 1;
     pol->require_cmdline_for_root = 0;
     pol->allow_ohos_app_uid_range = 1;
     pol->has_explicit_uid = 0;
     pol->require_cmdline_for_explicit = 1;
+#if defined(__OHOS__) || defined(__ANDROID__)
+    pol->require_peersec = 1;
+    pol->require_peersec_for_root = 1;
+#else
+    struct stat sst;
+    pol->require_peersec = (stat("/sys/fs/selinux/enforce", &sst) == 0) ? 1 : 0;
+    pol->require_peersec_for_root = 0;
+#endif
 }
 
 void dijun_agent_cfg_defaults(dijun_agent_cfg_t *cfg) {
@@ -67,6 +75,102 @@ static int fetch_peer_cred(int client_fd, const dijun_peer_policy_t *pol,
     out->pid = uc.pid;
     out->uid = uc.uid;
     out->gid = uc.gid;
+    return 0;
+}
+
+static int fetch_peer_sec_log(int client_fd, const dijun_peer_policy_t *pol,
+                              char *sec_out, size_t sec_cap) {
+    if (!sec_out || sec_cap < 8U) return -EINVAL;
+    sec_out[0] = '\0';
+    if (pol && pol->peer_sec_fn) {
+        return pol->peer_sec_fn(client_fd, sec_out, sec_cap, pol->peer_sec_ctx);
+    }
+    socklen_t slen = (socklen_t)(sec_cap - 1U);
+    if (getsockopt(client_fd, SOL_SOCKET, SO_PEERSEC, sec_out, &slen) != 0) {
+        return errno ? -errno : -EACCES;
+    }
+    if (slen == 0U || slen >= (socklen_t)sec_cap) return -EACCES;
+    sec_out[slen] = '\0';
+    size_t real_len = (size_t)slen;
+    while (real_len > 0U && sec_out[real_len - 1U] == '\0') real_len--;
+    if (real_len == 0U) return -EACCES;
+    for (size_t i = 0U; i < real_len; ++i) {
+        unsigned char c = (unsigned char)sec_out[i];
+        if (c < 0x21U || c > 0x7EU) return -EACCES;
+    }
+    sec_out[real_len] = '\0';
+    return 0;
+}
+
+static int parse_mls_cat_token_log(const char **pp, char *prefix_out, unsigned long *num_out) {
+    const char *p = *pp;
+    if (*p != 'c' && *p != 'x') return 0;
+    char pfx = *p++;
+    if (!(*p >= '0' && *p <= '9')) return 0;
+    unsigned long v = 0UL;
+    int digits = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10UL + (unsigned long)(*p - '0');
+        digits++;
+        if (digits > 6) return 0;
+        p++;
+    }
+    *pp = p;
+    if (prefix_out) *prefix_out = pfx;
+    if (num_out) *num_out = v;
+    return 1;
+}
+
+/* Supports standard u:r: & OHOS 7.0 o:r: contexts and valid :c<num> / :x<num> MLS ranges */
+static int peersec_matches_exact_or_mls_log(const char *sec, const char *role_type_s0) {
+    if (!sec || !role_type_s0) return 0;
+    if (!((sec[0] == 'u' || sec[0] == 'o') && sec[1] == ':' && sec[2] == 'r' && sec[3] == ':')) {
+        return 0;
+    }
+    const char *rest = sec + 4;
+    size_t blen = strlen(role_type_s0);
+    size_t slen = strlen(rest);
+    if (slen < blen || memcmp(rest, role_type_s0, blen) != 0) return 0;
+    if (slen == blen) return 1;
+    if (rest[blen] != ':' || blen + 2U >= slen) return 0;
+
+    const char *p = rest + blen + 1U;
+    while (*p) {
+        char p1 = 0;
+        unsigned long n1 = 0UL;
+        if (!parse_mls_cat_token_log(&p, &p1, &n1)) return 0;
+        if (*p == '.') {
+            p++;
+            char p2 = 0;
+            unsigned long n2 = 0UL;
+            if (!parse_mls_cat_token_log(&p, &p2, &n2)) return 0;
+            if (p2 != p1 || n2 < n1) return 0;
+        }
+        if (*p == ',') {
+            p++;
+            if (*p == '\0') return 0;
+        } else if (*p != '\0') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int peersec_is_authorized_log(const char *sec, int is_root_peer) {
+    if (!sec || !sec[0]) return 0;
+    if (peersec_matches_exact_or_mls_log(sec, "system_basic_hap:s0") ||
+        peersec_matches_exact_or_mls_log(sec, "dijun_control_hap:s0")) {
+        return 1;
+    }
+    if (is_root_peer) {
+        if (peersec_matches_exact_or_mls_log(sec, "init:s0") ||
+            peersec_matches_exact_or_mls_log(sec, "su:s0") ||
+            peersec_matches_exact_or_mls_log(sec, "omnisu_root:s0") ||
+            peersec_matches_exact_or_mls_log(sec, "dijun_log_agent:s0") ||
+            peersec_matches_exact_or_mls_log(sec, "dijun_ctrl_agent:s0")) {
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -167,16 +271,30 @@ static int cmdline_matches_bundle(const char *a0, size_t a0_len, const char *bun
     }
     if (memcmp(a0, bundle, want_len) != 0) return 0;
     if (a0_len == want_len) return 1;
-    /* Least-privilege allowlist aligned with dijun_ctrl_agent (R3.2-A):
-     * allow exact "<bundle>:sys/commonUI[:<1..6 digits>]" and declared DijunControl extensions
-     * ("SettingsMenuExtAbility", "QuickControlTileExtAbility"); reject arbitrary suffixes. */
+    /* Least-privilege allowlist covering all declared org.paeoniaos.device.services
+     * UI and Settings extension processes (exact or ":<1..6 digits>" instance suffix). */
     if (a0[want_len] != ':' || a0_len == want_len + 1U) return 0;
     const char *sfx = a0 + want_len + 1U;
     size_t slen = a0_len - (want_len + 1U);
-    if (log_suffix_matches_exact_or_inst_digits(sfx, slen, "sys/commonUI") ||
-        log_suffix_matches_exact_or_inst_digits(sfx, slen, "SettingsMenuExtAbility") ||
-        log_suffix_matches_exact_or_inst_digits(sfx, slen, "QuickControlTileExtAbility")) {
-        return 1;
+    static const char *const kAllowedExtensions[] = {
+        "sys/commonUI",
+        "SettingsMenuExtAbility",
+        "SettingsUIExtAbility",
+        "SystemToolsExtAbility",
+        "QuickControlTileExtAbility",
+        "DisplayColorExtAbility",
+        "BatteryExtAbility",
+        "AudioHapticsExtAbility",
+        "PrivacyPurifyExtAbility",
+        "AndroidCompatExtAbility",
+        "PowerDialogExtAbility",
+        "GameBridgeExtAbility",
+        "TouchAssistExtAbility"
+    };
+    for (size_t i = 0U; i < sizeof(kAllowedExtensions) / sizeof(kAllowedExtensions[0]); ++i) {
+        if (log_suffix_matches_exact_or_inst_digits(sfx, slen, kAllowedExtensions[i])) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -295,7 +413,7 @@ int dijun_verify_peer_socket(int client_fd, const dijun_peer_policy_t *pol,
     }
 
     const char *proot = pol->proc_root[0] ? pol->proc_root : "/proc";
-    int prfd = open(proot, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int prfd = open(proot, O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (prfd < 0) {
         if (reason_out && reason_cap) snprintf(reason_out, reason_cap, "proc_root_unreadable");
         return -EACCES;
@@ -350,6 +468,22 @@ int dijun_verify_peer_socket(int client_fd, const dijun_peer_policy_t *pol,
         c2.pid != c1.pid || c2.uid != c1.uid || c2.gid != c1.gid) {
         if (reason_out && reason_cap) snprintf(reason_out, reason_cap, "peercred_changed");
         return -EACCES;
+    }
+
+    int is_root_peer = (c1.uid == 0U);
+    int enforce_sec = pol->require_peersec && (!is_root_peer || pol->require_peersec_for_root);
+    if (enforce_sec) {
+        char peer_sec[256];
+        if (fetch_peer_sec_log(client_fd, pol, peer_sec, sizeof(peer_sec)) != 0) {
+            if (reason_out && reason_cap) snprintf(reason_out, reason_cap, "so_peersec_failed");
+            return -EACCES;
+        }
+        if (!peersec_is_authorized_log(peer_sec, is_root_peer)) {
+            if (reason_out && reason_cap) {
+                snprintf(reason_out, reason_cap, "peersec_not_allowed");
+            }
+            return -EACCES;
+        }
     }
 
     if (out_cred) *out_cred = c1;
@@ -435,16 +569,17 @@ int dijun_agent_bind_unix_socket(const char *sock_path, mode_t mode) {
 
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
-    if (bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
-        int e = errno;
+    /* Atomic mode creation via scoped umask (zero chmod/fchmod TOCTOU) */
+    static pthread_mutex_t s_log_bind_umask_mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&s_log_bind_umask_mtx);
+    mode_t prev_um = umask((~mode) & 0777U);
+    int brc = bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+    int be = (brc != 0) ? errno : 0;
+    (void)umask(prev_um);
+    pthread_mutex_unlock(&s_log_bind_umask_mtx);
+    if (brc != 0) {
         close(fd);
-        return -e;
-    }
-    if (chmod(sock_path, mode & 0777U) != 0) {
-        int e = errno;
-        close(fd);
-        (void)unlink(sock_path);
-        return -e;
+        return -be;
     }
     if (listen(fd, 16) != 0) {
         int e = errno;
@@ -580,13 +715,14 @@ static void handle_client_fd(dijun_agent_server_t *srv, int cfd) {
     }
     case DIJUN_OP_ESTIMATE_SIZE: {
         dijun_log_tier_t tier = DIJUN_TIER_MINIMAL;
-        if (dijun_tier_from_str((const char *)req_buf, &tier) != 0) {
-            send_err_json(cfd, hdr.opcode, -EINVAL, "无效日志档位，仅支持 minimal/record/full");
+        dijun_log_cat_t cat = DIJUN_CAT_GENERAL;
+        if (dijun_parse_tier_and_category((const char *)req_buf, &tier, &cat) != 0) {
+            send_err_json(cfd, hdr.opcode, -EINVAL, "无效日志档位或问题分类，仅支持 minimal/record/full");
             break;
         }
         dijun_estimate_res_t er;
         pthread_mutex_lock(&srv->collect_mtx);
-        rc = dijun_collector_estimate(&srv->cfg.collector, tier, &er);
+        rc = dijun_collector_estimate_ex(&srv->cfg.collector, tier, cat, &er);
         pthread_mutex_unlock(&srv->collect_mtx);
         if (rc != 0) {
             send_err_json(cfd, hdr.opcode, rc, "预估日志体积失败");
@@ -600,8 +736,9 @@ static void handle_client_fd(dijun_agent_server_t *srv, int cfd) {
     }
     case DIJUN_OP_EXPORT_LOGS: {
         dijun_log_tier_t tier = DIJUN_TIER_MINIMAL;
-        if (dijun_tier_from_str((const char *)req_buf, &tier) != 0) {
-            send_err_json(cfd, hdr.opcode, -EINVAL, "无效日志档位，仅支持 minimal/record/full");
+        dijun_log_cat_t cat = DIJUN_CAT_GENERAL;
+        if (dijun_parse_tier_and_category((const char *)req_buf, &tier, &cat) != 0) {
+            send_err_json(cfd, hdr.opcode, -EINVAL, "无效日志档位或问题分类，仅支持 minimal/record/full");
             break;
         }
         dijun_export_res_t *xr = (dijun_export_res_t *)calloc(1U, sizeof(*xr));
@@ -610,7 +747,7 @@ static void handle_client_fd(dijun_agent_server_t *srv, int cfd) {
             break;
         }
         pthread_mutex_lock(&srv->collect_mtx);
-        rc = dijun_collector_export(&srv->cfg.collector, tier, xr);
+        rc = dijun_collector_export_ex(&srv->cfg.collector, tier, cat, xr);
         pthread_mutex_unlock(&srv->collect_mtx);
         if (rc != 0) {
             send_err_json(cfd, hdr.opcode, rc, xr->err_msg[0] ? xr->err_msg : "日志导出失败");
@@ -624,10 +761,15 @@ static void handle_client_fd(dijun_agent_server_t *srv, int cfd) {
         break;
     }
     case DIJUN_OP_START_RECORD: {
+        dijun_log_cat_t cat = DIJUN_CAT_GENERAL;
+        if (dijun_parse_record_category((const char *)req_buf, &cat) != 0) {
+            send_err_json(cfd, hdr.opcode, -EINVAL, "无效问题分类参数");
+            break;
+        }
         dijun_record_status_t rst;
         char emsg[200] = "";
         pthread_mutex_lock(&srv->collect_mtx);
-        rc = dijun_collector_start_record(&srv->cfg.collector, &rst, emsg, sizeof(emsg));
+        rc = dijun_collector_start_record_ex(&srv->cfg.collector, cat, &rst, emsg, sizeof(emsg));
         pthread_mutex_unlock(&srv->collect_mtx);
         if (rc != 0) {
             send_err_json(cfd, hdr.opcode, rc, emsg[0] ? emsg : "启动复现录制失败");
@@ -712,9 +854,74 @@ static void handle_client_fd(dijun_agent_server_t *srv, int cfd) {
     case DIJUN_OP_SET_TORCH:
     case DIJUN_OP_POWER_ACTION:
     case DIJUN_OP_GAME_BRIDGE_SYNC:
+    case DIJUN_OP_WAVE_H2_DISPLAY:
         send_err_json(cfd, hdr.opcode, -ENOTSUP,
-                      "只读日志代理拒绝执行设备控制/电源/游戏桥接操作 (Fail-Closed)");
+                      "只读日志代理拒绝执行设备控制/电源/显示/游戏桥接操作 (Fail-Closed)");
         break;
+    case DIJUN_OP_STAGE_PKG_BEGIN:
+    case DIJUN_OP_STAGE_PKG_FILE:
+    case DIJUN_OP_STAGE_PKG_CHUNK:
+    case DIJUN_OP_STAGE_PKG_COMMIT:
+    case DIJUN_OP_STAGE_PKG_ABORT:
+        send_err_json(cfd, hdr.opcode, -ENOTSUP,
+                      "只读日志代理拒绝执行安装包流式暂存操作 (Fail-Closed)");
+        break;
+    case DIJUN_OP_GET_5STAGE_STATE:
+    case DIJUN_OP_SET_5STAGE_SWITCH:
+    case DIJUN_OP_ROLLBACK_5STAGE:
+        send_err_json(cfd, hdr.opcode, -ENOTSUP,
+                      "只读日志代理拒绝执行五阶段开关控制与回退操作 (Fail-Closed)");
+        break;
+    case DIJUN_OP_HEALTH_SUMMARY: {
+        dijun_health_summary_t hs;
+        pthread_mutex_lock(&srv->collect_mtx);
+        rc = dijun_collector_health_summary(&srv->cfg.collector, &hs);
+        pthread_mutex_unlock(&srv->collect_mtx);
+        if (rc != 0) {
+            send_err_json(cfd, hdr.opcode, rc, "读取本机状态摘要失败");
+        } else if (dijun_health_summary_to_json(&hs, resp, 24576U) == 0) {
+            (void)dijun_ipc_send_frame(cfd, hdr.opcode, 0U, 0, resp, (uint32_t)strlen(resp));
+            handled_ok = 1;
+        } else {
+            send_err_json(cfd, hdr.opcode, -ENOSPC, "本机状态摘要序列化溢出");
+        }
+        break;
+    }
+    case DIJUN_OP_LIST_EXPORTS: {
+        dijun_export_list_t *el = (dijun_export_list_t *)calloc(1U, sizeof(*el));
+        if (!el) {
+            send_err_json(cfd, hdr.opcode, -ENOMEM, "导出列表缓冲分配失败");
+            break;
+        }
+        pthread_mutex_lock(&srv->collect_mtx);
+        rc = dijun_collector_list_exports(&srv->cfg.collector, el);
+        pthread_mutex_unlock(&srv->collect_mtx);
+        if (rc != 0) {
+            send_err_json(cfd, hdr.opcode, rc, "读取历史导出包列表失败");
+        } else if (dijun_export_list_to_json(el, resp, 24576U) == 0) {
+            (void)dijun_ipc_send_frame(cfd, hdr.opcode, 0U, 0, resp, (uint32_t)strlen(resp));
+            handled_ok = 1;
+        } else {
+            send_err_json(cfd, hdr.opcode, -ENOSPC, "历史导出包列表序列化溢出");
+        }
+        free(el);
+        break;
+    }
+    case DIJUN_OP_DELETE_EXPORT: {
+        dijun_delete_export_res_t dr;
+        pthread_mutex_lock(&srv->collect_mtx);
+        rc = dijun_collector_delete_export(&srv->cfg.collector, (const char *)req_buf, &dr);
+        pthread_mutex_unlock(&srv->collect_mtx);
+        if (rc != 0) {
+            send_err_json(cfd, hdr.opcode, rc, dr.err_msg[0] ? dr.err_msg : "删除历史日志包失败");
+        } else if (dijun_delete_export_to_json(&dr, resp, 24576U) == 0) {
+            (void)dijun_ipc_send_frame(cfd, hdr.opcode, 0U, 0, resp, (uint32_t)strlen(resp));
+            handled_ok = 1;
+        } else {
+            send_err_json(cfd, hdr.opcode, -ENOSPC, "删除结果序列化溢出");
+        }
+        break;
+    }
     default:
         send_err_json(cfd, hdr.opcode, -ENOSYS, "未知 IPC 操作码");
         break;

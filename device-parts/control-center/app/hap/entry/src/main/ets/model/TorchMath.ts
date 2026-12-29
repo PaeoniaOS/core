@@ -5,9 +5,18 @@
  */
 
 export const TORCH_MAX_LEVEL = 255;
+export const TORCH_DEFAULT_REMEMBERED_LEVEL = 128;
 export const TORCH_MAX_CCT = 100;
+export const TORCH_MIN_TOTAL_MA = 12.0;
+export const TORCH_MAX_PER_CH_MA = 250.0;
 export const TORCH_MAX_TOTAL_MA = 500.0;
 export const TORCH_HAPTIC_STEP = 16;
+
+export const TORCH_THERM_STATE_NORMAL = 0;
+export const TORCH_THERM_STATE_WARN_DERATE = 1;
+export const TORCH_THERM_STATE_CRIT_CLAMP = 2;
+export const TORCH_THERM_STATE_SHUTOFF = 3;
+export const TORCH_THERM_STATE_SENSOR_UNAVAILABLE = 4;
 
 export interface TorchChannelPlan {
   level: number;
@@ -16,7 +25,9 @@ export interface TorchChannelPlan {
   dualCctVerified: boolean;
   rawTotalMa: number;
   thermalCapMa: number;
-  thermalState: number; /* 0=normal, 1=warn(55..65C), 2=crit(>=65C) */
+  maxEffectiveLevel: number;
+  thermalState: number; /* 0=normal, 1=warn(55..65C), 2=crit(>=65C), 3=shutoff(>=75C), 4=sensor_unavailable */
+  thermalSensorOk: boolean;
   effTotalMa: number;
   led1Ma: number;
   led2Ma: number;
@@ -42,23 +53,104 @@ export function computeTorchGammaTotalMa(level: number): number {
   const l = clampTorchLevel(level);
   if (l === 0) return 0.0;
   const norm = (l - 1.0) / 254.0;
-  const raw = 12.0 + (TORCH_MAX_TOTAL_MA - 12.0) * Math.pow(norm, 2.2);
+  const raw = TORCH_MIN_TOTAL_MA + (TORCH_MAX_TOTAL_MA - TORCH_MIN_TOTAL_MA) * Math.pow(norm, 2.2);
   return raw > TORCH_MAX_TOTAL_MA ? TORCH_MAX_TOTAL_MA : raw;
 }
 
-export function computeFlashThermCapMa(flashThermC: number): { capMa: number; state: number } {
-  if (typeof flashThermC !== "number" || flashThermC !== flashThermC) {
-    return { capMa: TORCH_MAX_TOTAL_MA, state: 0 };
+/* Normalized Weber-Fechner gamma 2.2 current ratio (0.05..1.0) matching SGM37864
+ * hardware current directly so camera_service setTorchModeOnWithLevel(ratio) has
+ * ZERO two-stage linear-vs-gamma flash step when dijun_ctrl_agent applies gamma 2.2. */
+export function computeTorchGammaRatio(level: number): number {
+  const l = clampTorchLevel(level);
+  if (l <= 0) return 0.0;
+  const ratio = computeTorchGammaTotalMa(l) / TORCH_MAX_TOTAL_MA;
+  const clamped = ratio < 0.05 ? 0.05 : (ratio > 1.0 ? 1.0 : ratio);
+  return Math.round(clamped * 1000) / 1000;
+}
+
+export function invertTorchGammaRatioToLevel(
+  ratio: number,
+  fallbackLevel: number = TORCH_MAX_LEVEL
+): number {
+  if (typeof ratio !== "number" || !Number.isFinite(ratio) || ratio <= 0) {
+    return clampTorchLevel(fallbackLevel > 0 ? fallbackLevel : TORCH_MAX_LEVEL);
+  }
+  const norm = ratio > 1.0 ? 1.0 : ratio;
+  const targetMa = norm * TORCH_MAX_TOTAL_MA;
+  if (targetMa <= TORCH_MIN_TOTAL_MA) return 1;
+  if (targetMa >= TORCH_MAX_TOTAL_MA) return TORCH_MAX_LEVEL;
+  const frac = (targetMa - TORCH_MIN_TOTAL_MA) / (TORCH_MAX_TOTAL_MA - TORCH_MIN_TOTAL_MA);
+  const lvl = 1.0 + 254.0 * Math.pow(frac, 1.0 / 2.2);
+  return clampTorchLevel(Math.max(1, Math.round(lvl)));
+}
+
+export function computeMaxTorchLevelForCapMa(capMa: number): number {
+  if (typeof capMa !== "number" || !Number.isFinite(capMa) || capMa <= 0.0) {
+    return 0;
+  }
+  if (capMa >= TORCH_MAX_TOTAL_MA) {
+    return TORCH_MAX_LEVEL;
+  }
+  const capCma = Math.round(capMa * 100.0);
+  let best = 0;
+  for (let lvl = 1; lvl <= TORCH_MAX_LEVEL; ++lvl) {
+    const gammaCma = Math.round(computeTorchGammaTotalMa(lvl) * 100.0);
+    if (gammaCma <= capCma) {
+      best = lvl;
+    } else {
+      break;
+    }
+  }
+  return best;
+}
+
+export function computeFlashThermCapMa(flashThermC: number): {
+  capMa: number;
+  state: number;
+  sensorOk: boolean;
+  maxLevel: number;
+} {
+  if (typeof flashThermC !== "number" || !Number.isFinite(flashThermC) ||
+      flashThermC < -40.0 || flashThermC > 150.0) {
+    return {
+      capMa: 120.0,
+      state: TORCH_THERM_STATE_SENSOR_UNAVAILABLE,
+      sensorOk: false,
+      maxLevel: computeMaxTorchLevelForCapMa(120.0)
+    };
+  }
+  if (flashThermC >= 75.0) {
+    return {
+      capMa: 0.0,
+      state: TORCH_THERM_STATE_SHUTOFF,
+      sensorOk: true,
+      maxLevel: 0
+    };
   }
   if (flashThermC >= 65.0) {
-    return { capMa: 120.0, state: 2 };
+    return {
+      capMa: 120.0,
+      state: TORCH_THERM_STATE_CRIT_CLAMP,
+      sensorOk: true,
+      maxLevel: computeMaxTorchLevelForCapMa(120.0)
+    };
   }
   if (flashThermC >= 55.0) {
     const ratio = (flashThermC - 55.0) / 10.0;
-    const cap = 500.0 - 250.0 * ratio;
-    return { capMa: cap < 250.0 ? 250.0 : cap, state: 1 };
+    const cap = Math.max(250.0, 500.0 - 250.0 * ratio);
+    return {
+      capMa: cap,
+      state: TORCH_THERM_STATE_WARN_DERATE,
+      sensorOk: true,
+      maxLevel: computeMaxTorchLevelForCapMa(cap)
+    };
   }
-  return { capMa: TORCH_MAX_TOTAL_MA, state: 0 };
+  return {
+    capMa: TORCH_MAX_TOTAL_MA,
+    state: TORCH_THERM_STATE_NORMAL,
+    sensorOk: true,
+    maxLevel: TORCH_MAX_LEVEL
+  };
 }
 
 export function encodeSgm37864Reg(currentMa: number): number {
@@ -90,7 +182,9 @@ export function solveTorchChannels(
       dualCctVerified,
       rawTotalMa: 0.0,
       thermalCapMa: therm.capMa,
+      maxEffectiveLevel: therm.maxLevel,
       thermalState: therm.state,
+      thermalSensorOk: therm.sensorOk,
       effTotalMa: 0.0,
       led1Ma: 0.0,
       led2Ma: 0.0,
@@ -121,6 +215,12 @@ export function solveTorchChannels(
     }
   }
 
+  if (led1Ma > TORCH_MAX_PER_CH_MA) led1Ma = TORCH_MAX_PER_CH_MA;
+  if (led2Ma > TORCH_MAX_PER_CH_MA) led2Ma = TORCH_MAX_PER_CH_MA;
+  if (led1Ma < 0.98) led1Ma = 0.0;
+  if (led2Ma < 0.98) led2Ma = 0.0;
+  const clampedTotalMa = Math.min(led1Ma + led2Ma, TORCH_MAX_TOTAL_MA);
+
   return {
     level: l,
     requestedCct: cct,
@@ -128,12 +228,14 @@ export function solveTorchChannels(
     dualCctVerified,
     rawTotalMa,
     thermalCapMa: therm.capMa,
+    maxEffectiveLevel: therm.maxLevel,
     thermalState: therm.state,
-    effTotalMa,
+    thermalSensorOk: therm.sensorOk,
+    effTotalMa: clampedTotalMa,
     led1Ma,
     led2Ma,
-    led1Reg: encodeSgm37864Reg(led1Ma),
-    led2Reg: encodeSgm37864Reg(led2Ma)
+    led1Reg: led1Ma > 0.0 ? encodeSgm37864Reg(led1Ma) : 0,
+    led2Reg: led2Ma > 0.0 ? encodeSgm37864Reg(led2Ma) : 0
   };
 }
 

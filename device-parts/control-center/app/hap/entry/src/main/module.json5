@@ -35,16 +35,16 @@
           {
             "actions": [
               "action.settings.menu.v1",
-              "org.uniohos.device.services.OPEN_SETTINGS",
-              "org.uniohos.device.services.OPEN_POWER_MENU",
-              "org.uniohos.device.services.OPEN_TORCH_PANEL"
+              "org.paeoniaos.device.services.OPEN_SETTINGS",
+              "org.paeoniaos.device.services.OPEN_POWER_MENU",
+              "org.paeoniaos.device.services.OPEN_TORCH_PANEL"
             ]
           }
         ],
         "metadata": [
           {
             "name": "metadata.settings.menu.v1",
-            "value": "uniohos_device_services_settings",
+            "value": "paeoniaos_device_services_settings",
             "resource": "$profile:settings_menu"
           }
         ]
@@ -107,6 +107,21 @@
                 "type": "application/vnd.openharmony.app"
               }
             ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "entities": [
+              "entity.system.default",
+              "entity.system.browsable"
+            ],
+            "uris": [
+              {
+                "scheme": "paeonia-install",
+                "host": "direct"
+              }
+            ]
           }
         ]
       }
@@ -127,14 +142,14 @@
           {
             "actions": [
               "action.settings.menu.v1",
-              "org.uniohos.device.services.SETTINGS_SECTION"
+              "org.paeoniaos.device.services.SETTINGS_SECTION"
             ]
           }
         ],
         "metadata": [
           {
             "name": "metadata.settings.menu.v1",
-            "value": "uniohos_device_services_settings",
+            "value": "paeoniaos_device_services_settings",
             "resource": "$profile:settings_menu"
           }
         ]
@@ -152,6 +167,78 @@
         ]
       },
       {
+        "name": "DisplayColorExtAbility",
+        "srcEntry": "./ets/extension/DisplayColorExtAbility.ets",
+        "description": "$string:SectionDisplayColor_summary",
+        "icon": "$media:app_icon",
+        "label": "$string:SectionDisplayColor_label",
+        "type": "sys/commonUI",
+        "exported": true,
+        "permissions": [
+          "ohos.permission.ACCESS_SYSTEM_SETTINGS"
+        ]
+      },
+      {
+        "name": "BatteryExtAbility",
+        "srcEntry": "./ets/extension/BatteryExtAbility.ets",
+        "description": "$string:SectionBattery_summary",
+        "icon": "$media:app_icon",
+        "label": "$string:SectionBattery_label",
+        "type": "sys/commonUI",
+        "exported": true,
+        "permissions": [
+          "ohos.permission.ACCESS_SYSTEM_SETTINGS"
+        ]
+      },
+      {
+        "name": "AudioHapticsExtAbility",
+        "srcEntry": "./ets/extension/AudioHapticsExtAbility.ets",
+        "description": "$string:SectionAudioHaptics_summary",
+        "icon": "$media:app_icon",
+        "label": "$string:SectionAudioHaptics_label",
+        "type": "sys/commonUI",
+        "exported": true,
+        "permissions": [
+          "ohos.permission.ACCESS_SYSTEM_SETTINGS"
+        ]
+      },
+      {
+        "name": "PrivacyPurifyExtAbility",
+        "srcEntry": "./ets/extension/PrivacyPurifyExtAbility.ets",
+        "description": "$string:SectionPrivacyPurify_summary",
+        "icon": "$media:app_icon",
+        "label": "$string:SectionPrivacyPurify_label",
+        "type": "sys/commonUI",
+        "exported": true,
+        "permissions": [
+          "ohos.permission.ACCESS_SYSTEM_SETTINGS"
+        ]
+      },
+      {
+        "name": "AndroidCompatExtAbility",
+        "srcEntry": "./ets/extension/AndroidCompatExtAbility.ets",
+        "description": "$string:SectionAndroidCompat_summary",
+        "icon": "$media:app_icon",
+        "label": "$string:SectionAndroidCompat_label",
+        "type": "sys/commonUI",
+        "exported": true,
+        "permissions": [
+          "ohos.permission.ACCESS_SYSTEM_SETTINGS"
+        ]
+      },
+      {
+        "name": "SystemToolsExtAbility",
+        "srcEntry": "./ets/extension/SystemToolsExtAbility.ets",
+        "description": "$string:SectionSystemTools_summary",
+        "icon": "$media:app_icon",
+        "label": "$string:SectionSystemTools_label",
+        "type": "sys/commonUI",
+        "exported": true,
+        "permissions": [
+          "ohos.permission.ACCESS_SYSTEM_SETTINGS"
+        ]
+      },
+      {
         "name": "PowerDialogExtAbility",
         "srcEntry": "./ets/extension/PowerDialogExtAbility.ets",
         "description": "$string:PowerDialog_desc",
@@ -162,7 +249,7 @@
         "skills": [
           {
             "actions": [
-              "org.uniohos.device.services.POWER_DIALOG"
+              "org.paeoniaos.device.services.POWER_DIALOG"
             ]
           }
         ]
@@ -178,18 +265,18 @@
         "skills": [
           {
             "actions": [
-              "org.uniohos.device.services.QUICK_TILE",
-              "org.uniohos.device.services.TORCH_DIMMER_TILE"
+              "org.paeoniaos.device.services.QUICK_TILE",
+              "org.paeoniaos.device.services.TORCH_DIMMER_TILE"
             ]
           }
         ],
         "metadata": [
           {
             "name": "ohos.controlcenter.tile",
-            "value": "uniohos_torch_dimmer_and_power_tile"
+            "value": "paeoniaos_torch_dimmer_and_power_tile"
           },
           {
-            "name": "org.uniohos.device.services.tile.capabilities",
+            "name": "org.paeoniaos.device.services.tile.capabilities",
             "value": "torch_256_dimmer,advanced_reboot_companion"
           }
         ]
@@ -205,10 +292,97 @@
         "skills": [
           {
             "actions": [
-              "org.uniohos.device.services.GAME_BRIDGE",
+              "org.paeoniaos.device.services.GAME_BRIDGE",
               "usual.event.gameservice.GAME_STATUS_CHANGE_UNI",
               "usual.event.gameservice.GAME_STATUS_PROPERTY_CHANGE_UNI"
             ]
+          }
+        ]
+      },
+      {
+        "name": "EuiccManagerUIExtension",
+        "srcEntry": "./ets/extension/EuiccManagerUIExtension.ets",
+        "description": "$string:EuiccManager_desc",
+        "icon": "$media:app_icon",
+        "label": "$string:EuiccManager_label",
+        "type": "sys/commonUI",
+        "exported": true,
+        "permissions": [
+          "ohos.permission.ACCESS_SYSTEM_SETTINGS"
+        ],
+        "skills": [
+          {
+            "actions": [
+              "org.paeoniaos.device.services.EUICC_MANAGER"
+            ]
+          }
+        ],
+        "metadata": [
+          {
+            "name": "ohos.settings.parentKey",
+            "value": "mobile_network_settings"
+          },
+          {
+            "name": "ohos.settings.slot",
+            "value": "euicc_physical_card_manager"
+          }
+        ]
+      },
+      {
+        "name": "SoftwareUpdateUIExtension",
+        "srcEntry": "./ets/extension/SoftwareUpdateUIExtension.ets",
+        "description": "$string:SoftwareUpdate_desc",
+        "icon": "$media:app_icon",
+        "label": "$string:SoftwareUpdate_label",
+        "type": "sys/commonUI",
+        "exported": true,
+        "permissions": [
+          "ohos.permission.ACCESS_SYSTEM_SETTINGS"
+        ],
+        "skills": [
+          {
+            "actions": [
+              "org.paeoniaos.device.services.SOFTWARE_UPDATE"
+            ]
+          }
+        ],
+        "metadata": [
+          {
+            "name": "ohos.settings.parentKey",
+            "value": "system_and_updates"
+          },
+          {
+            "name": "ohos.settings.slot",
+            "value": "software_update"
+          }
+        ]
+      },
+      {
+        "name": "LocalBackupExtAbility",
+        "srcEntry": "./ets/extension/LocalBackupExtAbility.ets",
+        "description": "$string:LocalBackup_summary",
+        "icon": "$media:app_icon",
+        "label": "$string:LocalBackup_label",
+        "type": "sys/commonUI",
+        "exported": true,
+        "permissions": [
+          "ohos.permission.ACCESS_SYSTEM_SETTINGS"
+        ],
+        "skills": [
+          {
+            "actions": [
+              "org.paeoniaos.device.services.LOCAL_BACKUP"
+            ]
+          }
+        ],
+        "metadata": [
+          {
+            "name": "metadata.settings.parentKey",
+            "value": "system_and_updates"
+          },
+          {
+            "name": "metadata.launcher.hidden",
+            "value": "true"
           }
         ]
       }
@@ -221,7 +395,16 @@
           "abilities": [
             "EntryAbility",
             "SettingsMenuExtAbility",
-            "SettingsUIExtAbility"
+            "SettingsUIExtAbility",
+            "DisplayColorExtAbility",
+            "BatteryExtAbility",
+            "AudioHapticsExtAbility",
+            "PrivacyPurifyExtAbility",
+            "AndroidCompatExtAbility",
+            "SystemToolsExtAbility",
+            "EuiccManagerUIExtension",
+            "SoftwareUpdateUIExtension",
+            "LocalBackupExtAbility"
           ],
           "when": "inuse"
         }
@@ -234,7 +417,23 @@
             "EntryAbility",
             "SettingsMenuExtAbility",
             "SettingsUIExtAbility",
+            "DisplayColorExtAbility",
+            "BatteryExtAbility",
+            "AudioHapticsExtAbility",
+            "PrivacyPurifyExtAbility",
+            "AndroidCompatExtAbility",
+            "SystemToolsExtAbility",
             "QuickControlTileExtAbility"
+          ],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.INTERNET",
+        "reason": "$string:perm_internet_reason",
+        "usedScene": {
+          "abilities": [
+            "SoftwareUpdateUIExtension"
           ],
           "when": "inuse"
         }

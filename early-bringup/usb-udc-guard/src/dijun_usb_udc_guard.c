@@ -57,6 +57,10 @@ _Static_assert(sizeof(struct dijun_udc_sockaddr_nl) == 12U, "Linux sockaddr_nl A
 #define DIJUN_USB_GUARD_MAX_RETRIES          3
 #define DIJUN_USB_DEFAULT_UDC                "e1ac0000.dwc3"
 #define DIJUN_USB_GUARD_FFS_HEAL_DEBOUNCE_MS 1500ULL
+#define DIJUN_USB_GUARD_UNBOUND_DEBOUNCE_MS  400ULL
+#define DIJUN_USB_GUARD_FFS_HEAL_COOLDOWN_MS 2000u
+#define DIJUN_USB_GUARD_EBADFD_BACKOFF_MS    200ULL
+#define DIJUN_USB_GUARD_EBADFD_MAX_DEFERS    15
 #define DIJUN_USB_GUARD_RESCUE_WINDOW_MS     15000ULL
 #define DIJUN_USB_GUARD_PARAM_WS_MAX         (2u * 1024u * 1024u)
 #define DIJUN_USB_GUARD_DEFAULT_LOCK_REL     "/data/vendor/dijun/usb_udc_guard.lock"
@@ -591,7 +595,15 @@ struct guard_ops {
     int (*read_hdc_usb_mode)(void *ctx, const char *root);
     int (*read_desktop_ready)(void *ctx, const char *root);
     int (*read_usb_func_mode)(void *ctx, const char *root);
+    int (*write_udc)(void *ctx, const char *udc_path, const char *val);
 };
+
+static int ops_write_udc(const struct guard_ops *ops, const char *udc_path, const char *val)
+{
+    return (ops && ops->write_udc)
+               ? ops->write_udc(ops->ctx, udc_path, val)
+               : write_text_file(udc_path, val);
+}
 
 static int ops_usb_func_mode(const struct guard_ops *ops, const char *root)
 {
@@ -846,6 +858,13 @@ struct guard_state {
     bool     ohos_usb_mode_synced;
     int      last_ohos_usb_mode; /* 0=device, 1=host */
     uint64_t ohos_usb_mode_writes;
+    bool     unbound_debounce_active;
+    uint64_t unbound_since_ms;
+    uint64_t ebadfd_backoff_until_ms;
+    int      ebadfd_defer_streak;
+    uint64_t last_ffs_heal_ms;
+    uint64_t busy_already_bound_count;
+    uint64_t ebadfd_defer_count;
     char     last_host_reason[48];
 };
 
@@ -1460,6 +1479,14 @@ static void retire_early_dijun_gadget_if_needed(const char *root,
     }
 }
 
+static bool is_hdcd_process_alive(const char *root, int cached_pid)
+{
+    if (cached_pid > 0 && probe_cached_hdcd_pid(root, cached_pid)) {
+        return true;
+    }
+    return (find_hdcd_pid(root) > 0);
+}
+
 static int perform_rebind_pulse_ex(const char *root,
                                    const char *gadget_dir,
                                    const char *udc_name,
@@ -1469,7 +1496,12 @@ static int perform_rebind_pulse_ex(const char *root,
                                    bool allow_acm_link,
                                    bool allow_ffs_link,
                                    int want_extra_func,
+                                   bool in_rescue_window,
+                                   int cached_hdcd_pid,
+                                   const struct guard_ops *ops,
                                    bool *out_rndis_fallback,
+                                   bool *out_ebadfd_deferred,
+                                   bool *out_busy_already_bound,
                                    const char *diag_path,
                                    const char *reason)
 {
@@ -1479,6 +1511,9 @@ static int perform_rebind_pulse_ex(const char *root,
     bool has_acm = false;
     bool has_ffs = false;
     bool rndis_fb = false;
+
+    if (out_ebadfd_deferred) *out_ebadfd_deferred = false;
+    if (out_busy_already_bound) *out_busy_already_bound = false;
 
     snprintf(udc_path, sizeof(udc_path), "%s/UDC", gadget_dir);
     join_path(ep1_path, sizeof(ep1_path), root, "/dev/usb-ffs/hdc/ep1");
@@ -1505,8 +1540,8 @@ static int perform_rebind_pulse_ex(const char *root,
      * then unbind target gadget UDC cleanly only when currently bound. */
     retire_early_dijun_gadget_if_needed(root, gadget_dir, pulse_ms);
     int rc_unbind = 0;
-    if (bound_udc && bound_udc[0] != '\0') {
-        rc_unbind = write_text_file(udc_path, "\n");
+    if (bound_udc && bound_udc[0] != '\0' && strcmp(bound_udc, "none") != 0) {
+        rc_unbind = ops_write_udc(ops, udc_path, "\n");
         if (pulse_ms > 0) {
             usleep((useconds_t)pulse_ms * 1000u);
         }
@@ -1534,27 +1569,52 @@ static int perform_rebind_pulse_ex(const char *root,
     bool has_extra = sync_extra_func_links(gadget_dir, want_extra_func, &rndis_fb);
     if (out_rndis_fallback) *out_rndis_fallback = rndis_fb;
 
-    /* Step 3: Rebind UDC; on real wedged failure (not -ENODEV) with ffs linked,
-     * fall back to ACM-only ONLY when early serial has not been retracted. */
+    /* Step 3: Rebind UDC with NEW-K anti-spiral rules */
     char udc_line[160];
     snprintf(udc_line, sizeof(udc_line), "%s\n", udc_name);
-    int rc_bind = write_text_file(udc_path, udc_line);
+    int rc_bind = ops_write_udc(ops, udc_path, udc_line);
     bool acm_fallback = false;
-    if (rc_bind != 0 && rc_bind != -ENODEV && has_ffs && path_exists(ln_ffs)) {
-        (void)unlink(ln_ffs);
-        usleep(50000);
-        if ((allow_acm_link && has_acm) || has_extra) {
-            rc_bind = write_text_file(udc_path, udc_line);
+    bool busy_already_bound = false;
+    bool ebadfd_deferred = false;
+    if (rc_bind == -EBUSY) {
+        char cur_udc[128];
+        if (read_trimmed_line(udc_path, cur_udc, sizeof(cur_udc)) == 0 &&
+            cur_udc[0] != '\0' && strcmp(cur_udc, "none") != 0) {
+            rc_bind = 0;
+            busy_already_bound = true;
+        }
+    } else if (rc_bind == -EBADFD) {
+        bool hdcd_alive = is_hdcd_process_alive(root, cached_hdcd_pid);
+        if (hdcd_alive || hdc_ready) {
+            ebadfd_deferred = true;
+        } else if (in_rescue_window && has_ffs && path_exists(ln_ffs) &&
+                   ((allow_acm_link && has_acm) || has_extra)) {
+            (void)unlink(ln_ffs);
+            if (pulse_ms > 0) usleep(50000);
+            rc_bind = ops_write_udc(ops, udc_path, udc_line);
             acm_fallback = true;
         }
+    } else if (rc_bind != 0 && rc_bind != -ENODEV && has_ffs && path_exists(ln_ffs)) {
+        bool hdcd_alive = is_hdcd_process_alive(root, cached_hdcd_pid);
+        if (in_rescue_window && !hdc_ready && !hdcd_alive) {
+            (void)unlink(ln_ffs);
+            if (pulse_ms > 0) usleep(50000);
+            if ((allow_acm_link && has_acm) || has_extra) {
+                rc_bind = ops_write_udc(ops, udc_path, udc_line);
+                acm_fallback = true;
+            }
+        }
     }
+    if (out_ebadfd_deferred) *out_ebadfd_deferred = ebadfd_deferred;
+    if (out_busy_already_bound) *out_busy_already_bound = busy_already_bound;
 
     char msg[384];
     snprintf(msg, sizeof(msg),
-             "rebind reason=%s udc=%s unbind_rc=%d bind_rc=%d hdc_ready=%d has_ffs=%d mode=%s extra=%s acm_fallback=%d",
+             "rebind reason=%s udc=%s unbind_rc=%d bind_rc=%d hdc_ready=%d has_ffs=%d mode=%s extra=%s acm_fallback=%d busy_ok=%d ebadfd_defer=%d",
              reason, udc_name, rc_unbind, rc_bind, hdc_ready ? 1 : 0,
              has_ffs ? 1 : 0, usb_func_mode_name(want_extra_func),
-             (has_extra && extra_name) ? extra_name : "none", acm_fallback ? 1 : 0);
+             (has_extra && extra_name) ? extra_name : "none", acm_fallback ? 1 : 0,
+             busy_already_bound ? 1 : 0, ebadfd_deferred ? 1 : 0);
     diag_log(diag_path, msg);
     return rc_bind;
 }
@@ -1599,6 +1659,11 @@ static int guard_poll_once_ex(const char *root,
         gs->retries_in_episode = 0;
         gs->unconf_streak = 0;
         gs->ffs_missing_since_ms = 0ULL;
+        gs->unbound_debounce_active = false;
+        gs->unbound_since_ms = 0ULL;
+        gs->ebadfd_backoff_until_ms = 0ULL;
+        gs->ebadfd_defer_streak = 0;
+        gs->last_ffs_heal_ms = 0ULL;
         gs->udc_was_absent = true;
         gs->instant_rebind_armed = true;
         gs->initialized = true;
@@ -1617,6 +1682,11 @@ static int guard_poll_once_ex(const char *root,
         gs->retries_in_episode = 0;
         gs->unconf_streak = 0;
         gs->ffs_missing_since_ms = 0ULL;
+        gs->unbound_debounce_active = false;
+        gs->unbound_since_ms = 0ULL;
+        gs->ebadfd_backoff_until_ms = 0ULL;
+        gs->ebadfd_defer_streak = 0;
+        gs->last_ffs_heal_ms = 0ULL;
     }
 
     uint64_t now = ops_now_ms(ops);
@@ -1674,6 +1744,11 @@ static int guard_poll_once_ex(const char *root,
             gs->retries_in_episode = 0;
             gs->unconf_streak = 0;
             gs->last_rebind_ms = 0ULL;
+            gs->unbound_debounce_active = false;
+            gs->unbound_since_ms = 0ULL;
+            gs->ebadfd_backoff_until_ms = 0ULL;
+            gs->ebadfd_defer_streak = 0;
+            gs->last_ffs_heal_ms = 0ULL;
             if (hdc_changed) {
                 gs->ffs_missing_since_ms = 0ULL;
                 if (hdc_enabled) {
@@ -1689,6 +1764,11 @@ static int guard_poll_once_ex(const char *root,
             gs->unconf_streak = 0;
             gs->last_rebind_ms = 0ULL;
             gs->ffs_missing_since_ms = 0ULL;
+            gs->unbound_debounce_active = false;
+            gs->unbound_since_ms = 0ULL;
+            gs->ebadfd_backoff_until_ms = 0ULL;
+            gs->ebadfd_defer_streak = 0;
+            gs->last_ffs_heal_ms = 0ULL;
             if (hdc_enabled) {
                 gs->instant_rebind_armed = true;
             }
@@ -1706,6 +1786,11 @@ static int guard_poll_once_ex(const char *root,
     if (!hdc_enabled) {
         gs->ffs_missing_since_ms = 0ULL;
         gs->unconf_streak = 0;
+        gs->unbound_debounce_active = false;
+        gs->unbound_since_ms = 0ULL;
+        gs->ebadfd_backoff_until_ms = 0ULL;
+        gs->ebadfd_defer_streak = 0;
+        gs->last_ffs_heal_ms = 0ULL;
         bool in_rescue_window = (up_ms < DIJUN_USB_GUARD_RESCUE_WINDOW_MS);
         bool should_retract_serial = (!in_rescue_window && desktop_ready);
 
@@ -1738,7 +1823,9 @@ static int guard_poll_once_ex(const char *root,
                                                  pulse_ms, dry_run,
                                                  !should_retract_serial /* keep rescue ACM only before retract */,
                                                  false /* strictly unlink ffs.dijunhdc */,
-                                                 want_extra_func, &used_rndis,
+                                                 want_extra_func, in_rescue_window,
+                                                 gs->last_hdcd_pid, ops,
+                                                 &used_rndis, NULL, NULL,
                                                  diag_path, "hdc_off_orthogonal_usb_func");
                 if (has_ffs) gs->off_unlink_count++;
                 if (gs->active_usb_func != want_extra_func) gs->usb_func_switch_count++;
@@ -1812,7 +1899,9 @@ static int guard_poll_once_ex(const char *root,
                                              pulse_ms, dry_run,
                                              true /* keep acm.usb0 rescue window */,
                                              false /* unlink ffs.dijunhdc */,
-                                             USB_FUNC_NONE, &used_rndis,
+                                             USB_FUNC_NONE, in_rescue_window,
+                                             gs->last_hdcd_pid, ops,
+                                             &used_rndis, NULL, NULL,
                                              diag_path, "hdc_off_unlink_ffs_keep_rescue_acm");
             if (has_ffs) gs->off_unlink_count++;
             gs->active_usb_func = USB_FUNC_NONE;
@@ -1827,6 +1916,7 @@ static int guard_poll_once_ex(const char *root,
 
     /* ---------------- Branch B: persist.hdc.mode.usb == enable (ON) ---------------- */
     bool acm_ready = has_acm || (!gs->serial_retracted && path_exists(fn_acm));
+    bool udc_bound = (bound_udc[0] != '\0' && strcmp(bound_udc, "none") != 0);
     bool ffs_missing_while_ready = (ep1_ready && !has_ffs);
     bool healthy_active = (strcmp(state, "configured") == 0 &&
                            strcmp(bound_udc, udc_name) == 0 &&
@@ -1834,13 +1924,17 @@ static int guard_poll_once_ex(const char *root,
                            extra_matches);
     bool healthy_unplugged = (strcmp(state, "not attached") == 0 &&
                               vbus != 1 &&
-                              bound_udc[0] != '\0' &&
+                              udc_bound &&
                               !ffs_missing_while_ready &&
                               extra_matches);
 
     /* Healthy active USB connection with ffs + orthogonal func intact -> strictly NOOP, ZERO /proc scan */
     if (healthy_active) {
         gs->ffs_missing_since_ms = 0ULL;
+        gs->unbound_debounce_active = false;
+        gs->unbound_since_ms = 0ULL;
+        gs->ebadfd_backoff_until_ms = 0ULL;
+        gs->ebadfd_defer_streak = 0;
         gs->unconf_streak = 0;
         gs->retries_in_episode = 0;
         gs->instant_rebind_armed = false;
@@ -1852,6 +1946,10 @@ static int guard_poll_once_ex(const char *root,
     /* Physically unplugged while still bound with ffs intact -> strictly NOOP, ZERO /proc scan */
     if (healthy_unplugged) {
         gs->ffs_missing_since_ms = 0ULL;
+        gs->unbound_debounce_active = false;
+        gs->unbound_since_ms = 0ULL;
+        gs->ebadfd_backoff_until_ms = 0ULL;
+        gs->ebadfd_defer_streak = 0;
         gs->unconf_streak = 0;
         gs->retries_in_episode = 0;
         gs->instant_rebind_armed = false;
@@ -1874,9 +1972,21 @@ static int guard_poll_once_ex(const char *root,
         }
         gs->unconf_streak = 0;
         gs->ffs_missing_since_ms = 0ULL;
+        gs->unbound_debounce_active = false;
+        gs->unbound_since_ms = 0ULL;
+        gs->ebadfd_backoff_until_ms = 0ULL;
+        gs->ebadfd_defer_streak = 0;
         return 0;
     }
     gs->pure_charger_logged = false;
+
+    /* Short backoff gate while hdcd is finishing ep0 write after -EBADFD */
+    if (gs->ebadfd_backoff_until_ms != 0ULL) {
+        if (now < gs->ebadfd_backoff_until_ms) {
+            return 0;
+        }
+        gs->ebadfd_backoff_until_ms = 0ULL;
+    }
 
     /* Track continuous duration of ep1_ready && !has_ffs for 1500ms self-heal debounce */
     if (ffs_missing_while_ready) {
@@ -1887,6 +1997,18 @@ static int guard_poll_once_ex(const char *root,
         gs->ffs_missing_since_ms = 0ULL;
     }
 
+    /* Track continuous duration of UDC unbound while ready for 400ms anti-race debounce */
+    bool unbound_ready_cond = (!udc_bound && (ep1_ready || acm_ready || vbus == 1 || is_state_attached_unconfigured(state)));
+    if (unbound_ready_cond && !gs->instant_rebind_armed && !ffs_missing_while_ready) {
+        if (!gs->unbound_debounce_active) {
+            gs->unbound_debounce_active = true;
+            gs->unbound_since_ms = now;
+        }
+    } else {
+        gs->unbound_debounce_active = false;
+        gs->unbound_since_ms = 0ULL;
+    }
+
     const char *trigger_reason = NULL;
     bool bypass_cooldown = false;
     bool is_ffs_heal = false;
@@ -1894,7 +2016,7 @@ static int guard_poll_once_ex(const char *root,
     if (!extra_matches) {
         trigger_reason = "usb_func_mode_sync";
         bypass_cooldown = true;
-    } else if (bound_udc[0] == '\0' && gs->instant_rebind_armed && !ffs_missing_while_ready &&
+    } else if (!udc_bound && gs->instant_rebind_armed && !ffs_missing_while_ready &&
         (ep1_ready || acm_ready || vbus == 1 || is_state_attached_unconfigured(state))) {
         trigger_reason = "udc_reappeared_instant";
         bypass_cooldown = true;
@@ -1904,10 +2026,20 @@ static int guard_poll_once_ex(const char *root,
                                   : 0ULL;
         if (elapsed_ms >= DIJUN_USB_GUARD_FFS_HEAL_DEBOUNCE_MS) {
             trigger_reason = "ffs_missing_self_heal";
-            bypass_cooldown = (gs->last_rebind_ms == 0ULL);
+            bypass_cooldown = (gs->last_ffs_heal_ms == 0ULL);
             is_ffs_heal = true;
         } else {
             /* Strictly debounce < 1500ms without triggering premature rebind or /proc scan */
+            return 0;
+        }
+    } else if (unbound_ready_cond) {
+        uint64_t u_elapsed = (gs->unbound_debounce_active && now >= gs->unbound_since_ms)
+                                 ? (now - gs->unbound_since_ms)
+                                 : 0ULL;
+        if (u_elapsed >= DIJUN_USB_GUARD_UNBOUND_DEBOUNCE_MS) {
+            trigger_reason = "udc_unbound_while_ready";
+        } else {
+            gs->unconf_streak = 0;
             return 0;
         }
     } else {
@@ -1929,9 +2061,7 @@ static int guard_poll_once_ex(const char *root,
         }
         gs->last_hdcd_pid = hdcd_pid;
 
-        if (bound_udc[0] == '\0' && (ep1_ready || acm_ready || vbus == 1 || is_state_attached_unconfigured(state))) {
-            trigger_reason = "udc_unbound_while_ready";
-        } else if (hdcd_restarted && (vbus == 1 || is_state_attached_unconfigured(state) || bound_udc[0] == '\0')) {
+        if (hdcd_restarted && (vbus == 1 || is_state_attached_unconfigured(state) || !udc_bound)) {
             trigger_reason = "hdcd_restarted_unconfigured";
             bypass_cooldown = true;
         } else if (is_state_attached_unconfigured(state)) {
@@ -1948,8 +2078,16 @@ static int guard_poll_once_ex(const char *root,
         return 0;
     }
 
-    if (!bypass_cooldown && gs->last_rebind_ms != 0ULL &&
-        now >= gs->last_rebind_ms && (now - gs->last_rebind_ms) < (uint64_t)cooldown_ms) {
+    if (is_ffs_heal) {
+        uint32_t ffs_cd_ms = (cooldown_ms < DIJUN_USB_GUARD_FFS_HEAL_COOLDOWN_MS)
+                                 ? cooldown_ms
+                                 : DIJUN_USB_GUARD_FFS_HEAL_COOLDOWN_MS;
+        if (!bypass_cooldown && gs->last_ffs_heal_ms != 0ULL &&
+            now >= gs->last_ffs_heal_ms && (now - gs->last_ffs_heal_ms) < (uint64_t)ffs_cd_ms) {
+            return 0;
+        }
+    } else if (!bypass_cooldown && gs->last_rebind_ms != 0ULL &&
+               now >= gs->last_rebind_ms && (now - gs->last_rebind_ms) < (uint64_t)cooldown_ms) {
         return 0;
     }
     if (gs->retries_in_episode >= DIJUN_USB_GUARD_MAX_RETRIES) {
@@ -1957,14 +2095,47 @@ static int guard_poll_once_ex(const char *root,
     }
 
     bool allow_acm = !(gs->serial_retracted || (desktop_ready && up_ms >= DIJUN_USB_GUARD_RESCUE_WINDOW_MS && !has_acm));
+    bool in_rescue_window = (up_ms < DIJUN_USB_GUARD_RESCUE_WINDOW_MS);
     bool used_rndis = false;
+    bool ebadfd_deferred = false;
+    bool busy_already_bound = false;
     int rc = perform_rebind_pulse_ex(root, gadget_dir, udc_name, bound_udc,
                                      pulse_ms, dry_run, allow_acm, true,
-                                     want_extra_func, &used_rndis,
+                                     want_extra_func, in_rescue_window,
+                                     gs->last_hdcd_pid, ops,
+                                     &used_rndis, &ebadfd_deferred, &busy_already_bound,
                                      diag_path, trigger_reason);
-    gs->last_rebind_ms = ops_now_ms(ops);
+    uint64_t after_ms = ops_now_ms(ops);
+    if (ebadfd_deferred) {
+        gs->ebadfd_defer_count++;
+        gs->ebadfd_defer_streak++;
+        if (gs->ebadfd_defer_streak < DIJUN_USB_GUARD_EBADFD_MAX_DEFERS) {
+            gs->ebadfd_backoff_until_ms = after_ms + DIJUN_USB_GUARD_EBADFD_BACKOFF_MS;
+            return rc;
+        }
+        gs->ebadfd_backoff_until_ms = 0ULL;
+        gs->ebadfd_defer_streak = 0;
+    } else {
+        gs->ebadfd_backoff_until_ms = 0ULL;
+        gs->ebadfd_defer_streak = 0;
+    }
+    if (busy_already_bound) {
+        gs->busy_already_bound_count++;
+        gs->unbound_debounce_active = false;
+        gs->unbound_since_ms = 0ULL;
+        gs->unconf_streak = 0;
+        gs->instant_rebind_armed = false;
+        if (is_ffs_heal) {
+            gs->ffs_missing_since_ms = 0ULL;
+        }
+        if (out_rebound) *out_rebound = false;
+        return 0;
+    }
+    gs->last_rebind_ms = after_ms;
     gs->retries_in_episode++;
     gs->unconf_streak = 0;
+    gs->unbound_debounce_active = false;
+    gs->unbound_since_ms = 0ULL;
     gs->instant_rebind_armed = false;
     if (gs->active_usb_func != ((want_extra_name != NULL) ? want_extra_func : USB_FUNC_NONE)) {
         gs->usb_func_switch_count++;
@@ -1974,6 +2145,7 @@ static int guard_poll_once_ex(const char *root,
     if (is_ffs_heal) {
         gs->ffs_heal_count++;
         gs->ffs_missing_since_ms = 0ULL;
+        gs->last_ffs_heal_ms = after_ms;
     }
     if (out_rebound) *out_rebound = true;
     return rc;
@@ -2024,6 +2196,14 @@ __attribute__((unused)) static uint32_t usb_guard_compute_sleep_ms(const char *r
                                            const struct guard_state *gs,
                                            int check_loops)
 {
+    if (gs && gs->ebadfd_backoff_until_ms != 0ULL) {
+        return (base_interval_ms > (uint32_t)DIJUN_USB_GUARD_EBADFD_BACKOFF_MS)
+                   ? (uint32_t)DIJUN_USB_GUARD_EBADFD_BACKOFF_MS
+                   : base_interval_ms;
+    }
+    if (gs && gs->unbound_debounce_active) {
+        return (base_interval_ms > 200u) ? 200u : base_interval_ms;
+    }
     if (gs && (gs->ffs_missing_since_ms != 0ULL || gs->unconf_streak > 0 || gs->instant_rebind_armed)) {
         return (base_interval_ms > 500u) ? 500u : base_interval_ms;
     }

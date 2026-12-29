@@ -2,7 +2,15 @@
   "string": [
     {
       "name": "app_name",
-      "value": "设备增强服务"
+      "value": "PaeoniaOS 设备增强"
+    },
+    {
+      "name": "LocalBackup_label",
+      "value": "本地加密备份与恢复"
+    },
+    {
+      "name": "LocalBackup_summary",
+      "value": "AES-256-GCM 分块认证加密，支持 HDC、OTG U 盘与局域网飞牛 NAS"
     }
   ]
 }

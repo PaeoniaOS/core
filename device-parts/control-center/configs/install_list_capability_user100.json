@@ -1,16 +1,16 @@
 {
-  "schema_version": "uniohos-device-services-user100-capability/v2",
-  "bundleName": "org.uniohos.device.services",
-  "owner_id": "1709834500321156967",
+  "schema_version": "paeoniaos-device-services-user100-capability/v2",
+  "bundleName": "org.paeoniaos.device.services",
+  "owner_id": "5978396612949849338",
   "min_version_code": 3000000,
   "sync_targets": [
     "/system/etc/app/install_list_capability.json",
     "/system/variant/phone/base/etc/app/install_list_capability.json"
   ],
   "capability_entry": {
-    "bundleName": "org.uniohos.device.services",
+    "bundleName": "org.paeoniaos.device.services",
     "pkg_integrity": [
-      "1709834500321156967"
+      "5978396612949849338"
     ],
     "singleton": false,
     "removable": false,

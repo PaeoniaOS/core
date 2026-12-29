@@ -125,9 +125,20 @@ enum dijun_audio_opcode {
     DIJUN_AUDIO_OP_PRE_ROUTE_MUTE           = 0x0042,
     DIJUN_AUDIO_OP_GET_USB_DAC_STATE        = 0x0043,
 
-    /* R4P10-W6: Cross-process BT Spatializer (libswspatializeraidl.so) <-> DAX3 acoustic mutex */
+    /* R4P10-W6: Cross-process BT Spatializer (libswspatializeraidl.so) <-> spatial audio effect acoustic mutex */
     DIJUN_AUDIO_OP_SET_SPATIAL_MUTEX        = 0x0044,
     DIJUN_AUDIO_OP_GET_SPATIAL_MUTEX        = 0x0045,
+
+    /* Wave H4 B-11: Flagship Audio Trio (MiSound + Nokia OZO + seaaudio) 2A dual-track */
+    DIJUN_AUDIO_OP_MISOUND_SET_CFG          = 0x0050,
+    DIJUN_AUDIO_OP_MISOUND_GET_STATE        = 0x0051,
+    DIJUN_AUDIO_OP_OZO_SET_CFG              = 0x0052,
+    DIJUN_AUDIO_OP_OZO_GET_STATE            = 0x0053,
+    DIJUN_AUDIO_OP_OZO_PROCESS_PCM          = 0x0054,
+    DIJUN_AUDIO_OP_SEAAUDIO_SET_CFG         = 0x0055,
+    DIJUN_AUDIO_OP_SEAAUDIO_GET_STATE       = 0x0056,
+    DIJUN_AUDIO_OP_SEAAUDIO_PROCESS_PCM     = 0x0057,
+    DIJUN_AUDIO_OP_B11_AB_TELEMETRY         = 0x0058,
 };
 
 enum dijun_audio_route_id {
@@ -160,7 +171,7 @@ enum dijun_audio_stream_flags {
     DIJUN_AUDIO_FLAG_INCALL_REC       = (1u << 2), /* pcmC0D15c XRING ADSP bidirectional incall-rec */
     DIJUN_AUDIO_FLAG_USB_BIT_PERFECT  = (1u << 3), /* Direct USB DAC ALSA hw_params bypass 48kHz resampler */
     DIJUN_AUDIO_FLAG_USB_DOP_DSD      = (1u << 4), /* DoP DSD64/128 stream over 24/32-bit USB DAC */
-    DIJUN_AUDIO_FLAG_SPATIAL_DAP_SPATIAL    = (1u << 5), /* SpatialDap Atmos spatial mode active */
+    DIJUN_AUDIO_FLAG_SPATIAL_DAP_SPATIAL    = (1u << 5), /* SpatialDap spatial audio spatial mode active */
     DIJUN_AUDIO_FLAG_OUTDOOR_200      = (1u << 6), /* 200% outdoor vocal boost mode active */
     DIJUN_AUDIO_FLAG_DP_BIT_EXACT     = (1u << 7), /* MOD11-W5: DP-1 MI2S0 raw s16/s24/s32 & up to 8ch LPCM passthrough */
     DIJUN_AUDIO_FLAG_SMARTPA_OK       = (1u << 8), /* libaudioserviceimpl.so + libcrussp.so active */
@@ -175,11 +186,16 @@ enum dijun_audio_stream_flags {
     DIJUN_AUDIO_FLAG_POP_GUARD_REOPEN = (1u << 17), /* R3.5.7-C: one-shot OPEN_RENDER flag set by VDI Ring 3 recovery
                                                      * reopen; sidecar resets SpatialDap + arms zero pre-roll + fade-in
                                                      * and never echoes this bit in stream_flags. */
+    /* Wave H4 B-11 audio feature active & policy flags (bits 18..21) */
+    DIJUN_AUDIO_FLAG_MISOUND_ACTIVE   = (1u << 18),
+    DIJUN_AUDIO_FLAG_OZO_ACTIVE       = (1u << 19),
+    DIJUN_AUDIO_FLAG_SEAAUDIO_ACTIVE  = (1u << 20),
+    DIJUN_AUDIO_FLAG_B11_SEEDED_PREFER = (1u << 21),
 };
 
 enum dijun_sound_effect_mode {
     DIJUN_SOUND_MODE_ORIGINAL = 0, /* Pure Hi-Fi bit-transparent pass-through */
-    DIJUN_SOUND_MODE_SPATIAL_DAP    = 1, /* HyperOS SpatialDap Atmos Spatial (libswdapaidl.so + fallback) */
+    DIJUN_SOUND_MODE_SPATIAL_DAP    = 1, /* HyperOS SpatialDap spatial audio Spatial (libswdapaidl.so + fallback) */
 };
 
 #define DIJUN_AUDIO_RING_MAGIC         0x444A4152u /* "DJAR" */
@@ -302,12 +318,12 @@ struct dijun_usb_dac_state_resp {
 #define DIJUN_SPAT_MUTEX_FLAG_FORCE_CLEAR (1u << 0)
 
 struct dijun_audio_spatial_mutex_cfg {
-    uint32_t dax3_spatial_bypass; /* 1=BT spatializer active -> bypass DAX3 to avoid double virtualization */
+    uint32_t dax3_spatial_bypass; /* 1=BT spatializer active -> bypass spatial audio effect to avoid double virtualization */
     uint32_t spatial_active;      /* 1=isolated dijun_spatializer_worker rendering active */
     uint32_t head_tracking_active;/* 1=dynamic head tracking active */
     uint32_t bt_codec_type;       /* enum dijun_bt_offload_codec_type (LDAC/LHDC_V5/AAC/SBC) */
     uint32_t owner_pid;           /* isolated worker PID or VDI PID (0=auto from SO_PEERCRED) */
-    uint32_t mutex_transitions;   /* read-only: monotonic count of DAX3 bypass state transitions */
+    uint32_t mutex_transitions;   /* read-only: monotonic count of spatial audio effect bypass state transitions */
     uint32_t active_out_route;    /* read-only: current active output route */
     uint32_t flags;               /* bit0=1: force_clear on unplug/teardown */
 } __attribute__((packed));
@@ -317,6 +333,181 @@ _Static_assert(sizeof(struct dijun_audio_profile_cfg) == 64, "audio profile cfg 
 _Static_assert(sizeof(struct dijun_audio_preroute_mute_req) == 16, "preroute mute req must be 16B");
 _Static_assert(sizeof(struct dijun_usb_dac_state_resp) == 104, "usb dac state resp must be 104B");
 _Static_assert(sizeof(struct dijun_audio_spatial_mutex_cfg) == 32, "spatial mutex cfg must be 32B");
+#endif
+
+/* ---------------- Wave H4 B-11 Flagship Audio Trio (0x0050..0x0058) ---------------- */
+
+enum dijun_b11_track_mode {
+    DIJUN_B11_TRACK_AUTO        = 0, /* Prefer Track B when SEEDED assets valid; auto-fallback to Track A */
+    DIJUN_B11_TRACK_FORCE_OPEN  = 1, /* Force Track A pure open-source DSP (CLEAN or A/B baseline) */
+    DIJUN_B11_TRACK_FORCE_SEED  = 2, /* Force Track B private bridge (returns -ENOENT if assets missing) */
+};
+
+#define DIJUN_B11_ACTIVE_TRACK_OFF   0u
+#define DIJUN_B11_ACTIVE_TRACK_A     1u
+#define DIJUN_B11_ACTIVE_TRACK_B     2u
+
+/* MiSound enable_mask bits */
+#define DIJUN_MISOUND_EN_TGEQ        (1u << 0)
+#define DIJUN_MISOUND_EN_TECP_AGE    (1u << 1)
+#define DIJUN_MISOUND_EN_TECP_CUSTOM (1u << 2)
+#define DIJUN_MISOUND_EN_TSID        (1u << 3)
+#define DIJUN_MISOUND_EN_SPK_PEQ     (1u << 4)
+
+/* OZO flags bits */
+#define DIJUN_OZO_FLAG_ENABLE        (1u << 0)
+#define DIJUN_OZO_FLAG_BYPASS        (1u << 1)
+#define DIJUN_OZO_FLAG_WNR           (1u << 2)
+#define DIJUN_OZO_FLAG_NS            (1u << 3)
+#define DIJUN_OZO_FLAG_NS_SMART      (1u << 4)
+#define DIJUN_OZO_FLAG_FOCUS         (1u << 5)
+#define DIJUN_OZO_FLAG_AGC_USER      (1u << 6)
+
+/* Mandatory bit-exact bypass mask for MiSound / post-processing render DSP */
+#define DIJUN_AUDIO_BIT_EXACT_BYPASS_MASK \
+    (DIJUN_AUDIO_FLAG_USB_BIT_PERFECT | DIJUN_AUDIO_FLAG_USB_DOP_DSD | \
+     DIJUN_AUDIO_FLAG_USB_NATIVE_DSD  | DIJUN_AUDIO_FLAG_DP_BIT_EXACT)
+
+/* Maximum inline PCM payload bytes for 0x0054 / 0x0057 (960 frames * 2ch * 4B = 7680B <= 65536) */
+#define DIJUN_B11_MAX_INLINE_PCM_BYTES 8192u
+
+struct dijun_misound_cfg_v1 {
+    uint32_t version;           /* = 1 */
+    uint32_t enable_mask;       /* DIJUN_MISOUND_EN_* */
+    uint32_t age_preset;        /* 0=off, 1=<30(6.5k/+5.5dB), 2=30-60(6k/+6dB), 3=>60(4k/+8dB) */
+    uint32_t headset_type;      /* Aligned with MISOUND_PARAM_HEADSET_TYPE */
+    float    tgeq_db[10];       /* 10-band graphic EQ [-6, +6] dB */
+    float    tecp_left_db[6];   /* 250/500/1k/2k/4k/8k Hz left ear compensation */
+    float    tecp_right_db[6];  /* 250/500/1k/2k/4k/8k Hz right ear compensation */
+    float    tsid_db[6];        /* [0..2]: 300-3000Hz; [3..5]: 500-5000Hz */
+} __attribute__((packed));
+
+struct dijun_misound_state_v1 {
+    uint32_t version;           /* = 1 */
+    uint32_t active;            /* 1 if any MiSound DSP stage enabled */
+    uint64_t frames_processed;
+    uint64_t frames_bypassed;
+    uint64_t config_gen;
+    struct dijun_misound_cfg_v1 cfg;
+} __attribute__((packed));
+
+struct dijun_ozo_cfg_v1 {
+    uint32_t version;           /* = 1 */
+    uint32_t track_mode;        /* enum dijun_b11_track_mode */
+    uint32_t flags;             /* DIJUN_OZO_FLAG_* */
+    uint32_t sector_id;         /* default 0 */
+    float    zoom_gain;         /* [0.0, 5.0] -> ('focC','focg') */
+    float    focus_azimuth;     /* [-180.0, +180.0] -> ('focC','foca') */
+    float    focus_elevation;   /* [-90.0, +90.0] -> ('focC','foce') */
+    float    focus_width;       /* ('focC','focw') */
+    float    focus_height;      /* ('focC','foch') */
+    float    agc_usergain;      /* [-1.0, +1.0] -> ('choC','chcg') */
+    float    ns_gain;           /* ('ansC','ansg') */
+    uint32_t reserved;
+} __attribute__((packed));
+
+struct dijun_ozo_state_v1 {
+    uint32_t version;           /* = 1 */
+    uint32_t active_track;      /* DIJUN_B11_ACTIVE_TRACK_* */
+    uint32_t lib_loaded;        /* 1 iff libozoaudio.so loaded in audio.v1 */
+    uint32_t license_loaded;    /* 1 iff legal ozosdk.license loaded via setLicense() */
+    uint32_t fallback_count;
+    uint32_t wnr_active;
+    uint32_t focus_active;
+    int32_t  last_err;
+    uint64_t frames_processed;
+    uint64_t frames_fallback;
+    uint32_t last_frame_us;
+    uint32_t rtf_q16;           /* Real-Time Factor * 65536 */
+    uint32_t wind_conf_q16;     /* Wind noise confidence [0..65536] */
+    uint32_t reserved;
+} __attribute__((packed));
+
+struct dijun_seaaudio_cfg_v1 {
+    uint32_t version;           /* = 1 */
+    uint32_t track_mode;        /* enum dijun_b11_track_mode */
+    uint32_t enable;            /* 0/1 */
+    uint32_t sample_rate;       /* 8000/16000/24000/32000/44100/48000 */
+    uint32_t channels;          /* 1 or 2 */
+    uint32_t bit_width_flags;   /* 16/24/32 or 0x10020 (F32) */
+    uint32_t backend_pref;      /* 0=AUTO, 1=CPU, 2=GPU, 3=NPU */
+    uint32_t reserved;
+} __attribute__((packed));
+
+struct dijun_seaaudio_state_v1 {
+    uint32_t version;           /* = 1 */
+    uint32_t active_track;      /* DIJUN_B11_ACTIVE_TRACK_* */
+    uint32_t worker_alive;      /* 1 iff seaaudio.v1 worker reachable */
+    uint32_t worker_pid;
+    uint32_t lib_loaded;
+    uint32_t model_loaded;
+    uint32_t backend_active;    /* 0=OFF, 1=CPU, 2=GPU, 3=NPU */
+    int32_t  last_err;
+    uint64_t frames_processed;
+    uint64_t frames_fallback;
+    uint32_t fallback_count;
+    uint32_t last_frame_us;
+    uint32_t rtf_q16;
+    uint32_t rss_kib;
+} __attribute__((packed));
+
+struct dijun_b11_pcm_req_hdr {
+    uint32_t sample_rate;
+    uint32_t channels;
+    uint32_t frames;
+    uint32_t bit_width_flags;   /* 16 / 24 / 32 or 0x10020 (F32) */
+    uint32_t track_mode;        /* enum dijun_b11_track_mode */
+    uint32_t flags;             /* bit0=1: SCM_RIGHTS memfd[0] carries in/out PCM */
+} __attribute__((packed));
+
+struct dijun_b11_pcm_resp_hdr {
+    uint32_t frames;
+    uint32_t channels;
+    uint32_t active_track;      /* DIJUN_B11_ACTIVE_TRACK_* */
+    uint32_t fallback_triggered;/* 1 if Track B failed and Track A served frame */
+    uint32_t proc_us;
+    uint32_t status_flags;
+} __attribute__((packed));
+
+struct dijun_b11_ab_telemetry_v1 {
+    uint32_t version;           /* = 1 */
+    uint32_t active_flags;      /* DIJUN_AUDIO_FLAG_MISOUND/OZO/SEAAUDIO/SEEDED_PREFER */
+    uint64_t misound_frames;
+    uint64_t misound_bypassed;
+    uint64_t ozo_track_a_frames;
+    uint64_t ozo_track_b_frames;
+    uint32_t ozo_fallbacks;
+    uint32_t ozo_last_us_a;
+    uint32_t ozo_last_us_b;
+    uint32_t ozo_rtf_q16_b;
+    uint32_t ozo_rms_q16_a;
+    uint32_t ozo_rms_q16_b;
+    uint64_t sea_track_a_frames;
+    uint64_t sea_track_b_frames;
+    uint32_t sea_fallbacks;
+    uint32_t sea_last_us_a;
+    uint32_t sea_last_us_b;
+    uint32_t sea_rtf_q16_b;
+    uint32_t sea_rms_q16_a;
+    uint32_t sea_rms_q16_b;
+    uint32_t sea_worker_restarts;
+    uint32_t sea_worker_alive;
+    uint32_t misound_last_us;
+    uint32_t misound_rms_q16;
+    uint32_t sea_rss_kib;
+    uint32_t reserved;
+} __attribute__((packed));
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct dijun_misound_cfg_v1) == 128, "misound_cfg_v1 size");
+_Static_assert(sizeof(struct dijun_misound_state_v1) == 160, "misound_state_v1 size");
+_Static_assert(sizeof(struct dijun_ozo_cfg_v1) == 48, "ozo_cfg_v1 size");
+_Static_assert(sizeof(struct dijun_ozo_state_v1) == 64, "ozo_state_v1 size");
+_Static_assert(sizeof(struct dijun_seaaudio_cfg_v1) == 32, "seaaudio_cfg_v1 size");
+_Static_assert(sizeof(struct dijun_seaaudio_state_v1) == 64, "seaaudio_state_v1 size");
+_Static_assert(sizeof(struct dijun_b11_pcm_req_hdr) == 24, "b11_pcm_req_hdr size");
+_Static_assert(sizeof(struct dijun_b11_pcm_resp_hdr) == 24, "b11_pcm_resp_hdr size");
+_Static_assert(sizeof(struct dijun_b11_ab_telemetry_v1) == 128, "b11_ab_telemetry_v1 size");
 #endif
 
 /* ---------------- W47 BT Audio Offload v2/v3 Contract (A2DP + HFP-SWB/LC3 + ASHA + LEA + LHDC V5) ---------------- */

@@ -5,6 +5,9 @@
     "pages/QuickTile",
     "pages/PowerDialog",
     "pages/InstallSheet",
-    "pages/AnCoPlanBPage"
+    "pages/AnCoPlanBPage",
+    "euicc/EuiccManagerPage",
+    "ota/SoftwareUpdatePage",
+    "pages/LocalBackupPage"
   ]
 }

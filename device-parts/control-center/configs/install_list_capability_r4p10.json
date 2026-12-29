@@ -1,7 +1,7 @@
 {
-  "bundleName": "org.uniohos.device.services",
+  "bundleName": "org.paeoniaos.device.services",
   "pkg_integrity": [
-    "1709834500321156967"
+    "5978396612949849338"
   ],
   "allowAppDesktopIconHide": true,
   "allowAppUsePrivilegeExtension": true,
