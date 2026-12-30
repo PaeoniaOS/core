@@ -41,17 +41,17 @@ EXPECTED_GLESV3_SHA256 = "7070f2aef19c85848919d0ee54ac7cb1318846ea49bd28c341339b
 # is ALWAYS resolved before any Bionic guest DSOs (eliminates libEGL_panvk_fallback dlopen SIGSEGV).
 P3_OHOS_RPATH = "/system/lib64:/system/lib64/chipset-sdk-sp:/vendor/lib64:$ORIGIN:/vendor/lib64/mali_hybris"
 
-NDK_BIN = HOME_DIR / ".local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+NDK_BIN = (Path(os.environ.get("ANDROID_NDK_HOME", "").strip() or "/opt/android-ndk") / "toolchains/llvm/prebuilt/linux-x86_64/bin")
 NDK_CXX = str(NDK_BIN / "aarch64-linux-android35-clang++")
-NDK_UNWIND_A = HOME_DIR / ".local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/21/lib/linux/aarch64/libunwind.a"
+NDK_UNWIND_A = (Path(os.environ.get("ANDROID_NDK_HOME", "").strip() or "/opt/android-ndk") / "toolchains/llvm/prebuilt/linux-x86_64/lib/clang/21/lib/linux/aarch64/libunwind.a")
 
-UNIOHOS_LLVM_BIN = HOME_DIR / "paeonia-toolchains/llvm/bin"
+UNIOHOS_LLVM_BIN = (Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm") / "bin")
 OHOS_CLANG = str(UNIOHOS_LLVM_BIN / "clang")
 LLVM_READELF = str(UNIOHOS_LLVM_BIN / "llvm-readelf")
 OHOS_INC = str(HOME_DIR / "uniohos-sdk/openharmony/native/sysroot/usr/include")
 OHOS_ARCH_INC = f"{OHOS_INC}/aarch64-linux-ohos"
 OHOS_LIBC = str(HOME_DIR / "uniohos-sdk/openharmony/native/sysroot/usr/lib/aarch64-linux-ohos/libc.so")
-CLANG_INC = str(HOME_DIR / "paeonia-toolchains/llvm/lib/clang/18/include")
+CLANG_INC = str((Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm") / "lib/clang/18/include"))
 
 DET_ENV = {
     **os.environ,

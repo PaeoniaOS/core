@@ -99,8 +99,8 @@ def det_env(tmp_dir: Path) -> dict[str, str]:
 
 def default_toolchains() -> dict[str, Path]:
     home = Path.home()
-    ndk_bin = home / ".local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
-    clang18_root = home / "paeonia-toolchains/llvm"
+    ndk_bin = (Path(os.environ.get("ANDROID_NDK_HOME", "").strip() or "/opt/android-ndk") / "toolchains/llvm/prebuilt/linux-x86_64/bin")
+    clang18_root = Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm")
     ohos_clang_bin = clang18_root / "bin"
     clang18_inc = clang18_root / "lib/clang/18/include"
     clang18_rt = clang18_root / "lib/clang/18/lib/aarch64-unknown-linux-musl/libclang_rt.builtins.a"

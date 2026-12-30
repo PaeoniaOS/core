@@ -22,7 +22,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-DEFAULT_NDK_BIN = Path.home() / ".local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+DEFAULT_NDK_BIN = (Path(os.environ.get("ANDROID_NDK_HOME", "").strip() or "/opt/android-ndk") / "toolchains/llvm/prebuilt/linux-x86_64/bin")
 
 
 def sha256_file(path: Path) -> str:
@@ -173,7 +173,7 @@ def audit_elf(so_path: Path) -> dict:
         b"/" + b"home/",
         b"/" + b"Users/",
         b"\xc2\xb7",
-        b"/mnt/disks/build-disk",
+        b"/var/build-scratch",
         b"googleplex-android",
     ]
     for ident in (Path.home().name, os.environ.get("USER", "")):
@@ -183,7 +183,7 @@ def audit_elf(so_path: Path) -> dict:
                 forbidden.append(b_ident)
     for bad in forbidden:
         _require(bad not in raw, f"forbidden byte sequence leaked into ELF: {bad!r}")
-    _require("/mnt/disks/build-disk" not in strings_out, "build-disk path leaked in strings -a")
+    _require("/var/build-scratch" not in strings_out, "build-disk path leaked in strings -a")
     _require("googleplex-android" not in strings_out, "googleplex-android leaked in strings -a")
 
     return {
