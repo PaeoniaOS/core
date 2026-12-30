@@ -48,7 +48,7 @@
 
 前置依赖：`native-player/Makefile` 默认优先使用 `clang`（也可显式传 `CC=gcc` 使用 GCC 编译）。
 
-CI 范围：自动校验仓库卫生、脚本语法、`test-cpu` 与 `usb-udc-guard` 宿主机测试；依赖外部 UOB1 包的 GPU 测试与 ARM64 交叉编译在 CI 外执行。
+CI 范围：自动校验仓库卫生、脚本语法（`py_compile` / `bash -n`）、开机动画 `test-cpu` 与 `usb-udc-guard` 宿主机 C11 测试；依赖外部 UOB1 包的 GPU 测试（`test-gpu`）、ARM64 交叉编译与真机环境在 CI 外执行。
 
 ```bash
 python3 scripts/check_hygiene.py

@@ -48,7 +48,7 @@ A few source files still keep `dijun_*` prefixes or reference paths, such as the
 
 Requires `clang` (preferred default in `native-player/Makefile`; pass `CC=gcc` to build with GCC).
 
-CI scope: runs hygiene, syntax checks, `test-cpu`, and `usb-udc-guard` host tests; GPU tests requiring external UOB1 packs and ARM64 cross-builds run outside CI.
+CI scope: runs hygiene, script syntax (`py_compile` / `bash -n`), bootanimation `test-cpu`, and `usb-udc-guard` host C11 tests; GPU tests requiring external UOB1 packs (`test-gpu`), ARM64 cross-builds, and on-device runtime run outside CI.
 
 ```bash
 python3 scripts/check_hygiene.py

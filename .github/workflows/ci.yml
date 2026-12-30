@@ -1,3 +1,6 @@
+# CI Scope — Verifies: hygiene, script syntax (py_compile / bash -n), bootanimation test-cpu, and usb-udc-guard host C11 tests.
+# CI Scope — Does NOT verify: GPU tests requiring external UOB1 packs (test-gpu), ARM64 cross-builds, or on-device runtime.
+
 name: PaeoniaOS/core Hygiene, Syntax & Native Bootanim Self-Test
 
 on:
