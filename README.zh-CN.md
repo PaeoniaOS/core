@@ -51,7 +51,7 @@
 CI 范围：自动校验仓库卫生、脚本语法（`py_compile` / `bash -n`）、开机动画 `test-cpu` 与 `usb-udc-guard` 宿主机 C11 测试；依赖外部 UOB1 包的 GPU 测试（`test-gpu`）、ARM64 交叉编译与真机环境在 CI 外执行。
 
 ```bash
-python3 scripts/check_hygiene.py
+PYTHONDONTWRITEBYTECODE=1 python3 -O -B ../.github/scripts/hygiene_gate.py --root . --profile core
 make -C device-parts/bootanimation/native-player test-cpu
 ```
 

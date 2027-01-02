@@ -11,11 +11,11 @@
 - `hybris-bridge/`: `TPIDR_EL0` dual-TLS bridge skeleton and `tools/build_and_gate_all.py`.
 - `android-container/`: runtime sources, `build_keymaster3_impl.py`, viewport HAP stubs.
 - `device-parts/`: `bootanimation/native-player/` (`Makefile`), `control-center/` (`build_dijun_control_hap.py`).
-- `include/`, `common/`, `scripts/check_hygiene.py`, `.github/workflows/`.
+- `include/`, `common/`, `.paeonia-hygiene.json` (`profile: core`, enforced by `PaeoniaOS/.github`), `.github/workflows/`.
 
 ## 3. Clean-Container Verified Commands & CI Boundary
 ```bash
-python3 scripts/check_hygiene.py
+PYTHONDONTWRITEBYTECODE=1 python3 -O -B ../.github/scripts/hygiene_gate.py --root . --profile core
 make -C device-parts/bootanimation/native-player CC=gcc test-cpu
 ```
 - **CI Verifies**: hygiene, script syntax (py_compile / bash -n), bootanimation test-cpu, and usb-udc-guard host C11 tests.
