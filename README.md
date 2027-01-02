@@ -51,7 +51,7 @@ Requires `clang` (preferred default in `native-player/Makefile`; pass `CC=gcc` t
 CI scope: runs hygiene, script syntax (`py_compile` / `bash -n`), bootanimation `test-cpu`, and `usb-udc-guard` host C11 tests; GPU tests requiring external UOB1 packs (`test-gpu`), ARM64 cross-builds, and on-device runtime run outside CI.
 
 ```bash
-python3 scripts/check_hygiene.py
+PYTHONDONTWRITEBYTECODE=1 python3 -O -B ../.github/scripts/hygiene_gate.py --root . --profile core
 make -C device-parts/bootanimation/native-player test-cpu
 ```
 
