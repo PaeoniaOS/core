@@ -29,11 +29,11 @@ Shared userspace runtime for HarmonyOS and OpenHarmony ports: early boot, sideca
 
 | Directory | Role |
 | :--- | :--- |
-| [`early-bringup/`](early-bringup/) | Handles Stage-0 and Stage-1 PID1 routing, early boot logging, and ConfigFS USB composite channel monitoring. |
-| [`sidecar-runtime/`](sidecar-runtime/) | Launches isolated Bionic namespaces with `ro,norecovery` mount protection, shared properties, and typed IPC headers. |
-| [`hybris-bridge/`](hybris-bridge/) | Bridges Musl and Bionic graphics stacks via a `TPIDR_EL0` dual-TLS switching layer with Mesa fallback routing. |
-| [`android-container/`](android-container/) | Runs the Android container runtime with `XComponent` display, `FUSE_PASSTHROUGH`, standby freezing, and device bridges. |
-| [`device-parts/`](device-parts/) | Provides the Settings hardware control extension, standalone `hap-signer`, and native 120Hz GLES3 boot animation. |
+| [`early-bringup/`](early-bringup/) | Stage-0/1 PID1 routing, early boot logs, and ConfigFS USB channel guard. |
+| [`sidecar-runtime/`](sidecar-runtime/) | Isolated Bionic namespaces with `ro,norecovery` guards and typed IPC. |
+| [`hybris-bridge/`](hybris-bridge/) | Musl/Bionic GPU `TPIDR_EL0` dual-TLS bridge with Mesa fallback routing. |
+| [`android-container/`](android-container/) | Android container runtime: `XComponent`, `FUSE_PASSTHROUGH`, and freeze. |
+| [`device-parts/`](device-parts/) | Settings hardware control panel, standalone `hap-signer`, and 120Hz bootanim. |
 
 <details>
 <summary>Testing scope and known hardware paths</summary>

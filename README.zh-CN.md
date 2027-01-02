@@ -30,9 +30,9 @@
 | 目录 | 职责 |
 | :--- | :--- |
 | [`early-bringup/`](early-bringup/) | 负责 Stage-0/Stage-1 PID1 启动路由、早期日志记录与 USB 复合通道监控。 |
-| [`sidecar-runtime/`](sidecar-runtime/) | 拉起隔离的 Bionic 命名空间，提供关键分区 `ro,norecovery` 只读挂载保护、共享属性区与 IPC 头文件。 |
-| [`hybris-bridge/`](hybris-bridge/) | 提供 GPU 跨 ABI 桥接层（`TPIDR_EL0` 双 TLS 切换）与 `PanVK`/`Turnip` 回退路由，避免动态库直接互链。 |
-| [`android-container/`](android-container/) | 承载 Android 容器运行时，提供 `XComponent` 视口、`FUSE_PASSTHROUGH` 存储、休眠冻结与外设桥接。 |
+| [`sidecar-runtime/`](sidecar-runtime/) | 隔离 Bionic 命名空间、`ro,norecovery` 只读保护、共享属性与 IPC 头文件。 |
+| [`hybris-bridge/`](hybris-bridge/) | GPU 跨 ABI 桥接层（`TPIDR_EL0` 双 TLS 切换）与 `PanVK`/`Turnip` 回退路由。 |
+| [`android-container/`](android-container/) | Android 容器运行时：`XComponent` 视口、`FUSE_PASSTHROUGH`、休眠冻结与桥接。 |
 | [`device-parts/`](device-parts/) | 包含设置页硬件控制扩展、独立 `hap-signer` 签名工具与原生 120Hz GLES3 开机动画。 |
 
 <details>
